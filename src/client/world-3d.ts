@@ -267,10 +267,32 @@ export class FarmWorld3D {
       })
     );
 
+    // Preload starter crop GLBs so planting pops in instantly with zero pop-in
+    const starterCrops = ['wheat', 'corn', 'tomato', 'strawberry'];
+    for (const cid of starterCrops) {
+      const stages = manifest.crops[cid];
+      if (!stages) continue;
+      for (const u of Object.values(stages)) {
+        decoLoads.push(modelLoader.load(u).then(() => {}));
+      }
+    }
+
     await Promise.all([...bLoads, ...decoLoads]);
     this.ready = true;
     this.refreshZoneVisuals();
     this.start();
+
+    // Gently warm remaining 13 crop GLB sets in small background batches
+    const remainingUrls: string[] = [];
+    for (const [cid, stages] of Object.entries(manifest.crops)) {
+      if (starterCrops.includes(cid)) continue;
+      for (const u of Object.values(stages)) remainingUrls.push(u);
+    }
+    (async () => {
+      for (let i = 0; i < remainingUrls.length; i += 6) {
+        await Promise.allSettled(remainingUrls.slice(i, i + 6).map(u => modelLoader.load(u)));
+      }
+    })();
   }
 
   private async _placeBuilding(
