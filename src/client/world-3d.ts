@@ -134,7 +134,7 @@ export class FarmWorld3D {
     this.scene.add(fill);
 
     // Setup held GLB viewmodel attached to FPS camera
-    this.viewmodelPivot.position.set(0.42, -0.34, -0.62);
+    this.viewmodelPivot.position.set(0.50, -0.17, -0.82);
     this.viewmodelPivot.add(this.viewmodelContent);
     this.camera.add(this.viewmodelPivot);
 
@@ -190,15 +190,17 @@ export class FarmWorld3D {
         this.scene.add(g);
       }),
       modelLoader.clone(manifest.buildings.water_tower).then(g => {
-        g.position.set(16.5, 0, -10.5);
+        g.position.set(-21.0, 0, -14.5);
         this.scene.add(g);
       }),
       modelLoader.clone(manifest.env.windmill).then(g => {
-        g.position.set(22.5, 0, -19.5);
-        g.rotation.y = -0.5;
+        g.position.set(22.5, 0, -15.5);
+        g.rotation.y = -0.45;
         this.windmillBlades = g.getObjectByName('windmill_blades') || null;
         this.scene.add(g);
       }),
+      modelLoader.load(manifest.env.weed).then(() => {}),
+      modelLoader.load(manifest.env.pest).then(() => {}),
       modelLoader.clone(manifest.env.stone_well).then(g => {
         g.position.set(-11.2, 0, 10.6);
         this.scene.add(g);
@@ -602,10 +604,10 @@ export class FarmWorld3D {
       box.getSize(size);
       box.getCenter(center);
       const maxDim = Math.max(0.05, size.x, size.y, size.z);
-      const scale = 0.42 / maxDim;
+      const scale = 0.36 / maxDim;
       m.scale.setScalar(scale);
       m.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
-      m.rotation.set(0.1, -0.55, 0.08);
+      m.rotation.set(0.05, -2.35, -0.06);
       this.viewmodelContent.add(m);
     } catch {}
   }
@@ -834,7 +836,7 @@ export class FarmWorld3D {
         swingRotZ = -0.35 * s;
       }
       this.viewmodelPivot.visible = !this.controller.overviewMode;
-      this.viewmodelPivot.position.set(0.42 + swayX, -0.34 + swayY, -0.62);
+      this.viewmodelPivot.position.set(0.50 + swayX, -0.17 + swayY, -0.82);
       this.viewmodelPivot.rotation.set(swingRotX, 0, swingRotZ);
 
       // Update particles

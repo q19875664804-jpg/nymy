@@ -202,7 +202,13 @@ export class TerminalUI {
     if (!this.isOpen) return;
     if (this.activeTab === 'tab-market') {
       const ob = document.getElementById('spot-ob-body');
-      if (ob) ob.innerHTML = this._renderBookHtml(this.spotBook, 'spot');
+      if (ob) {
+        const prev = ob.querySelector('.book-asks') as HTMLElement | null;
+        const stickBottom = !prev || prev.scrollHeight - prev.scrollTop - prev.clientHeight < 24;
+        ob.innerHTML = this._renderBookHtml(this.spotBook, 'spot');
+        const next = ob.querySelector('.book-asks') as HTMLElement | null;
+        if (next && stickBottom) next.scrollTop = next.scrollHeight;
+      }
       const arb = document.getElementById('spot-arb-grid');
       if (arb) arb.innerHTML = this._renderArbCardsHtml(this.spotProductId);
       const canvas = document.getElementById('spot-kline-canvas') as HTMLCanvasElement | null;
@@ -212,7 +218,13 @@ export class TerminalUI {
       }
     } else if (this.activeTab === 'tab-futures') {
       const ob = document.getElementById('fut-ob-body');
-      if (ob) ob.innerHTML = this._renderBookHtml(this.futBook, 'fut');
+      if (ob) {
+        const prev = ob.querySelector('.book-asks') as HTMLElement | null;
+        const stickBottom = !prev || prev.scrollHeight - prev.scrollTop - prev.clientHeight < 24;
+        ob.innerHTML = this._renderBookHtml(this.futBook, 'fut');
+        const next = ob.querySelector('.book-asks') as HTMLElement | null;
+        if (next && stickBottom) next.scrollTop = next.scrollHeight;
+      }
       const kpi = document.getElementById('fut-kpi-strip');
       if (kpi) kpi.innerHTML = this._renderFutKpis(this.getState()!);
       const canvas = document.getElementById('fut-kline-canvas') as HTMLCanvasElement | null;
@@ -319,7 +331,7 @@ export class TerminalUI {
         <span class="muted">${band}</span>
         <span>价差: <b>${book.spread != null ? book.spread.toFixed(2) : '--'}</b></span>
       </div>
-      <div class="book-scroll">
+      <div class="book-scroll book-asks">
         ${asks.map(r => `<div class="book-row ask ${r.ownerQty > 0 ? 'own' : ''}" data-fill-px="${r.price}" data-fill-kind="${kind}"><span>${r.price.toFixed(2)}${r.ownerQty > 0 ? '·我' : ''}</span><span>${r.qty}</span><span>${r.cumQty}</span></div>`).join('')}
       </div>
       <div class="row-between" style="padding:4px 6px;background:#0a1812;margin:3px 0;border-radius:6px">

@@ -213,12 +213,23 @@ html, body {
 
 #controls-tip {
   position: fixed;
-  bottom: 4px;
-  right: 12px;
+  top: 56px;
+  left: 12px;
   font-size: 10px;
-  color: rgba(240, 252, 245, 0.85);
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+  color: rgba(240, 252, 245, 0.92);
+  background: rgba(9, 24, 18, 0.56);
+  padding: 3px 8px;
+  border-radius: 99px;
+  backdrop-filter: blur(4px);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
 }
+
+/* Dark theme scrollbars */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: #0a1a14; border-radius: 99px; }
+::-webkit-scrollbar-thumb { background: rgba(78, 201, 133, 0.36); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(78, 201, 133, 0.62); }
+* { scrollbar-width: thin; scrollbar-color: rgba(78, 201, 133, 0.36) #0a1a14; }
 
 /* ==================== Toasts ==================== */
 #toast-container {
