@@ -3287,6 +3287,69 @@ class GameEngine {
             if (p.deliveryDay <= today) {
                 const cfg = this.getMarketProductConfig(p.productId);
                 const unit = this.getMarketUnit(p.productId);
+
+                // 先撤销关联该持仓的未成交挂单，避免交割或强平时重复成交
+                if (this.multiAgentMarket) {
+                    (this.multiAgentMarket.playerFutOrders || [])
+                        .filter(o => o.targetPositionId === p.id)
+                        .slice()
+                        .forEach(o => this.multiAgentMarket.cancelPlayerFuturesOrder(o.orderId));
+                }
+
+                const forceClosePlayerDelivery = (reasonLabel) => {
+                    const closeSide = p.side === 'long' ? 'sell' : 'buy';
+                    const fallbackPx = q.markPrice || q.indexPrice || q.price || p.entryPrice;
+                    let filledQty = 0;
+                    let filledAvg = fallbackPx;
+                    if (this.multiAgentMarket) {
+                        const liqRes = this.multiAgentMarket.executeLiquidationOrder(p.productId, closeSide, size);
+                        if (liqRes && liqRes.filled > 0) {
+                            filledQty = liqRes.filled;
+                            filledAvg = liqRes.avgPrice;
+                        }
+                    }
+                    const unfilledQty = Math.max(0, size - filledQty);
+                    const execPx = filledQty > 0
+                        ? +(Math.round(((filledAvg * filledQty + fallbackPx * unfilledQty) / Math.max(1, size)) * 100) / 100).toFixed(2)
+                        : fallbackPx;
+                    if (unfilledQty > 0 && this.multiAgentMarket?.futuresState?.[p.productId]) {
+                        this.multiAgentMarket.futuresState[p.productId].oi = Math.max(0, (this.multiAgentMarket.futuresState[p.productId].oi || 0) - unfilledQty);
+                    }
+
+                    const totalValue = execPx * size;
+                    const feeRate = (typeof EXCHANGE_FEES !== 'undefined' && EXCHANGE_FEES.futures?.deliveryLiquidation) || 0.05;
+                    const liqFee = Math.round(totalValue * feeRate);
+                    const realPnl = Math.round((execPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1));
+                    const rawEquity = Math.round(p.margin + realPnl - liqFee);
+                    let returnCash = 0;
+                    let shortfall = 0;
+                    if (rawEquity < 0) {
+                        const owed = Math.abs(rawEquity);
+                        const paidFromCash = Math.min(this.state.cash, owed);
+                        this.state.cash -= paidFromCash;
+                        shortfall = owed - paidFromCash;
+                        if (shortfall > 0) {
+                            this.state.futures.insuranceFund = Math.max(0, (this.state.futures.insuranceFund || 500000) - shortfall);
+                        } else {
+                            this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + liqFee;
+                        }
+                    } else {
+                        returnCash = rawEquity;
+                        this.state.cash += returnCash;
+                        this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + liqFee;
+                    }
+                    const realizedLoss = Math.round(p.margin - returnCash);
+                    this.state.finance.totalExpense += Math.max(0, realizedLoss);
+                    this.state.futures.fills.unshift({
+                        tradeId: 'DLIQ_' + Date.now(), prodId: p.productId, side: closeSide, action: '交割强平', role: 'taker', tag: '交割强平',
+                        price: execPx, qty: size, fee: liqFee, pnl: realPnl, ts: Date.now()
+                    });
+                    if (this.state.futures.fills.length > 80) this.state.futures.fills.pop();
+                    window.soundEngine.playError();
+                    this.addLog(`🔴 ${reasonLabel}：${cfg.name}${p.side === 'long' ? '多头' : '空头'} ${p.contracts}手(${size}${unit}) 强制平仓 @ ¥${execPx.toFixed(2)}，扣除平仓总价值5%强平手续费 ¥${liqFee.toLocaleString()}${shortfall > 0 ? `，穿仓 ¥${shortfall} 由风险准备金赔付` : ''}，退回 ¥${returnCash.toLocaleString()}。`);
+                    this.showToast(`🔴 ${cfg.name}交割强平（扣总价值5%手续费 ¥${liqFee.toLocaleString()}）`, 'error', 4200);
+                };
+
                 if (p.side === 'long') {
                     const totalCost = Math.round(p.entryPrice * size);
                     const needPay = Math.max(0, totalCost - Math.round(p.margin));
@@ -3294,18 +3357,13 @@ class GameEngine {
                         this.state.cash -= needPay;
                         this.state.finance.totalExpense += totalCost;
                         this.addWarehouseItem(p.productId, size, 85, '优质', true);
+                        if (this.multiAgentMarket?.futuresState?.[p.productId]) {
+                            this.multiAgentMarket.futuresState[p.productId].oi = Math.max(0, (this.multiAgentMarket.futuresState[p.productId].oi || 0) - size);
+                        }
                         this.addLog(`📦 期货多头实物交割成功：支付尾款 ¥${needPay.toLocaleString()}（开仓总货款 ¥${totalCost.toLocaleString()} − 已付保证金 ¥${Math.round(p.margin).toLocaleString()}），入库 ${size}${unit}【${cfg.name}】。`);
                         this.showToast(`📦 多头交割完成：入库 ${size}${unit} ${cfg.name}`, 'success');
                     } else {
-                        // 资金或仓容不足时，按现货指数价执行现金交割并扣除2%违约手续费注入风险准备金
-                        const spotIdx = q.indexPrice || q.price;
-                        const grossPnl = (spotIdx - p.entryPrice) * size;
-                        const penalty = Math.round(spotIdx * size * 0.02);
-                        const finalReturn = Math.max(0, Math.round(p.margin + grossPnl - penalty));
-                        this.state.cash += finalReturn;
-                        this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + penalty;
-                        this.addLog(`⚠️ 期货多头转现金交割：因尾款或仓容不足，按现货指数 ¥${spotIdx.toFixed(2)} 结算（罚2% ¥${penalty}），退回净额 ¥${finalReturn.toLocaleString()}。`);
-                        this.showToast(`⚠️ ${cfg.name}多头因尾款/仓容不足已按现货指数现金交割`, 'warn');
+                        forceClosePlayerDelivery(this.state.cash < needPay ? '期货多头交割资金不足' : '期货多头交割仓容不足');
                     }
                 } else {
                     const stock = this.getWarehouseItemCount(p.productId);
@@ -3314,26 +3372,14 @@ class GameEngine {
                         const receive = Math.round(p.entryPrice * size);
                         this.state.cash += receive + Math.round(p.margin);
                         this.state.finance.totalRevenue += receive;
+                        if (this.multiAgentMarket?.futuresState?.[p.productId]) {
+                            this.multiAgentMarket.futuresState[p.productId].oi = Math.max(0, (this.multiAgentMarket.futuresState[p.productId].oi || 0) - size);
+                        }
                         this.addLog(`📦 期货空头实物交割成功：交付 ${size}${unit}【${cfg.name}】，按开仓价收款 ¥${receive.toLocaleString()}，并退还保证金 ¥${Math.round(p.margin).toLocaleString()}。`);
                         this.showToast(`📦 空头交割完成：收款 +¥${receive.toLocaleString()}`, 'success');
                     } else {
-                        const delivered = Math.max(0, stock);
-                        const shortage = size - delivered;
-                        if (delivered > 0) this.consumeWarehouseItem(p.productId, delivered);
-                        const deliveredCash = Math.round(p.entryPrice * delivered);
-                        const spotIdx = q.indexPrice || q.price;
-                        const shortagePnl = (p.entryPrice - spotIdx) * shortage;
-                        const penalty = Math.round(spotIdx * shortage * 0.05);
-                        const netMarginReturn = Math.max(0, Math.round(p.margin + shortagePnl - penalty));
-                        this.state.cash += deliveredCash + netMarginReturn;
-                        this.state.finance.totalRevenue += deliveredCash;
-                        this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + penalty;
-                        this.addLog(`⚠️ 期货空头部分交割：实交现货 ${delivered}${unit}（收款 ¥${deliveredCash}），缺货 ${shortage}${unit} 按现货指数 ¥${spotIdx.toFixed(2)} 及5%违约金(¥${penalty})结算，退回 ¥${netMarginReturn.toLocaleString()}。`);
-                        this.showToast(`⚠️ ${cfg.name}空头库存不足，缺口已按现货指数违约结算`, 'warn');
+                        forceClosePlayerDelivery(`期货空头交割货物不足（库存${stock}${unit}<需${size}${unit}）`);
                     }
-                }
-                if (this.multiAgentMarket?.futuresState?.[p.productId]) {
-                    this.multiAgentMarket.futuresState[p.productId].oi = Math.max(0, (this.multiAgentMarket.futuresState[p.productId].oi || 0) - size);
                 }
             } else {
                 remaining.push(p);
@@ -4676,8 +4722,10 @@ class GameEngine {
             spreadEl.innerText = snap.isLimitUpLocked ? '🔴 涨停封板' : snap.isLimitDownLocked ? '🟢 跌停封板' : `基差 ${basisPct >= 0 ? '+' : ''}${basisPct.toFixed(2)}%`;
         }
         const bandEl = document.getElementById('future-limit-band');
-        if (bandEl && snap.limitDown != null && snap.limitUp != null) {
-            bandEl.innerText = `¥${snap.limitDown.toFixed(2)} ~ ¥${snap.limitUp.toFixed(2)}`;
+        if (bandEl) {
+            bandEl.innerText = (snap.limitDown != null && snap.limitUp != null)
+                ? `¥${snap.limitDown.toFixed(2)} ~ ¥${snap.limitUp.toFixed(2)}`
+                : '无涨跌幅限制';
         }
         const imbEl = document.getElementById('fut-ob-imbalance');
         if (imbEl) {
@@ -4921,7 +4969,10 @@ class GameEngine {
                     : `<span style="color:var(--gold)">当前盘口买/卖深度不足</span>`;
             } else if (orderType === 'limit') {
                 const tif = document.getElementById('fut-tif-select')?.value || 'GTC';
-                estEl.innerText = `限价 [${tif}] ${lots}手 (${qtyKg}kg) · 涨跌停 [¥${(q.limitDown || 0).toFixed(2)} ~ ¥${(q.limitUp || 0).toFixed(2)}]`;
+                const limTxt = (q.limitDown != null && q.limitUp != null)
+                    ? `涨跌停 [¥${q.limitDown.toFixed(2)} ~ ¥${q.limitUp.toFixed(2)}]`
+                    : '无涨跌幅限制';
+                estEl.innerText = `限价 [${tif}] ${lots}手 (${qtyKg}kg) · ${limTxt}`;
             } else {
                 const srcLbl = document.getElementById('fut-stop-source')?.value === 'mark' ? '标记价' : '最新价';
                 estEl.innerText = `条件单监控 ${srcLbl} 触发后自动入簿撮合（有效防范单笔插针）`;
@@ -5183,9 +5234,10 @@ class GameEngine {
                 </div>
                 <span class="mono-num">开仓 ¥${p.entryPrice.toFixed(2)}/${unit} · 现价 ¥${(q.price || p.entryPrice).toFixed(2)}/${unit} · 强平线 ¥${(p.liqPrice || 0).toFixed(2)}</span>
                 <span class="mono-num">浮动盈亏：<b class="${pnl >= 0 ? 'text-up' : 'text-down'}">${pnl >= 0 ? '+' : ''}¥${Math.round(pnl).toLocaleString()}</b> · 合约总量 ${size}${unit}</span>
-                <div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(255,255,255,0.1);display:flex;justify-content:space-between;align-items:center;">
+                <span class="sub-hint" style="font-size:10px;opacity:0.85;">缺资金/缺货到期将强制平仓并收总价值5%强平手续费</span>
+                <div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(255,255,255,0.1);display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
                     <span>仓库可用现货：<b>${stock}${unit}</b></span>
-                    <span>${p.side === 'short' ? (need > 0 ? `⚠️ 空头交割尚缺 ${need}${unit}` : '✅ 空头交割现货充足') : `多头交割需尾款 ¥${Math.max(0, Math.round(p.entryPrice * size - p.margin)).toLocaleString()}`}</span>
+                    <span>${p.side === 'short' ? (need > 0 ? `⚠️ 空头交割尚缺 ${need}${unit}（到期强平扣5%）` : '✅ 空头交割现货充足') : `多头交割需尾款 ¥${Math.max(0, Math.round(p.entryPrice * size - p.margin)).toLocaleString()}`}</span>
                     <button type="button" class="btn btn-primary btn-tiny" onclick="gameEngine.closeFuturesPosition('${p.id}');gameEngine.renderPendingContractsModal();">立即平仓</button>
                 </div>
             </div>`;

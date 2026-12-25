@@ -292,9 +292,11 @@ test('10. Liquidation executes via real order book and insurance fund absorbs ba
     const book = new CLOBOrderBook('FUT|soybean', { isFutures: true, prevClose: 20.00 });
     // Resting bid liquidity significantly below entry price
     book.submitOrder({ ownerId: 'MM', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 18.00, qty: 200, positionAction: 'open' });
-    // Test mark price clamps within [18.00, 22.00]
+    // Futures now have NO daily price limits, so mark price updates directly to 15.00 without clamping to 18.00
     book.updateMarkPrice(15.00, 15.00);
-    assert.strictEqual(book.markPrice, 18.00);
+    assert.strictEqual(book.limitDown, null);
+    assert.strictEqual(book.limitUp, null);
+    assert.strictEqual(book.markPrice, 15.00);
 
     // Suppose player long 100kg @ 20.00 with margin = 100 (20x). Realized close @ 18.00 -> PnL = -200
     const liqRes = book.submitOrder({
@@ -664,31 +666,28 @@ test('19. Simulated trader physical delivery settles exact cash, inventory, and 
     assert.strictEqual(longMerchant.deliveryCount, 1);
 });
 
-// 20. Delivery default settlement against spot index + 2% / 5% penalty into insurance fund
-test('20. Delivery default settles against real spot index and fines penalty into insuranceFund', () => {
+// 20. Delivery default triggers real-book forced liquidation & charges exact 5% of total value into insuranceFund
+test('20. Delivery default executes forced liquidation on real book and charges 5% total-value fee', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
     const shortNaked = mkt.activeRetail[0];
     const longBroke = mkt.activeRetail[1];
-    Object.values(mkt.spotBooks).forEach(b => {
-        b.cancelByOwner(shortNaked.agentId, null);
-        b.cancelByOwner(longBroke.agentId, null);
-    });
-    Object.values(mkt.futBooks).forEach(b => {
-        b.cancelByOwner(shortNaked.agentId, null);
-        b.cancelByOwner(longBroke.agentId, null);
-    });
-    mkt.agents.forEach(a => { a.futPositions = {}; });
+    const maker = mkt.activeFunds[0];
+    mkt.futBooks.wheat.bids = [];
+    mkt.futBooks.wheat.asks = [];
+    mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
     shortNaked.inventory.wheat = 0;
-    shortNaked.frozenInventory.wheat = 0;
     shortNaked.cash = 1000;
-    shortNaked.frozenCash = 0;
     longBroke.cash = 50; // cannot pay tail cash
-    longBroke.frozenCash = 0;
 
-    // Force spot books to index price = 10.00
-    Object.keys(mkt.spotBooks).forEach(k => { if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 10.00; });
+    // Seed non-crossing real resting maker bid (¥9.90) & ask (¥10.10) so both delivery defaults execute on real book
+    maker.cash = 300000;
+    mkt._submitAgentFutOrder(maker, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.90, qty: 200, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+    const maker2 = mkt.activeFunds[1];
+    maker2.cash = 300000;
+    mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.10, qty: 200, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
     mkt.futuresState.wheat.oi = 400;
     const ins0 = game.state.futures.insuranceFund;
 
@@ -700,11 +699,15 @@ test('20. Delivery default settles against real spot index and fines penalty int
     assert.strictEqual(res.defaultCount, 2);
     assert.strictEqual(shortNaked.defaultCount, 1);
     assert.strictEqual(longBroke.defaultCount, 1);
-    // 5% penalty on short (50) + 2% penalty on long (20) = 70 into insuranceFund
-    assert.strictEqual(game.state.futures.insuranceFund, ins0 + 70);
-    assert.strictEqual(shortNaked.cash, 1000 + 200 - 50);
-    assert.strictEqual(longBroke.cash, 50 + 200 - 20);
-    assert.strictEqual(mkt.futuresState.wheat.oi, 200);
+    assert.strictEqual(shortNaked.liquidationCount, 1);
+    assert.strictEqual(longBroke.liquidationCount, 1);
+    assert.strictEqual(shortNaked.futPositions.wheat, undefined);
+    assert.strictEqual(longBroke.futPositions.wheat, undefined);
+    // Exact 5% total-value fee: short buys @10.10 (1010 * 5% = 51, pnl -10), long sells @9.90 (990 * 5% = 50, pnl -10) -> total fee 101
+    assert.strictEqual(game.state.futures.insuranceFund, ins0 + 101);
+    assert.strictEqual(shortNaked.cash, 1000 + 200 - 10 - 51);
+    assert.strictEqual(longBroke.cash, 50 + 200 - 10 - 50);
+    assert.strictEqual(mkt.futuresState.wheat.oi, 400); // 多换/空换对真实 maker 开仓，净 OI 不变（未双扣！）
 });
 
 // 21. Real Cash-and-Carry Arbitrage converges wide futures premium strictly with real cash/goods
@@ -817,7 +820,10 @@ test('23. Spot and Futures order books return up to 50 distinct, sorted, uncross
     assert.strictEqual(fSnap.bids.length, 50, `Expected 50 futures bid levels, got ${fSnap.bids.length}`);
     assert.strictEqual(fSnap.asks.length, 50, `Expected 50 futures ask levels, got ${fSnap.asks.length}`);
 
-    // Strictly sorted & uncrossed & within ±10% limits
+    // Strictly sorted & uncrossed; spot retains ±10% limits while futures has NO daily price limit
+    assert.ok(sSnap.limitDown != null && sSnap.limitUp != null, 'Spot must retain daily ±10% price limits');
+    assert.strictEqual(fSnap.limitDown, null, 'Futures must have no lower daily price limit');
+    assert.strictEqual(fSnap.limitUp, null, 'Futures must have no upper daily price limit');
     const verifySnap = (snap, label) => {
         assert.ok(snap.bids[0].price < snap.asks[0].price, `${label} must not be crossed`);
         for (let i = 1; i < snap.bids.length; i++) {
@@ -827,7 +833,9 @@ test('23. Spot and Futures order books return up to 50 distinct, sorted, uncross
             assert.ok(snap.asks[i].price > snap.asks[i - 1].price, `${label} asks must be strictly ascending`);
         }
         snap.bids.concat(snap.asks).forEach(r => {
-            assert.ok(r.price >= snap.limitDown && r.price <= snap.limitUp, `${label} price ${r.price} outside limits`);
+            if (snap.limitDown != null && snap.limitUp != null) {
+                assert.ok(r.price >= snap.limitDown && r.price <= snap.limitUp, `${label} price ${r.price} outside limits`);
+            }
             assert.ok(r.qty > 0, `${label} level qty must be positive`);
         });
     };
@@ -866,6 +874,74 @@ test('24. Deeper resting order volume & closed balance-sheet conservation across
             assert.ok(fz >= 0 && fz <= q + 1e-9, `${a.name} invalid frozenInventory ${pid}: ${fz} > ${q}`);
         });
     });
+});
+
+// 25. Futures has NO daily price limits (+60% / -45% accepted even after daily reset) while Spot enforces ±10%
+test('25. Futures allows orders far beyond ±10% while Spot strictly rejects out-of-band orders', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const sBook = mkt.spotBooks['local|wheat'];
+    const fBook = mkt.futBooks.wheat;
+    sBook.setPriceLimits(10.00, 0.10);
+    fBook.bids = [];
+    fBook.asks = [];
+    fBook.setPriceLimits(10.00, null);
+
+    // Spot strictly rejects +15% and -15%
+    const sHigh = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 11.50, qty: 1 });
+    const sLow = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 8.50, qty: 1 });
+    assert.strictEqual(sHigh.ok, false);
+    assert.strictEqual(sHigh.status, 'REJECTED_PRICE_LIMIT');
+    assert.strictEqual(sLow.ok, false);
+    assert.strictEqual(sLow.status, 'REJECTED_PRICE_LIMIT');
+
+    // Futures accepts +60% (¥16.00) and -45% (¥5.50) and never locks limit-up/down
+    const fHigh = fBook.submitOrder({ orderId: 'FH1', ownerId: 'P1', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 16.00, qty: 10, positionAction: 'open' });
+    const fLow = fBook.submitOrder({ orderId: 'FL1', ownerId: 'P2', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 5.50, qty: 10, positionAction: 'open' });
+    assert.strictEqual(fHigh.ok, true);
+    assert.strictEqual(fLow.ok, true);
+    assert.strictEqual(fBook.isLimitUpLocked(), false);
+    assert.strictEqual(fBook.isLimitDownLocked(), false);
+
+    // After onDailyReset(), futures must remain unlimited while spot refreshes ±10%
+    mkt.onDailyReset();
+    assert.strictEqual(fBook.limitUp, null);
+    assert.strictEqual(fBook.limitDown, null);
+    assert.ok(sBook.limitUp != null && sBook.limitDown != null);
+    const fHigh2 = fBook.submitOrder({ orderId: 'FH2', ownerId: 'P3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 25.00, qty: 10, positionAction: 'open' });
+    assert.strictEqual(fHigh2.ok, true);
+});
+
+// 26. Empty-book delivery forced liquidation fallback closes full position, charges 5% total value, and decrements OI accurately
+test('26. Empty-book delivery default fallback closes full position with 5% total-value fee and exact OI drop', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const ag = mkt.activeRetail[0];
+    mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
+    mkt.futBooks.wheat.bids = [];
+    mkt.futBooks.wheat.asks = [];
+    Object.keys(mkt.spotBooks).forEach(k => { if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 10.00; });
+
+    ag.inventory.wheat = 0;
+    ag.cash = 1000;
+    ag.futPositions.wheat = { side: 'short', qty: 100, lockedQty: 0, entryPrice: 10.00, margin: 200, marginRate: 0.20, maintRate: 0.13, deliveryDay: 4 };
+    mkt.futuresState.wheat.oi = 300;
+    const ins0 = game.state.futures.insuranceFund;
+
+    game.state.time.totalDaysPassed = 4;
+    const res = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(res.defaultCount, 1);
+    assert.strictEqual(ag.liquidationCount, 1);
+    assert.strictEqual(ag.defaultCount, 1);
+    assert.strictEqual(ag.futPositions.wheat, undefined);
+    // 5% of total value (10.00 * 100 = 1000) -> ¥50 fee into insuranceFund, cash = 1000 + 200 - 50 = 1150
+    assert.strictEqual(game.state.futures.insuranceFund, ins0 + 50);
+    assert.strictEqual(ag.cash, 1150);
+    assert.strictEqual(mkt.futuresState.wheat.oi, 200);
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

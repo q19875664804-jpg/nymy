@@ -22,13 +22,14 @@
             taker: 0.0010  // 0.10% Taker
         },
         futures: {
-            maker: 0.0002,      // 0.02% Maker
-            taker: 0.0005,      // 0.05% Taker
-            liquidation: 0.0050 // 0.50% 强平清算费（注入风险准备金）
+            maker: 0.0002,              // 0.02% Maker
+            taker: 0.0005,              // 0.05% Taker
+            liquidation: 0.0050,        // 0.50% 日内爆仓强平清算费（注入风险准备金）
+            deliveryLiquidation: 0.0500 // 5.00% 交割缺资金/缺货强制平仓手续费（按平仓总价值计算）
         }
     };
 
-    const PRICE_LIMIT_BAND = 0.10; // 每日 ±10% 涨跌停限制
+    const PRICE_LIMIT_BAND = 0.10; // 现货每日 ±10% 涨跌停限制（期货取消单日涨跌幅限制）
     const TICK_SCALE = 100;        // 最小变动价位 0.01 元
 
     function toTicks(price) {
@@ -93,7 +94,7 @@
         constructor(key, options = {}) {
             this.key = key;
             this.isFutures = !!options.isFutures;
-            this.bandPct = options.bandPct != null ? options.bandPct : PRICE_LIMIT_BAND;
+            this.bandPct = options.bandPct !== undefined ? options.bandPct : (this.isFutures ? null : PRICE_LIMIT_BAND);
 
             this.bids = []; // 买盘：priceTicks 降序，seq 升序
             this.asks = []; // 卖盘：priceTicks 升序，seq 升序
@@ -134,13 +135,21 @@
 
         setPriceLimits(prevClose, bandPct = this.bandPct) {
             const pc = Math.max(0.05, round2(prevClose));
-            this.bandPct = bandPct;
             this.prevClose = pc;
             this.prevCloseTicks = toTicks(pc);
-            this.limitUpTicks = Math.max(this.prevCloseTicks + 1, Math.round(this.prevCloseTicks * (1 + bandPct)));
-            this.limitDownTicks = Math.max(1, Math.round(this.prevCloseTicks * (1 - bandPct)));
-            this.limitUp = fromTicks(this.limitUpTicks);
-            this.limitDown = fromTicks(this.limitDownTicks);
+            if (bandPct == null || !Number.isFinite(bandPct) || bandPct <= 0) {
+                this.bandPct = null;
+                this.limitUpTicks = null;
+                this.limitDownTicks = null;
+                this.limitUp = null;
+                this.limitDown = null;
+            } else {
+                this.bandPct = bandPct;
+                this.limitUpTicks = Math.max(this.prevCloseTicks + 1, Math.round(this.prevCloseTicks * (1 + bandPct)));
+                this.limitDownTicks = Math.max(1, Math.round(this.prevCloseTicks * (1 - bandPct)));
+                this.limitUp = fromTicks(this.limitUpTicks);
+                this.limitDown = fromTicks(this.limitDownTicks);
+            }
             if (this.lastTradePrice == null) this.lastTradePrice = pc;
             if (this.markPrice == null) this.markPrice = pc;
             if (this.indexPrice == null) this.indexPrice = pc;
@@ -1108,7 +1117,7 @@
                 });
             });
 
-            // 2. 初始化期货真实订单簿（Mark Price、精确 OI、±10% 涨跌停板）
+            // 2. 初始化期货真实订单簿（Mark Price、精确 OI、无单日涨跌幅限制）
             allFutProducts.forEach(pid => {
                 const existingQuote = this.game.state?.futures?.quotes?.[pid];
                 const spots = markets.map(m => this.game.state?.markets?.[m.id]?.currentPrices?.[pid]).filter(x => x > 0);
@@ -1118,13 +1127,13 @@
                 const book = new CLOBOrderBook('FUT|' + pid, {
                     isFutures: true,
                     prevClose,
-                    bandPct: PRICE_LIMIT_BAND,
+                    bandPct: null,
                     onTrade: (t) => this._onFuturesTrade(pid, t),
                     onOrderCanceled: (o, reason, qty) => this._onFutOrderCanceled(o, reason, qty),
                     onStopTriggered: (st, px) => this.game.onPlayerStopTriggered?.('futures', st, px),
                     onOrderRested: (o) => { if (o.ownerId === 'PLAYER' && !this.playerFutOrders.some(x => x.orderId === o.orderId)) this.playerFutOrders.push(o); }
                 });
-                const clampedInit = round2(clamp(initPx, book.limitDown, book.limitUp));
+                const clampedInit = Math.max(0.05, round2(initPx));
                 book.lastTradePrice = clampedInit;
                 book.indexPrice = round2(anchor);
                 book.markPrice = clampedInit;
@@ -1742,7 +1751,7 @@
             const book = this.futBooks[prodId];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const tol = Math.max(10, Math.round(cur * 0.096 * TICK_SCALE));
+            const tol = Math.max(10, Math.round(cur * 0.12 * TICK_SCALE));
             const pool = this.activeFutTraders;
             const isActiveBook = prodId === (this.game.currentFutureProductId || 'wheat');
 
@@ -2114,7 +2123,9 @@
                 if (ownerId === 'PLAYER' || ownerId === 'LIQUIDATION_ENGINE') return;
                 const ag = this.agentMap.get(ownerId);
                 if (!ag) return;
-                const feeRate = order?.isLiquidation ? EXCHANGE_FEES.futures.liquidation : (isMaker ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker);
+                const feeRate = order?.feeRateOverride != null
+                    ? order.feeRateOverride
+                    : (order?.isLiquidation ? EXCHANGE_FEES.futures.liquidation : (isMaker ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker));
                 const fee = Math.round(t.price * t.qty * feeRate);
                 ag.tradeCount += 1;
 
@@ -2128,9 +2139,23 @@
                         const rawEq = releasedMargin + pnl - fee;
                         let credited = 0;
                         if (rawEq < 0) {
-                            const shortfall = Math.abs(rawEq);
-                            if (this.game.state?.futures) {
-                                this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - shortfall);
+                            if (order.isDeliveryLiquidation) {
+                                const owed = Math.abs(rawEq);
+                                const paidFromCash = Math.min(ag.cash, owed);
+                                ag.cash -= paidFromCash;
+                                const bankruptShortfall = owed - paidFromCash;
+                                if (this.game.state?.futures) {
+                                    if (bankruptShortfall > 0) {
+                                        this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - bankruptShortfall);
+                                    } else {
+                                        this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + fee;
+                                    }
+                                }
+                            } else {
+                                const shortfall = Math.abs(rawEq);
+                                if (this.game.state?.futures) {
+                                    this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - shortfall);
+                                }
                             }
                         } else {
                             credited = rawEq;
@@ -2144,7 +2169,8 @@
                         pos.qty = Math.max(0, pos.qty - take);
                         pos.lockedQty = Math.max(0, (pos.lockedQty || 0) - take);
                         if (pos.qty <= 0) delete ag.futPositions[prodId];
-                        ag.lastAction = `${order.isLiquidation ? '强平' : '平仓'} ${prodId} ${take}kg (${pnl >= 0 ? '+' : ''}¥${pnl})`;
+                        const tag = order.isDeliveryLiquidation ? '交割强平' : (order.isLiquidation ? '强平' : '平仓');
+                        ag.lastAction = `${tag} ${prodId} ${take}kg (${pnl >= 0 ? '+' : ''}¥${pnl})`;
                     }
                 } else {
                     const marginRate = order?.marginRate || 0.15;
@@ -2246,12 +2272,80 @@
             }
         }
 
-        // ====== 模拟交易者强制期货交割（实物交割或按现货指数现金交割+违约罚金） ======
+        // ====== 模拟交易者强制期货交割（实物交割；缺资金/缺货则强制平仓并扣平仓总价值 5% 强平手续费） ======
         processAgentFuturesDelivery() {
             const today = this._getToday();
+            const delivLiqRate = EXCHANGE_FEES.futures.deliveryLiquidation || 0.05;
             let physicalCount = 0;
             let defaultCount = 0;
             let deliveredQty = 0;
+
+            const forceCloseDeliveryPosition = (ag, prodId, pos, reasonLabel, spotIdx) => {
+                const closeSide = pos.side === 'long' ? 'sell' : 'buy';
+                const origQty = pos.qty;
+                pos.lockedQty = 0;
+
+                const res = this._submitAgentFutOrder(ag, prodId, {
+                    side: closeSide,
+                    type: 'MARKET',
+                    tif: 'IOC',
+                    qty: origQty,
+                    positionAction: 'close',
+                    isLiquidation: true,
+                    isDeliveryLiquidation: true,
+                    feeRateOverride: delivLiqRate
+                });
+
+                const filledQty = res?.filled || 0;
+                const filledNotional = filledQty > 0 ? res.avgPrice * filledQty : 0;
+                const filledFee = filledQty > 0 ? Math.round(filledNotional * delivLiqRate) : 0;
+
+                let remQty = 0;
+                let remNotional = 0;
+                let remFee = 0;
+                const remPos = ag.futPositions[prodId];
+                if (remPos && remPos.qty > 0) {
+                    remQty = remPos.qty;
+                    const fallbackPx = spotIdx;
+                    remNotional = fallbackPx * remQty;
+                    remFee = Math.round(remNotional * delivLiqRate);
+                    const remPnl = Math.round((fallbackPx - remPos.entryPrice) * remQty * (remPos.side === 'long' ? 1 : -1));
+                    const rawEq = Math.round(remPos.margin + remPnl - remFee);
+                    if (rawEq < 0) {
+                        const owed = Math.abs(rawEq);
+                        const paidFromCash = Math.min(ag.cash, owed);
+                        ag.cash -= paidFromCash;
+                        const bankruptShortfall = owed - paidFromCash;
+                        if (this.game.state?.futures) {
+                            if (bankruptShortfall > 0) {
+                                this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - bankruptShortfall);
+                            } else {
+                                this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + remFee;
+                            }
+                        }
+                    } else {
+                        ag.cash += rawEq;
+                        if (this.game.state?.futures) {
+                            this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + remFee;
+                        }
+                    }
+                    ag.realizedPnL += (remPnl - remFee);
+                    // 仅核销未在订单簿成交的剩余部分 OI（已成交部分已由 _onFuturesTrade 的 oiDelta 核销）
+                    if (this.futuresState[prodId]) {
+                        this.futuresState[prodId].oi = Math.max(0, (this.futuresState[prodId].oi || 0) - remQty);
+                    }
+                    delete ag.futPositions[prodId];
+                }
+
+                const avgClosePx = round2((filledNotional + remNotional) / Math.max(1, origQty));
+                const totalFee = filledFee + remFee;
+                ag.liquidationCount += 1;
+                ag.defaultCount += 1;
+                defaultCount += 1;
+                this.totalAgentDefaults += 1;
+                ag.lastAction = `⚠️ 交割强平 ${prodId} ${origQty}kg (费¥${totalFee})`;
+                return `${reasonLabel}：强制平仓 ${origQty}kg @ ¥${avgClosePx.toFixed(2)}（扣总价值5%强平费 ¥${totalFee}）`;
+            };
 
             this.agents.forEach(ag => {
                 if (ag.status === 'BANKRUPT') return;
@@ -2282,24 +2376,14 @@
                             deliveredQty += pos.qty;
                             detail = `多头实物交割：补尾款 ¥${needPay}，收货 ${pos.qty}kg`;
                             ag.lastAction = `📦 交割入库 ${prodId} ${pos.qty}kg`;
-                        } else {
-                            // 尾款不足：按现货指数价现金交割并罚 2% 违约金进风险准备金
-                            const grossPnl = (spotIdx - pos.entryPrice) * pos.qty;
-                            const penalty = Math.round(spotIdx * pos.qty * 0.02);
-                            const rawReturn = Math.round(pos.margin + grossPnl - penalty);
-                            if (rawReturn < 0) {
-                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - Math.abs(rawReturn));
-                            } else {
-                                ag.cash += rawReturn;
-                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + penalty;
+                            if (this.futuresState[prodId]) {
+                                this.futuresState[prodId].oi = Math.max(0, (this.futuresState[prodId].oi || 0) - pos.qty);
                             }
-                            ag.realizedPnL += Math.round(grossPnl - penalty);
-                            ag.defaultCount += 1;
-                            defaultCount += 1;
-                            this.totalAgentDefaults += 1;
+                            delete ag.futPositions[prodId];
+                        } else {
+                            // 尾款不足：强制平仓并扣平仓总价值 5% 强平手续费
                             evKind = 'DELIVERY_DEFAULT';
-                            detail = `多头尾款不足：按现货指数 ¥${spotIdx.toFixed(2)} 结算（罚2% ¥${penalty}）`;
-                            ag.lastAction = `⚠️ 交割违约 ${prodId} (${pos.qty}kg)`;
+                            detail = forceCloseDeliveryPosition(ag, prodId, pos, '多头交割资金不足', spotIdx);
                         }
                     } else {
                         const avail = ag.availInventory(prodId);
@@ -2316,39 +2400,16 @@
                             deliveredQty += pos.qty;
                             detail = `空头实物交割：交货 ${pos.qty}kg，收款 ¥${receive}`;
                             ag.lastAction = `📦 交割出库 ${prodId} ${pos.qty}kg`;
+                            if (this.futuresState[prodId]) {
+                                this.futuresState[prodId].oi = Math.max(0, (this.futuresState[prodId].oi || 0) - pos.qty);
+                            }
+                            delete ag.futPositions[prodId];
                         } else {
-                            // 缺货部分按现货指数价现金交割并罚 5% 违约金进风险准备金
-                            const delivered = Math.max(0, avail);
-                            const shortage = pos.qty - delivered;
-                            if (delivered > 0) {
-                                ag.inventory[prodId] = Math.max(0, (ag.inventory[prodId] || 0) - delivered);
-                                ag.cash += Math.round(pos.entryPrice * delivered);
-                                deliveredQty += delivered;
-                            }
-                            const shortagePnl = (pos.entryPrice - spotIdx) * shortage;
-                            const penalty = Math.round(spotIdx * shortage * 0.05);
-                            const rawMarginReturn = Math.round(pos.margin + shortagePnl - penalty);
-                            if (rawMarginReturn < 0) {
-                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - Math.abs(rawMarginReturn));
-                            } else {
-                                ag.cash += rawMarginReturn;
-                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + penalty;
-                            }
-                            ag.realizedPnL += Math.round(shortagePnl - penalty);
-                            ag.defaultCount += 1;
-                            defaultCount += 1;
-                            this.totalAgentDefaults += 1;
+                            // 货物不足：整笔强制平仓并扣平仓总价值 5% 强平手续费
                             evKind = 'DELIVERY_DEFAULT';
-                            detail = `空头缺货违约：实交${delivered}kg，缺${shortage}kg按指数¥${spotIdx.toFixed(2)}结算（罚5% ¥${penalty}）`;
-                            ag.lastAction = `⚠️ 空头交割缺货 ${prodId} (${shortage}kg)`;
+                            detail = forceCloseDeliveryPosition(ag, prodId, pos, '空头交割货物不足', spotIdx);
                         }
                     }
-
-                    // 精确核销未平仓持仓量 OI
-                    if (this.futuresState[prodId]) {
-                        this.futuresState[prodId].oi = Math.max(0, (this.futuresState[prodId].oi || 0) - pos.qty);
-                    }
-                    delete ag.futPositions[prodId];
 
                     const ev = {
                         ts: Date.now(),
@@ -2600,7 +2661,7 @@
                 this._rebuildIndexes();
             }
 
-            // 4. 更新全部现货/期货订单簿新一日 ±10% 涨跌停板
+            // 4. 更新全部现货订单簿新一日 ±10% 涨跌停板；期货保持无单日涨跌幅限制（仅更新昨结价）
             Object.values(this.spotBooks).forEach(book => {
                 const close = book.lastTradePrice || book.prevClose || 15;
                 book.setPriceLimits(close, PRICE_LIMIT_BAND);
@@ -2611,7 +2672,7 @@
             });
             Object.entries(this.futBooks).forEach(([pid, book]) => {
                 const settle = book.markPrice || book.lastTradePrice || book.prevClose || 15;
-                book.setPriceLimits(settle, PRICE_LIMIT_BAND);
+                book.setPriceLimits(settle, null);
                 book.dayVolume = 0;
                 book.dayTurnover = 0;
                 book.dayHigh = settle;
