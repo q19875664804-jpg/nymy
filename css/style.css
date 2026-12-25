@@ -1010,7 +1010,30 @@ button {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
     margin-bottom: 8px;
+}
+.orderbook-header-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.ob-depth-select {
+    background: rgba(12, 20, 26, 0.9);
+    color: var(--gold);
+    border: 1px solid rgba(244, 200, 107, 0.35);
+    border-radius: 6px;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    cursor: pointer;
+    outline: none;
+}
+.ob-depth-select:hover,
+.ob-depth-select:focus {
+    border-color: var(--gold);
 }
 
 .orderbook-title {
@@ -1048,23 +1071,41 @@ button {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 11px;
     line-height: 1.5;
-    min-height: 175px;
-    max-height: 190px;
-    overflow: hidden;
+    min-height: 210px;
+    max-height: 300px;
+    overflow-y: auto;
+    overflow-x: hidden;
     display: flex;
     flex-direction: column;
     gap: 2px;
+    padding-right: 2px;
 }
 
 .ob-row {
     position: relative;
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    gap: 4px;
     padding: 1px 6px;
     border-radius: 4px;
     cursor: pointer;
     overflow: hidden;
+    flex-shrink: 0;
     z-index: 1;
+}
+.ob-row .ob-px-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+}
+.ob-lvl-tag {
+    font-size: 9px;
+    opacity: 0.58;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+    min-width: 20px;
 }
 .ob-row:hover {
     filter: brightness(1.2);
@@ -1753,8 +1794,8 @@ select option {
         height: 280px;
     }
     .ob-list {
-        min-height: 205px;
-        max-height: 225px;
+        min-height: 240px;
+        max-height: 380px;
     }
     #bottom-nav {
         justify-content: center;
@@ -1794,6 +1835,10 @@ select option {
     }
     .ob-list {
         font-size: 10px;
+        max-height: 240px;
+    }
+    .ob-lvl-tag {
+        display: none;
     }
     .trade-tape {
         font-size: 9px;

@@ -36,9 +36,9 @@
             </div>
 
             <div class="status-actions">
-                <button id="btn-floating-participants" type="button" class="btn btn-dock" title="查看全部 120 位虚拟农场主、粮商、基金真实资金、交割与爆仓榜">
+                <button id="btn-floating-participants" type="button" class="btn btn-dock" title="查看全部 160 位虚拟农场主、粮商、基金、套利者与散户真实资金、交割与爆仓榜">
                     <span>👥 生态</span>
-                    <span id="floating-participants-badge" class="dock-badge" style="background:var(--green-2);">120</span>
+                    <span id="floating-participants-badge" class="dock-badge" style="background:var(--green-2);">160</span>
                 </button>
                 <button id="btn-floating-contracts" type="button" class="btn btn-dock" title="查看待交割期货合约">
                     <span>📑 交割</span>
@@ -227,8 +227,16 @@
                     <div class="terminal-col-right">
                         <div class="orderbook-panel">
                             <div class="orderbook-header-row">
-                                <span class="orderbook-title">📊 实时十档 CLOB 盘口（点击价格填入委托）</span>
-                                <span class="badge mono-num">总卖 <span id="spot-ask-qty">0</span> / 总买 <span id="spot-bid-qty">0</span></span>
+                                <span class="orderbook-title">📊 实时 CLOB 深度盘口（最高50档）</span>
+                                <div class="orderbook-header-right">
+                                    <select id="spot-depth-select" class="ob-depth-select" aria-label="现货盘口档位">
+                                        <option value="10">10档</option>
+                                        <option value="20">20档</option>
+                                        <option value="30">30档</option>
+                                        <option value="50" selected>50档</option>
+                                    </select>
+                                    <span class="badge mono-num">总卖 <span id="spot-ask-qty">0</span> / 总买 <span id="spot-bid-qty">0</span></span>
+                                </div>
                             </div>
                             <div class="exchange-meta-strip mono-num">
                                 <span id="spot-limit-band">涨跌停 ¥0.00 ~ ¥0.00</span>
@@ -242,7 +250,7 @@
                                 <div class="orderbook-side asks">
                                     <div class="ob-head"><span>卖价</span><span>数量</span></div>
                                     <div id="spot-asks-list" class="ob-list"></div>
-                                    <div class="ob-total">卖盘深度</div>
+                                    <div class="ob-total">卖盘 <span id="spot-ask-levels">0</span>/50档</div>
                                 </div>
                                 <div class="orderbook-mid">
                                     <span class="ob-last">最新成交</span>
@@ -254,7 +262,7 @@
                                 <div class="orderbook-side bids">
                                     <div class="ob-head"><span>买价</span><span>数量</span></div>
                                     <div id="spot-bids-list" class="ob-list"></div>
-                                    <div class="ob-total">买盘深度</div>
+                                    <div class="ob-total">买盘 <span id="spot-bid-levels">0</span>/50档</div>
                                 </div>
                             </div>
                         </div>
@@ -427,8 +435,16 @@
                     <div class="terminal-col-right">
                         <div class="orderbook-panel">
                             <div class="orderbook-header-row">
-                                <span class="orderbook-title">📉 期货十档 CLOB 盘口（点击价格填入）</span>
-                                <span class="badge mono-num">总卖 <span id="fut-ask-qty">0</span> / 总买 <span id="fut-bid-qty">0</span></span>
+                                <span class="orderbook-title">📉 期货 CLOB 深度盘口（最高50档）</span>
+                                <div class="orderbook-header-right">
+                                    <select id="fut-depth-select" class="ob-depth-select" aria-label="期货盘口档位">
+                                        <option value="10">10档</option>
+                                        <option value="20">20档</option>
+                                        <option value="30">30档</option>
+                                        <option value="50" selected>50档</option>
+                                    </select>
+                                    <span class="badge mono-num">总卖 <span id="fut-ask-qty">0</span> / 总买 <span id="fut-bid-qty">0</span></span>
+                                </div>
                             </div>
                             <div id="fut-ob-imbalance" class="ob-imbalance-bar" title="期货五档买卖失衡比率（红买 / 绿卖）">
                                 <div class="ob-imb-buy" style="width:50%"></div>
@@ -438,7 +454,7 @@
                                 <div class="orderbook-side asks">
                                     <div class="ob-head"><span>卖价</span><span>数量</span></div>
                                     <div id="fut-asks-list" class="ob-list"></div>
-                                    <div class="ob-total">卖盘深度</div>
+                                    <div class="ob-total">卖盘 <span id="fut-ask-levels">0</span>/50档</div>
                                 </div>
                                 <div class="orderbook-mid">
                                     <span class="ob-last">最新价</span>
@@ -450,7 +466,7 @@
                                 <div class="orderbook-side bids">
                                     <div class="ob-head"><span>买价</span><span>数量</span></div>
                                     <div id="fut-bids-list" class="ob-list"></div>
-                                    <div class="ob-total">买盘深度</div>
+                                    <div class="ob-total">买盘 <span id="fut-bid-levels">0</span>/50档</div>
                                 </div>
                             </div>
                         </div>
@@ -866,23 +882,23 @@
         </div>
     </div>
 
-    <!-- 7. 真实市场生态与 120 位虚拟交易者账户面板 -->
+    <!-- 7. 真实市场生态与 160 位虚拟交易者账户面板 -->
     <div id="modal-participants" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="eco-modal-title">
         <div class="modal-box news-modal-box" style="max-width:900px;">
             <div class="modal-header">
-                <h3 id="eco-modal-title">👥 120 位真实交易者账户与期货交割生态</h3>
+                <h3 id="eco-modal-title">👥 160 位真实交易者、市场套利者与期货交割生态</h3>
                 <button id="btn-close-participants-modal" type="button" class="btn-close" aria-label="关闭">×</button>
             </div>
             <div class="modal-body list-vertical">
                 <div class="eco-summary-grid mono-num">
-                    <div class="eco-stat"><span>存活交易者</span><b id="eco-active-count" class="text-up">120</b></div>
+                    <div class="eco-stat"><span>存活交易者</span><b id="eco-active-count" class="text-up">160</b></div>
                     <div class="eco-stat"><span>破产淘汰</span><b id="eco-bankrupt-count" style="color:var(--orange);">0</b></div>
                     <div class="eco-stat"><span>累计爆仓</span><b id="eco-liq-count" style="color:var(--gold);">0</b></div>
                     <div class="eco-stat"><span>实物交割</span><b id="eco-delivery-count" style="color:var(--mint);">0</b></div>
                     <div class="eco-stat"><span>总流动现金</span><b id="eco-total-cash" style="color:var(--blue);">¥0</b></div>
                 </div>
                 <div class="eco-controls-row">
-                    <input id="eco-search-input" type="text" class="form-control" placeholder="搜索农场/粮商/基金/散户名称...">
+                    <input id="eco-search-input" type="text" class="form-control" placeholder="搜索农场/粮商/基金/套利者/散户名称...">
                     <select id="eco-sort-select" class="form-control" aria-label="排序方式">
                         <option value="equity" selected>按总净资产排序</option>
                         <option value="pnl">按累计盈亏排序</option>
@@ -892,6 +908,7 @@
                 </div>
                 <div class="eco-filter-bar">
                     <button type="button" class="ledger-tab-btn active" data-eco-filter="all">全部角色</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="arbitrageur">⚖️ 套利者 (40)</button>
                     <button type="button" class="ledger-tab-btn" data-eco-filter="farmer">🌾 农场主 (48)</button>
                     <button type="button" class="ledger-tab-btn" data-eco-filter="merchant">🏪 区域粮商 (20)</button>
                     <button type="button" class="ledger-tab-btn" data-eco-filter="fund">🏦 期货基金 (20)</button>
@@ -905,7 +922,7 @@
                 <div id="participants-list" class="eco-list-grid"></div>
                 <div class="eco-page-bar">
                     <button id="eco-page-prev" type="button" class="btn btn-secondary btn-sm">‹ 上一页</button>
-                    <span id="eco-page-info" class="mono-num">第 1 / 5 页 (共 120 位)</span>
+                    <span id="eco-page-info" class="mono-num">第 1 / 7 页 (共 160 位)</span>
                     <button id="eco-page-next" type="button" class="btn btn-secondary btn-sm">下一页 ›</button>
                 </div>
             </div>

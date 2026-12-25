@@ -245,6 +245,8 @@ class GameEngine {
             goods: 'flour'
         };
         this.currentFutureProductId = 'wheat';
+        this.spotOrderBookLevels = 50;
+        this.futOrderBookLevels = 50;
         this.futuresPosFilter = 'all'; // 默认展示全部品种持仓，防止遗漏交割
         this.farmPage = 0;
         this.farmPageSize = 48;
@@ -4547,42 +4549,52 @@ class GameEngine {
 
     _renderSpotOrderBook(marketId, prodId) {
         if (!this.multiAgentMarket) return;
-        const snap = this.multiAgentMarket.getOrderBookSnapshot(marketId, prodId);
+        const lv = Math.max(1, Math.min(50, Number(this.spotOrderBookLevels) || 50));
+        const snap = this.multiAgentMarket.getOrderBookSnapshot(marketId, prodId, lv);
         const asksEl = document.getElementById('spot-asks-list');
         const bidsEl = document.getElementById('spot-bids-list');
         const lastEl = document.getElementById('spot-last-trade');
         const spreadEl = document.getElementById('spot-spread');
         const bidQtyEl = document.getElementById('spot-bid-qty');
         const askQtyEl = document.getElementById('spot-ask-qty');
+        const bidLvEl = document.getElementById('spot-bid-levels');
+        const askLvEl = document.getElementById('spot-ask-levels');
         const tapeEl = document.getElementById('spot-trade-tape');
         const bandEl = document.getElementById('spot-limit-band');
         const imbEl = document.getElementById('spot-ob-imbalance');
         const badgeEl = document.getElementById('market-status-badge');
         if (!asksEl || !bidsEl) return;
 
-        const asks = (snap.asks || []).slice(0, 8).reverse();
-        const bids = (snap.bids || []).slice(0, 8);
+        const prevAskScroll = asksEl.scrollTop;
+        const prevBidScroll = bidsEl.scrollTop;
+        const asks = (snap.asks || []).slice(0, lv); // 卖1 -> 卖N 由优到远，便于滚屏浏览最高50档
+        const bids = (snap.bids || []).slice(0, lv); // 买1 -> 买N 由优到远
         const maxSideQty = Math.max(1, ...asks.map(r => r.qty), ...bids.map(r => r.qty));
 
-        asksEl.innerHTML = asks.map(r => {
+        asksEl.innerHTML = asks.map((r, idx) => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
             const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
-            return `<div class="ob-row ask ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillSpotLimitPrice(${r.price})">
+            return `<div class="ob-row ask ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillSpotLimitPrice(${r.price})" title="卖${idx + 1} · ¥${r.price.toFixed(2)} · 挂单${Math.round(r.qty)} (${r.orderCount}笔)">
                 <div class="ob-depth-bar" style="width:${wPct}%"></div>
-                <span>${r.price.toFixed(2)}${mine}</span>
+                <span class="ob-px-wrap"><span class="ob-lvl-tag">卖${idx + 1}</span><span>${r.price.toFixed(2)}${mine}</span></span>
                 <span>${Math.round(r.qty)}</span>
             </div>`;
         }).join('') || '<div class="ob-row ask">封板/无卖盘</div>';
 
-        bidsEl.innerHTML = bids.map(r => {
+        bidsEl.innerHTML = bids.map((r, idx) => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
             const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
-            return `<div class="ob-row bid ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillSpotLimitPrice(${r.price})">
+            return `<div class="ob-row bid ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillSpotLimitPrice(${r.price})" title="买${idx + 1} · ¥${r.price.toFixed(2)} · 挂单${Math.round(r.qty)} (${r.orderCount}笔)">
                 <div class="ob-depth-bar" style="width:${wPct}%"></div>
-                <span>${r.price.toFixed(2)}${mine}</span>
+                <span class="ob-px-wrap"><span class="ob-lvl-tag">买${idx + 1}</span><span>${r.price.toFixed(2)}${mine}</span></span>
                 <span>${Math.round(r.qty)}</span>
             </div>`;
         }).join('') || '<div class="ob-row bid">封板/无买盘</div>';
+
+        asksEl.scrollTop = prevAskScroll;
+        bidsEl.scrollTop = prevBidScroll;
+        if (askLvEl) askLvEl.innerText = snap.askLevels != null ? snap.askLevels : asks.length;
+        if (bidLvEl) bidLvEl.innerText = snap.bidLevels != null ? snap.bidLevels : bids.length;
 
         if (lastEl) lastEl.innerText = snap.last != null ? `¥${Number(snap.last).toFixed(2)}` : '—';
         if (spreadEl) {
@@ -4617,34 +4629,44 @@ class GameEngine {
 
     _renderFutOrderBook(prodId) {
         if (!this.multiAgentMarket) return;
-        const snap = this.multiAgentMarket.getFuturesBookSnapshot(prodId);
+        const lv = Math.max(1, Math.min(50, Number(this.futOrderBookLevels) || 50));
+        const snap = this.multiAgentMarket.getFuturesBookSnapshot(prodId, lv);
         const asksEl = document.getElementById('fut-asks-list');
         const bidsEl = document.getElementById('fut-bids-list');
+        const askLvEl = document.getElementById('fut-ask-levels');
+        const bidLvEl = document.getElementById('fut-bid-levels');
         if (!asksEl || !bidsEl) return;
 
-        const asks = (snap.asks || []).slice(0, 8).reverse();
-        const bids = (snap.bids || []).slice(0, 8);
+        const prevAskScroll = asksEl.scrollTop;
+        const prevBidScroll = bidsEl.scrollTop;
+        const asks = (snap.asks || []).slice(0, lv);
+        const bids = (snap.bids || []).slice(0, lv);
         const maxSideQty = Math.max(1, ...asks.map(r => r.qty), ...bids.map(r => r.qty));
 
-        asksEl.innerHTML = asks.map(r => {
+        asksEl.innerHTML = asks.map((r, idx) => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
             const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
-            return `<div class="ob-row ask ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillFutLimitPrice(${r.price})">
+            return `<div class="ob-row ask ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillFutLimitPrice(${r.price})" title="卖${idx + 1} · ¥${r.price.toFixed(2)} · 挂单${Math.round(r.qty)}kg (${r.orderCount}笔)">
                 <div class="ob-depth-bar" style="width:${wPct}%"></div>
-                <span>${r.price.toFixed(2)}${mine}</span>
+                <span class="ob-px-wrap"><span class="ob-lvl-tag">卖${idx + 1}</span><span>${r.price.toFixed(2)}${mine}</span></span>
                 <span>${Math.round(r.qty)}</span>
             </div>`;
         }).join('') || '<div class="ob-row ask">封板/无卖盘</div>';
 
-        bidsEl.innerHTML = bids.map(r => {
+        bidsEl.innerHTML = bids.map((r, idx) => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
             const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
-            return `<div class="ob-row bid ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillFutLimitPrice(${r.price})">
+            return `<div class="ob-row bid ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillFutLimitPrice(${r.price})" title="买${idx + 1} · ¥${r.price.toFixed(2)} · 挂单${Math.round(r.qty)}kg (${r.orderCount}笔)">
                 <div class="ob-depth-bar" style="width:${wPct}%"></div>
-                <span>${r.price.toFixed(2)}${mine}</span>
+                <span class="ob-px-wrap"><span class="ob-lvl-tag">买${idx + 1}</span><span>${r.price.toFixed(2)}${mine}</span></span>
                 <span>${Math.round(r.qty)}</span>
             </div>`;
         }).join('') || '<div class="ob-row bid">封板/无买盘</div>';
+
+        asksEl.scrollTop = prevAskScroll;
+        bidsEl.scrollTop = prevBidScroll;
+        if (askLvEl) askLvEl.innerText = snap.askLevels != null ? snap.askLevels : asks.length;
+        if (bidLvEl) bidLvEl.innerText = snap.bidLevels != null ? snap.bidLevels : bids.length;
 
         const lastEl = document.getElementById('fut-last-trade');
         if (lastEl) lastEl.innerText = snap.last != null ? `¥${Number(snap.last).toFixed(2)}` : '—';
@@ -4810,6 +4832,7 @@ class GameEngine {
         chEl.innerText = `${Number(pct) >= 0 ? '+' + pct : pct}%`;
         chEl.className = `info-val mono-num ${Number(pct) >= 0 ? 'text-up' : 'text-down'}`;
 
+        this.multiAgentMarket?.ensureBookDepth(marketId, prodId);
         this.renderSpotArbRadar(prodId, marketId);
         this._renderSpotOrderBook(marketId, prodId);
         this._renderPlayerOrders();
@@ -5094,6 +5117,7 @@ class GameEngine {
         const metric = document.getElementById('future-basis-val');
         if (metric) metric.innerText = `${basis >= 0 ? '+' : ''}${basis.toFixed(2)}%`;
 
+        this.multiAgentMarket?.ensureFutBookDepth(selected.productId);
         this._renderFutOrderBook(selected.productId);
         this._refreshFuturesOrderPreview(selected.productId);
 
@@ -5925,6 +5949,17 @@ class GameEngine {
         document.getElementById('eco-page-next')?.addEventListener('click', () => {
             this.currentEcoPage = (this.currentEcoPage || 0) + 1;
             this.renderParticipantsModal();
+        });
+
+        document.getElementById('spot-depth-select')?.addEventListener('change', (e) => {
+            this.spotOrderBookLevels = Math.max(1, Math.min(50, parseInt(e.target.value, 10) || 50));
+            const marketId = document.getElementById('market-select')?.value || MARKETS_CONFIG[0].id;
+            const prodId = document.getElementById('crop-market-select')?.value || Object.keys(CROPS_CONFIG)[0];
+            this._renderSpotOrderBook(marketId, prodId);
+        });
+        document.getElementById('fut-depth-select')?.addEventListener('change', (e) => {
+            this.futOrderBookLevels = Math.max(1, Math.min(50, parseInt(e.target.value, 10) || 50));
+            this._renderFutOrderBook(this.currentFutureProductId);
         });
 
         document.getElementById('btn-audio-toggle')?.addEventListener('click', () => {
