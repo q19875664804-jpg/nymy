@@ -221,6 +221,10 @@ class GameEngine {
         this.currentSpotLedgerTab = 'orders'; // orders | stops | fills
         this.currentFutLedgerTab = 'positions'; // positions | orders | stops | fills
         this.currentEcoFilter = 'all'; // all | farmer | merchant | fund | retail | bankrupt
+        this.currentEcoSearch = '';
+        this.currentEcoSort = 'equity'; // equity | pnl | liq | delivery
+        this.currentEcoPage = 0;
+        this.ecoPageSize = 24;
         this._lastChartDrawKey = '';
         this._lastFutChartDrawKey = '';
         this.timerInterval = null;
@@ -3291,13 +3295,15 @@ class GameEngine {
                         this.addLog(`📦 期货多头实物交割成功：支付尾款 ¥${needPay.toLocaleString()}（开仓总货款 ¥${totalCost.toLocaleString()} − 已付保证金 ¥${Math.round(p.margin).toLocaleString()}），入库 ${size}${unit}【${cfg.name}】。`);
                         this.showToast(`📦 多头交割完成：入库 ${size}${unit} ${cfg.name}`, 'success');
                     } else {
-                        // 资金或仓容不足时，按交割日现价执行现金交割并扣除2%违约手续费（保护玩家保证金不被全额没收）
-                        const grossPnl = (q.price - p.entryPrice) * size;
-                        const penalty = Math.round(q.price * size * 0.02);
+                        // 资金或仓容不足时，按现货指数价执行现金交割并扣除2%违约手续费注入风险准备金
+                        const spotIdx = q.indexPrice || q.price;
+                        const grossPnl = (spotIdx - p.entryPrice) * size;
+                        const penalty = Math.round(spotIdx * size * 0.02);
                         const finalReturn = Math.max(0, Math.round(p.margin + grossPnl - penalty));
                         this.state.cash += finalReturn;
-                        this.addLog(`⚠️ 期货多头转现金交割：因尾款或仓容不足，按现价 ¥${q.price} 结算（扣除2%转交割费 ¥${penalty}），退回净额 ¥${finalReturn.toLocaleString()}。`);
-                        this.showToast(`⚠️ ${cfg.name}多头因尾款/仓容不足已自动转现金交割`, 'warn');
+                        this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + penalty;
+                        this.addLog(`⚠️ 期货多头转现金交割：因尾款或仓容不足，按现货指数 ¥${spotIdx.toFixed(2)} 结算（罚2% ¥${penalty}），退回净额 ¥${finalReturn.toLocaleString()}。`);
+                        this.showToast(`⚠️ ${cfg.name}多头因尾款/仓容不足已按现货指数现金交割`, 'warn');
                     }
                 } else {
                     const stock = this.getWarehouseItemCount(p.productId);
@@ -3313,14 +3319,19 @@ class GameEngine {
                         const shortage = size - delivered;
                         if (delivered > 0) this.consumeWarehouseItem(p.productId, delivered);
                         const deliveredCash = Math.round(p.entryPrice * delivered);
-                        const shortagePnl = (p.entryPrice - q.price) * shortage;
-                        const penalty = Math.round(q.price * shortage * 0.05);
+                        const spotIdx = q.indexPrice || q.price;
+                        const shortagePnl = (p.entryPrice - spotIdx) * shortage;
+                        const penalty = Math.round(spotIdx * shortage * 0.05);
                         const netMarginReturn = Math.max(0, Math.round(p.margin + shortagePnl - penalty));
                         this.state.cash += deliveredCash + netMarginReturn;
                         this.state.finance.totalRevenue += deliveredCash;
-                        this.addLog(`⚠️ 期货空头部分交割：实交现货 ${delivered}${unit}（收款 ¥${deliveredCash}），缺货 ${shortage}${unit} 按现价差额及5%违约金结算，退回保证金余值 ¥${netMarginReturn.toLocaleString()}。`);
-                        this.showToast(`⚠️ ${cfg.name}空头库存不足，缺口已按违约金强平结算`, 'warn');
+                        this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + penalty;
+                        this.addLog(`⚠️ 期货空头部分交割：实交现货 ${delivered}${unit}（收款 ¥${deliveredCash}），缺货 ${shortage}${unit} 按现货指数 ¥${spotIdx.toFixed(2)} 及5%违约金(¥${penalty})结算，退回 ¥${netMarginReturn.toLocaleString()}。`);
+                        this.showToast(`⚠️ ${cfg.name}空头库存不足，缺口已按现货指数违约结算`, 'warn');
                     }
+                }
+                if (this.multiAgentMarket?.futuresState?.[p.productId]) {
+                    this.multiAgentMarket.futuresState[p.productId].oi = Math.max(0, (this.multiAgentMarket.futuresState[p.productId].oi || 0) - size);
                 }
             } else {
                 remaining.push(p);
@@ -5495,6 +5506,17 @@ class GameEngine {
         }
     }
 
+    onAgentDelivery(ev) {
+        if (!ev) return;
+        const prodName = this.getItemName(ev.prodId);
+        const icon = ev.kind === 'DELIVERY_PHYSICAL' ? '📦' : '⚠️';
+        this.addLog(`${icon} 对手期货交割：【${ev.name}】(${ev.type}) ${prodName} — ${ev.detail}`);
+        if (this.state.news && ev.kind === 'DELIVERY_PHYSICAL') {
+            this.state.news.unshift({ title: `📦 ${ev.name} 完成实物交割`, text: `${prodName} ${ev.qty}kg · ${ev.detail}`, time: `第${this.state.time.totalDaysPassed}天` });
+            if (this.state.news.length > 200) this.state.news.pop();
+        }
+    }
+
     onAgentBankrupt(ev) {
         if (!ev) return;
         const msg = `☠️ 市场淘汰破产：【${ev.name}】(${ev.type}) 净资产仅剩 ¥${ev.equity}，已强制撤销全部挂单并破产退出市场！`;
@@ -5515,6 +5537,7 @@ class GameEngine {
         setTxt('eco-active-count', `${snap.activeCount}`);
         setTxt('eco-bankrupt-count', `${snap.bankruptCount}`);
         setTxt('eco-liq-count', `${snap.totalLiquidations}`);
+        setTxt('eco-delivery-count', `${snap.totalDeliveries || 0}`);
         setTxt('eco-total-cash', `¥${snap.totalCash.toLocaleString()}`);
 
         document.querySelectorAll('[data-eco-filter]').forEach(btn => {
@@ -5524,40 +5547,70 @@ class GameEngine {
         const feedEl = document.getElementById('participants-liq-feed');
         if (feedEl) {
             feedEl.innerHTML = snap.liquidationFeed.length
-                ? snap.liquidationFeed.slice(0, 12).map(ev => {
+                ? snap.liquidationFeed.slice(0, 16).map(ev => {
                     const tStr = typeof formatClock === 'function' ? formatClock(ev.ts) : '';
                     if (ev.kind === 'BANKRUPT') {
                         return `<div class="eco-feed-item bankrupt"><span class="mono-num">[${tStr}]</span> ☠️ <b>${ev.name}</b> (${ev.type}) 破产退出（净值 ¥${ev.equity}）</div>`;
                     }
+                    if (ev.kind === 'DELIVERY_PHYSICAL') {
+                        return `<div class="eco-feed-item delivery"><span class="mono-num">[${tStr}]</span> 📦 <b>${ev.name}</b> ${this.getItemName(ev.prodId)} — ${ev.detail}</div>`;
+                    }
+                    if (ev.kind === 'DELIVERY_DEFAULT') {
+                        return `<div class="eco-feed-item liq"><span class="mono-num">[${tStr}]</span> ⚠️ <b>${ev.name}</b> ${this.getItemName(ev.prodId)} — ${ev.detail}</div>`;
+                    }
                     return `<div class="eco-feed-item liq"><span class="mono-num">[${tStr}]</span> 💥 <b>${ev.name}</b> ${this.getItemName(ev.prodId)}${ev.side === 'long' ? '多' : '空'} ${ev.qty}kg 爆仓强平 @ ¥${Number(ev.price).toFixed(2)}</div>`;
                 }).join('')
-                : '<div class="sub-hint" style="padding:6px;">暂无爆仓或破产事件 — 拉升或砸盘期货标记价格即可真实引爆高杠杆对手盘！</div>';
+                : '<div class="sub-hint" style="padding:6px;">暂无爆仓、破产或交割事件 — 推进天数即可看到到期实物交割，拉升/砸盘期货可引爆杠杆对手盘！</div>';
         }
 
         const listEl = document.getElementById('participants-list');
         if (!listEl) return;
-        const rows = snap.participants.filter(p => {
-            if (filter === 'all') return true;
-            if (filter === 'bankrupt') return p.status === 'BANKRUPT';
-            return p.type === filter;
+
+        const q = (this.currentEcoSearch || '').trim().toLowerCase();
+        const sortBy = this.currentEcoSort || 'equity';
+        const filtered = snap.participants.filter(p => {
+            if (filter === 'bankrupt' && p.status !== 'BANKRUPT') return false;
+            else if (filter !== 'all' && filter !== 'bankrupt' && p.type !== filter) return false;
+            if (q && !p.name.toLowerCase().includes(q) && !p.typeLabel.toLowerCase().includes(q)) return false;
+            return true;
         });
 
-        if (!rows.length) {
-            listEl.innerHTML = '<div class="sub-hint" style="grid-column:1/-1;padding:18px;text-align:center;">该分类下暂无参与者</div>';
+        filtered.sort((a, b) => {
+            if (a.status === 'BANKRUPT' && b.status !== 'BANKRUPT' && filter !== 'bankrupt') return 1;
+            if (a.status !== 'BANKRUPT' && b.status === 'BANKRUPT' && filter !== 'bankrupt') return -1;
+            if (sortBy === 'pnl') return b.pnl - a.pnl;
+            if (sortBy === 'liq') return b.liquidationCount - a.liquidationCount || b.equity - a.equity;
+            if (sortBy === 'delivery') return (b.deliveryCount + b.defaultCount) - (a.deliveryCount + a.defaultCount) || b.equity - a.equity;
+            return b.equity - a.equity;
+        });
+
+        const pageSize = this.ecoPageSize || 24;
+        const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+        this.currentEcoPage = Math.max(0, Math.min(this.currentEcoPage || 0, totalPages - 1));
+        const pageRows = filtered.slice(this.currentEcoPage * pageSize, (this.currentEcoPage + 1) * pageSize);
+
+        setTxt('eco-page-info', `第 ${this.currentEcoPage + 1} / ${totalPages} 页 (共 ${filtered.length} 位)`);
+        const prevBtn = document.getElementById('eco-page-prev');
+        const nextBtn = document.getElementById('eco-page-next');
+        if (prevBtn) prevBtn.disabled = this.currentEcoPage <= 0;
+        if (nextBtn) nextBtn.disabled = this.currentEcoPage >= totalPages - 1;
+
+        if (!pageRows.length) {
+            listEl.innerHTML = '<div class="sub-hint" style="grid-column:1/-1;padding:18px;text-align:center;">未匹配到符合条件的市场参与者</div>';
             return;
         }
 
-        listEl.innerHTML = rows.map(p => {
+        listEl.innerHTML = pageRows.map(p => {
             const mName = (MARKETS_CONFIG.find(m => m.id === p.homeMarket) || {}).shortName || p.homeMarket;
-            const statusCls = p.status === 'BANKRUPT' ? 'eco-status-bankrupt' : (p.liquidationCount > 0 ? 'eco-status-warn' : 'eco-status-active');
-            const statusTxt = p.status === 'BANKRUPT' ? '☠️ 已破产' : (p.liquidationCount > 0 ? `⚠️ 爆仓×${p.liquidationCount}` : '正常交易');
+            const statusCls = p.status === 'BANKRUPT' ? 'eco-status-bankrupt' : (p.liquidationCount > 0 || p.defaultCount > 0 ? 'eco-status-warn' : 'eco-status-active');
+            const statusTxt = p.status === 'BANKRUPT' ? '☠️ 已破产' : (p.liquidationCount > 0 ? `⚠️ 爆仓×${p.liquidationCount}` : (p.deliveryCount > 0 ? `📦 交割×${p.deliveryCount}` : '正常交易'));
             const invTxt = p.topInv.length
                 ? p.topInv.map(i => `${this.getItemIcon(i.prodId)}${this.getItemName(i.prodId)}:${i.qty}`).join(' · ')
                 : '无现货库存';
             const futTxt = p.futPositions.length
                 ? p.futPositions.map(fp => {
                     const cls = fp.upnl >= 0 ? 'text-up' : 'text-down';
-                    return `${this.getItemName(fp.prodId)}<b class="${fp.side === 'long' ? 'text-up' : 'text-down'}">[${fp.side === 'long' ? '多' : '空'}${fp.qty}kg]</b> 强平¥${Number(fp.liqPrice).toFixed(2)} (<span class="${cls}">${fp.upnl >= 0 ? '+' : ''}¥${fp.upnl}</span>)`;
+                    return `${this.getItemName(fp.prodId)}<b class="${fp.side === 'long' ? 'text-up' : 'text-down'}">[${fp.side === 'long' ? '多' : '空'}${fp.qty}kg]</b> D-${fp.daysLeft}天 · 强平¥${Number(fp.liqPrice).toFixed(2)} (<span class="${cls}">${fp.upnl >= 0 ? '+' : ''}¥${fp.upnl}</span>)`;
                 }).join('<br>')
                 : '无期货持仓';
 
@@ -5574,7 +5627,7 @@ class GameEngine {
                     <span>可用现金: <b>¥${p.cash.toLocaleString()}</b>${p.frozenCash > 0 ? ` <small>(冻¥${p.frozenCash})</small>` : ''}</span>
                     <span>总净资产: <b style="color:var(--gold)">¥${p.equity.toLocaleString()}</b></span>
                     <span>累计盈亏: <b class="${p.pnl >= 0 ? 'text-up' : 'text-down'}">${p.pnl >= 0 ? '+' : ''}¥${p.pnl.toLocaleString()} (${p.roiPct >= 0 ? '+' : ''}${p.roiPct}%)</b></span>
-                    <span>成交笔数: <b>${p.tradeCount}</b></span>
+                    <span>交割/成交: <b>${p.deliveryCount || 0} / ${p.tradeCount}</b></span>
                 </div>
                 <div class="eco-detail-row">📦 <b>库存:</b> ${invTxt}</div>
                 <div class="eco-detail-row">📉 <b>期货:</b> ${futTxt}</div>
@@ -5851,8 +5904,27 @@ class GameEngine {
         document.querySelectorAll('[data-eco-filter]').forEach(btn => {
             btn.addEventListener('click', () => {
                 window.soundEngine.playClick();
+                this.currentEcoPage = 0;
                 this.renderParticipantsModal(btn.dataset.ecoFilter);
             });
+        });
+        document.getElementById('eco-search-input')?.addEventListener('input', (e) => {
+            this.currentEcoSearch = e.target.value || '';
+            this.currentEcoPage = 0;
+            this.renderParticipantsModal();
+        });
+        document.getElementById('eco-sort-select')?.addEventListener('change', (e) => {
+            this.currentEcoSort = e.target.value || 'equity';
+            this.currentEcoPage = 0;
+            this.renderParticipantsModal();
+        });
+        document.getElementById('eco-page-prev')?.addEventListener('click', () => {
+            this.currentEcoPage = Math.max(0, (this.currentEcoPage || 0) - 1);
+            this.renderParticipantsModal();
+        });
+        document.getElementById('eco-page-next')?.addEventListener('click', () => {
+            this.currentEcoPage = (this.currentEcoPage || 0) + 1;
+            this.renderParticipantsModal();
         });
 
         document.getElementById('btn-audio-toggle')?.addEventListener('click', () => {

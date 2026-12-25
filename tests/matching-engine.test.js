@@ -505,7 +505,7 @@ test('15. Real leveraged short NPC is forcibly liquidated via real order book wh
     assert.strictEqual(victim.futPositions.wheat, undefined, 'Victim short position must be closed');
     assert.ok(mkt.futBooks.wheat.lastTradePrice >= 10.00, 'Liquidation must execute on real book');
     assert.ok(game._liqEvents.length >= 1, 'Liquidation event callback must fire');
-    assert.strictEqual(game._liqEvents[0].agentId, victim.agentId);
+    assert.ok(game._liqEvents.some(e => e.agentId === victim.agentId), 'Victim liquidation event must fire');
 });
 
 // 16. Real NPC Bankruptcy cancels orders and blocks trading
@@ -552,6 +552,175 @@ test('17. Virtual farmer grows & harvests real physical crops only on daily rese
     mkt.onDailyReset();
     const after = farmer.inventory[crop] || 0;
     assert.ok(after > before, `Farmer ${farmer.name} should harvest real ${crop} on daily reset: ${before} -> ${after}`);
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// ==========================================
+// 120 人生态与强制实物交割/期现套利收敛测试 (Tests 18-21)
+// ==========================================
+function createFourMarketGame() {
+    global.MARKETS_CONFIG = [
+        { id: 'local', name: '本地集市', shortName: '本地', transportCostRate: 0.01, volatility: 0.05 },
+        { id: 'city', name: '省城批发', shortName: '省城', transportCostRate: 0.02, volatility: 0.06 },
+        { id: 'port', name: '远洋商港', shortName: '远洋', transportCostRate: 0.03, volatility: 0.07 },
+        { id: 'factory', name: '加工园区', shortName: '园区', transportCostRate: 0.02, volatility: 0.05 }
+    ];
+    global.CROPS_CONFIG = {
+        wheat: { id: 'wheat', name: '小麦', basePrice: 10, suitableSeasons: ['春', '夏'] },
+        corn: { id: 'corn', name: '玉米', basePrice: 12, suitableSeasons: ['夏', '秋'] },
+        rice: { id: 'rice', name: '水稻', basePrice: 14, suitableSeasons: ['夏', '秋'] }
+    };
+    global.SEASONS = ['春', '夏', '秋', '冬'];
+
+    const deliveries = [];
+    const game = {
+        currentFutureProductId: 'wheat',
+        state: {
+            time: { seasonIndex: 0, totalDaysPassed: 1 },
+            weather: { growthBonus: 1.0 },
+            markets: {
+                local: { currentPrices: { wheat: 10, corn: 12, rice: 14 }, yesterdayPrices: { wheat: 10, corn: 12, rice: 14 }, status: {} },
+                city: { currentPrices: { wheat: 10.1, corn: 12.1, rice: 14.1 }, yesterdayPrices: { wheat: 10.1, corn: 12.1, rice: 14.1 }, status: {} },
+                port: { currentPrices: { wheat: 10.2, corn: 12.2, rice: 14.2 }, yesterdayPrices: { wheat: 10.2, corn: 12.2, rice: 14.2 }, status: {} },
+                factory: { currentPrices: { wheat: 10.0, corn: 11.9, rice: 14.0 }, yesterdayPrices: { wheat: 10.0, corn: 11.9, rice: 14.0 }, status: {} }
+            },
+            futures: {
+                quotes: {
+                    wheat: { productId: 'wheat', price: 10, previousPrice: 10, openInterest: 0, volume: 0, contractSize: 100 }
+                },
+                available: [], positions: [], openOrders: [], stopOrders: [], insuranceFund: 500000
+            },
+            spotLimitOrders: [], spotStopOrders: []
+        },
+        getAllMarketProductIds: () => ['wheat', 'corn', 'rice'],
+        getAllFuturesProductIds: () => ['wheat'],
+        getRawMarketPrice: (pid) => (pid === 'wheat' ? 10 : pid === 'corn' ? 12 : 14),
+        isSupplyItem: () => false,
+        onAgentDelivery: (ev) => deliveries.push(ev),
+        _deliveries: deliveries
+    };
+    return game;
+}
+
+console.log('\nRunning 120-Trader & Mandatory Futures Delivery Tests (18-21)...\n');
+
+// 18. Exact 120 distinct named real-balance-sheet traders across 4 regions
+test('18. Scaled 120-trader ecosystem (48 farmers, 20 merchants, 20 funds, 32 retail, zero MM)', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    assert.strictEqual(mkt.agents.length, 120, `Expected 120 traders, got ${mkt.agents.length}`);
+    assert.strictEqual(mkt.activeFarmers.length, 48);
+    assert.strictEqual(mkt.activeMerchants.length, 20);
+    assert.strictEqual(mkt.activeFunds.length, 20);
+    assert.strictEqual(mkt.activeRetail.length, 32);
+    assert.strictEqual(new Set(mkt.agents.map(a => a.name)).size, 120, 'All 120 trader names must be unique');
+    assert.strictEqual(mkt.agents.filter(a => a.isMarketMaker).length, 0, 'Zero infinite market makers allowed');
+});
+
+// 19. Real physical delivery for simulated Short Farmer & Long Merchant
+test('19. Simulated trader physical delivery settles exact cash, inventory, and OI', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const shortFarmer = mkt.activeFarmers[0];
+    const longMerchant = mkt.activeMerchants[0];
+    Object.values(mkt.futBooks).forEach(b => {
+        b.cancelByOwner(shortFarmer.agentId, null);
+        b.cancelByOwner(longMerchant.agentId, null);
+    });
+    shortFarmer.futPositions = {};
+    longMerchant.futPositions = {};
+
+    // Prepare real stock on shortFarmer and sufficient tail cash on longMerchant
+    shortFarmer.inventory.wheat = 200;
+    shortFarmer.frozenInventory.wheat = 0;
+    shortFarmer.avgCost.wheat = 8;
+    const fCash0 = shortFarmer.cash;
+
+    longMerchant.cash = 10000;
+    longMerchant.frozenCash = 0;
+    const mInv0 = longMerchant.inventory.wheat || 0;
+    const mCash0 = longMerchant.cash;
+
+    shortFarmer.futPositions.wheat = { side: 'short', qty: 100, lockedQty: 0, entryPrice: 10.00, margin: 200, marginRate: 0.20, maintRate: 0.13, deliveryDay: 2 };
+    longMerchant.futPositions.wheat = { side: 'long', qty: 100, lockedQty: 0, entryPrice: 10.00, margin: 200, marginRate: 0.20, maintRate: 0.13, deliveryDay: 2 };
+    mkt.futuresState.wheat.oi = 500;
+
+    // Advance to delivery day 2
+    game.state.time.totalDaysPassed = 2;
+    const res = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(res.physicalCount, 2);
+    assert.strictEqual(res.defaultCount, 0);
+    assert.strictEqual(shortFarmer.inventory.wheat, 100, 'Short farmer must hand over 100kg physical wheat');
+    assert.strictEqual(shortFarmer.cash, fCash0 + 1000 + 200, 'Short farmer receives full proceeds + margin');
+    assert.strictEqual(longMerchant.inventory.wheat, mInv0 + 100, 'Long merchant must receive 100kg physical wheat');
+    assert.strictEqual(longMerchant.cash, mCash0 - 800, 'Long merchant must pay remaining 800 tail cash');
+    assert.strictEqual(mkt.futuresState.wheat.oi, 300, 'OI must drop strictly by delivered qty');
+    assert.strictEqual(shortFarmer.deliveryCount, 1);
+    assert.strictEqual(longMerchant.deliveryCount, 1);
+});
+
+// 20. Delivery default settlement against spot index + 2% / 5% penalty into insurance fund
+test('20. Delivery default settles against real spot index and fines penalty into insuranceFund', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const shortNaked = mkt.activeRetail[0];
+    const longBroke = mkt.activeRetail[1];
+    mkt.agents.forEach(a => { a.futPositions = {}; });
+    shortNaked.inventory.wheat = 0;
+    shortNaked.frozenInventory.wheat = 0;
+    shortNaked.cash = 1000;
+    longBroke.cash = 50; // cannot pay tail cash
+
+    // Force spot books to index price = 10.00
+    Object.keys(mkt.spotBooks).forEach(k => { if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 10.00; });
+    mkt.futuresState.wheat.oi = 400;
+    const ins0 = game.state.futures.insuranceFund;
+
+    shortNaked.futPositions.wheat = { side: 'short', qty: 100, lockedQty: 0, entryPrice: 10.00, margin: 200, marginRate: 0.20, maintRate: 0.13, deliveryDay: 3 };
+    longBroke.futPositions.wheat = { side: 'long', qty: 100, lockedQty: 0, entryPrice: 10.00, margin: 200, marginRate: 0.20, maintRate: 0.13, deliveryDay: 3 };
+
+    game.state.time.totalDaysPassed = 3;
+    const res = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(res.defaultCount, 2);
+    assert.strictEqual(shortNaked.defaultCount, 1);
+    assert.strictEqual(longBroke.defaultCount, 1);
+    // 5% penalty on short (50) + 2% penalty on long (20) = 70 into insuranceFund
+    assert.strictEqual(game.state.futures.insuranceFund, ins0 + 70);
+    assert.strictEqual(shortNaked.cash, 1000 + 200 - 50);
+    assert.strictEqual(longBroke.cash, 50 + 200 - 20);
+    assert.strictEqual(mkt.futuresState.wheat.oi, 200);
+});
+
+// 21. Real Cash-and-Carry Arbitrage converges wide futures premium strictly with real cash/goods
+test('21. Cash-and-Carry arbitrage buys real spot and shorts real futures on wide premium', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    // Clear futures book & post a very high resting futures bid (10.95 vs spot ~10.00 = +9.5% premium)
+    const fBook = mkt.futBooks.wheat;
+    fBook.bids = [];
+    fBook.asks = [];
+    const richLong = mkt.activeFunds[0];
+    richLong.cash = 200000;
+    mkt._submitAgentFutOrder(richLong, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 10.95, qty: 200, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+    // Ensure cheapest spot market has real ask liquidity near 10.00
+    const sBook = mkt.spotBooks['local|wheat'];
+    const seller = mkt.activeFarmers[0];
+    seller.inventory.wheat = 200;
+    seller.frozenInventory.wheat = 0;
+    mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 150 });
+
+    const beforeBidQty = fBook.totalQty('buy');
+    mkt._runArbitrageur('wheat', 'wheat');
+    const afterBidQty = fBook.totalQty('buy');
+    assert.ok(afterBidQty < beforeBidQty, `Expected cash-and-carry arbitrage to hit overpriced futures bid: ${beforeBidQty} -> ${afterBidQty}`);
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

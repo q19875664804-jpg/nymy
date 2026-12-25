@@ -835,39 +835,36 @@
     // - 所有挂单先冻结真实资金/库存/保证金，撤单/成交原子结算
     // - 同样受强平线与破产规则制约，对手盘亏损与爆仓完全真实
     // ==========================================
-    const PARTICIPANT_NAMES = {
-        local: [
-            { type: 'farmer', name: '绿野家庭农场', plots: 22, cap: 26000 },
-            { type: 'farmer', name: '金穗合作社', plots: 36, cap: 48000 },
-            { type: 'farmer', name: '田园老张农庄', plots: 16, cap: 19000 },
-            { type: 'merchant', name: '本地汇通商行', plots: 0, cap: 95000 },
-            { type: 'fund', name: '青原农投基金', plots: 0, cap: 110000 },
-            { type: 'retail', name: '乡镇散户小李', plots: 0, cap: 18000 }
-        ],
-        city: [
-            { type: 'farmer', name: '丰登生态农园', plots: 28, cap: 34000 },
-            { type: 'farmer', name: '清泉种植大户', plots: 20, cap: 24000 },
-            { type: 'farmer', name: '沃土蔬果基地', plots: 32, cap: 42000 },
-            { type: 'merchant', name: '省城大宗粮商', plots: 0, cap: 145000 },
-            { type: 'fund', name: '中州量化CTA', plots: 0, cap: 165000 },
-            { type: 'retail', name: '城际游资阿强', plots: 0, cap: 28000 }
-        ],
-        port: [
-            { type: 'farmer', name: '海风农场联盟', plots: 34, cap: 44000 },
-            { type: 'farmer', name: '滨海有机庄园', plots: 18, cap: 25000 },
-            { type: 'farmer', name: '港湾果蔬社', plots: 26, cap: 32000 },
-            { type: 'merchant', name: '远洋粮油贸易', plots: 0, cap: 155000 },
-            { type: 'fund', name: '沧澜宏观基金', plots: 0, cap: 180000 },
-            { type: 'retail', name: '港口短线老周', plots: 0, cap: 32000 }
-        ],
-        factory: [
-            { type: 'farmer', name: '兴农直供农场', plots: 24, cap: 30000 },
-            { type: 'farmer', name: '阳光麦田农庄', plots: 38, cap: 52000 },
-            { type: 'farmer', name: '百川原料合作社', plots: 20, cap: 22000 },
-            { type: 'merchant', name: '园区供应链公司', plots: 0, cap: 120000 },
-            { type: 'fund', name: '北疆产业对冲', plots: 0, cap: 135000 },
-            { type: 'retail', name: '园区交易员小林', plots: 0, cap: 22000 }
-        ]
+    // ==========================================
+    // 2. 120 位具名真实账户参与者生成器 (每区域 30 位 × 4 区域 = 120 位)
+    //    - 12 农场主 (48) + 5 区域粮商/交割仓 (20) + 5 期货基金/CTA/套利 (20) + 8 散户游资 (32)
+    //    - 严格真实资金/实物库存/保证金/交割日约束，零无限印钞、零凭空刷货
+    // ==========================================
+    const REGION_TRADER_THEMES = {
+        local: {
+            farmers: ['绿野家庭农场', '金穗合作社', '田园老张农庄', '丰谷种植园', '春雨农社', '青山稻麦庄', '东坡果蔬园', '溪畔生态 farm', '富民家庭农场', '稻花香农场', '老王杂粮庄', '乡里优品合作社'],
+            merchants: ['本地汇通商行', '县城粮油直批', '南街农产品行', '兴村交割仓库', '同心仓储贸易'],
+            funds: ['青原农投基金', '田埂量化CTA', '丰年套利一号', '本土产业对冲', '乡村期现私募'],
+            retails: ['乡镇散户小李', '集市短线大刘', '农资店陈老板', '县城游资阿强', '村东养殖老吴', '回乡青年小赵', '个体粮贩王姐', '周末操盘老孙']
+        },
+        city: {
+            farmers: ['丰登生态农园', '清泉种植大户', '沃土蔬果基地', '省郊千亩麦田', '绿源现代农庄', '晨光温室农场', '白杨庄园合作社', '禾润农业基地', '佳禾有机农场', '锦绣果蔬联盟', '新禾智慧农场', '云岭种植社'],
+            merchants: ['省城大宗粮商', '中州交割库房', '华盛商超直采', '都会冷链贸易', '瑞丰粮油集团'],
+            funds: ['中州量化CTA', '鼎盛期现套利', '银杏宏观农投', '星辰趋势基金', '金禾产业资本'],
+            retails: ['城际游资阿杰', '期货老手老徐', '省城散户小周', '高频散户阿凯', '波段玩家林哥', '白领交易员小何', '私房菜老板娘', '退休股民老郑']
+        },
+        port: {
+            farmers: ['海风农场联盟', '滨海有机庄园', '港湾果蔬社', '潮汐农业合作社', '蓝海生态农园', '灯塔种植基地', '盐田高产农场', '南湾果木庄园', '晴空现代农场', '海韵杂粮庄', '帆影大户农社', '浪花蔬果园'],
+            merchants: ['远洋粮油贸易', '商港保税交割仓', '海通进口商行', '港务集散冷库', '航运农产直供'],
+            funds: ['沧澜宏观基金', '跨海期现套利', '蓝鲸量化CTA', '远东大宗对冲', '海潮价值农投'],
+            retails: ['港口短线老周', '报关员小陈', '船务游资阿豪', '码头散户强哥', '海贸新手小敏', '外汇转期老马', '自由交易员阿乐', '港城大户老胡']
+        },
+        factory: {
+            farmers: ['兴农直供农场', '阳光麦田农庄', '百川原料合作社', '园郊高产农场', '金谷加工原料社', '厚土种植基地', '丰硕农业园', '恒丰订单农场', '源头果蔬庄园', '绿谷农场联社', '瑞穗现代农庄', '佳农生态基地'],
+            merchants: ['园区供应链公司', '工业区交割总库', '康达食品原料行', '聚力冷链物流', '宏业大宗批发'],
+            funds: ['北疆产业对冲', '加工套保基金', '链动期现一号', '方圆量化CTA', '深谷价值资本'],
+            retails: ['园区交易员小林', '厂区采购老杨', '烘焙店主阿芳', '年轻短线小宋', '夜盘玩家老钱', '产业个体老蔡', '激进多头小武', '稳健套利老罗']
+        }
     };
 
     const TYPE_LABELS = {
@@ -877,10 +874,42 @@
         retail: '散户游资'
     };
 
+    function buildRegionalRoster(marketId) {
+        const theme = REGION_TRADER_THEMES[marketId] || REGION_TRADER_THEMES.local;
+        const roster = [];
+        // 12 位农场主（小户 8-16 亩 / 中型合作社 20-42 亩 / 大型庄园 48-85 亩）
+        theme.farmers.forEach((rawName, i) => {
+            const name = rawName.replace('生态 farm', '生态农场');
+            let plots, cap, style;
+            if (i < 4) { plots = 10 + i * 2; cap = 15000 + i * 3200; style = 'small_farm'; }
+            else if (i < 9) { plots = 22 + (i - 4) * 5; cap = 30000 + (i - 4) * 6500; style = 'coop_farm'; }
+            else { plots = 50 + (i - 9) * 14; cap = 68000 + (i - 9) * 16000; style = 'estate_farm'; }
+            roster.push({ type: 'farmer', name, plots, cap, style, risk: 0.16, lev: [0.15, 0.28], reaction: 620 + i * 45 });
+        });
+        // 5 位区域粮商 / 交割仓库
+        theme.merchants.forEach((name, i) => {
+            const cap = 78000 + i * 24000;
+            roster.push({ type: 'merchant', name, plots: 0, cap, style: i % 2 === 0 ? 'delivery_house' : 'wholesaler', risk: 0.25, lev: [0.12, 0.22], reaction: 320 + i * 40 });
+        });
+        // 5 位期货基金 / CTA / 期现套利机构
+        const fundStyles = ['basis_arb', 'trend', 'value', 'hedger', 'basis_arb'];
+        theme.funds.forEach((name, i) => {
+            const cap = 95000 + i * 38000;
+            roster.push({ type: 'fund', name, plots: 0, cap, style: fundStyles[i % fundStyles.length], risk: 0.36, lev: [0.08, 0.18], reaction: 360 + i * 40 });
+        });
+        // 8 位散户游资
+        theme.retails.forEach((name, i) => {
+            const cap = 10000 + i * 4200;
+            roster.push({ type: 'retail', name, plots: 0, cap, style: i % 2 === 0 ? 'momentum_retail' : 'speculator', risk: 0.55, lev: [0.04, 0.10], reaction: 420 + i * 50 });
+        });
+        return roster;
+    }
+
     class MarketParticipant {
         constructor(id, type, name, capital, marketId, opts = {}) {
             this.agentId = id;
             this.type = type; // 'farmer' | 'merchant' | 'fund' | 'retail'
+            this.style = opts.style || type;
             this.name = name;
             this.homeMarket = marketId;
             this.initialCapital = Math.max(0, Math.round(capital));
@@ -889,19 +918,21 @@
             this.inventory = {};        // { prodId: totalQty }
             this.frozenInventory = {};  // { prodId: lockedSellQty }
             this.avgCost = {};          // { prodId: weightedAvgUnitCost }
-            this.futPositions = {};     // { prodId: { side, qty, lockedQty, entryPrice, margin, marginRate, maintRate, liqPrice } }
+            this.futPositions = {};     // { prodId: { side, qty, lockedQty, entryPrice, margin, marginRate, maintRate, liqPrice, deliveryDay, deliveryDays } }
             this.realizedPnL = 0;
             this.liquidationCount = 0;
+            this.deliveryCount = 0;
+            this.defaultCount = 0;
             this.tradeCount = 0;
-            this.status = 'ACTIVE';     // 'ACTIVE' | 'LIQUIDATED' | 'BANKRUPT'
+            this.status = 'ACTIVE';     // 'ACTIVE' | 'BANKRUPT'
             this.bankruptAt = null;
             this.farmPlots = opts.farmPlots || (type === 'farmer' ? 20 : 0);
             this.specialtyCrops = opts.specialtyCrops || [];
             this.nextDecisionAt = 0;
-            this.reactionMs = opts.reactionMs || (type === 'merchant' ? 350 : type === 'fund' ? 450 : type === 'retail' ? 520 : 750);
-            this.isMarketMaker = false; // 绝不使用无限资金做市商
-            this.riskAppetite = opts.riskAppetite || (type === 'retail' ? 0.55 : type === 'fund' ? 0.35 : type === 'merchant' ? 0.22 : 0.16);
-            this.leverageRange = opts.leverageRange || (type === 'retail' ? [0.05, 0.10] : type === 'fund' ? [0.08, 0.20] : [0.15, 0.25]);
+            this.reactionMs = opts.reactionMs || (type === 'merchant' ? 350 : type === 'fund' ? 420 : type === 'retail' ? 480 : 680);
+            this.isMarketMaker = false; // 严禁无限资金做市商
+            this.riskAppetite = opts.riskAppetite || (type === 'retail' ? 0.55 : type === 'fund' ? 0.36 : type === 'merchant' ? 0.25 : 0.16);
+            this.leverageRange = opts.leverageRange || (type === 'retail' ? [0.04, 0.10] : type === 'fund' ? [0.08, 0.18] : [0.12, 0.25]);
             this.lastAction = '初始化入场';
         }
 
@@ -941,13 +972,21 @@
     }
 
     // ==========================================
-    // 3. 100% 闭环真实经济 CLOB 交易生态 (现货 4×57 + 期货 36)
+    // 3. 120 人闭环真实经济 CLOB 交易生态 (含强制实物交割与期现套利收敛)
     // ==========================================
     class MultiAgentMarket {
         constructor(game) {
             this.game = game;
             this.agents = [];
             this.agentMap = new Map();
+            // 预索引池，保障 120 人规模下 60fps 流畅调度
+            this.agentsByMarket = {};
+            this.activeFarmers = [];
+            this.activeMerchants = [];
+            this.activeFunds = [];
+            this.activeRetail = [];
+            this.activeFutTraders = [];
+
             this.spotBooks = {};
             this.futBooks = {};
             this.futuresState = {};
@@ -959,6 +998,8 @@
             this.tickKlines = {};
             this.emaShort = {};
             this.emaLong = {};
+            this.totalAgentDeliveries = 0;
+            this.totalAgentDefaults = 0;
             this.simTimeMs = 0;
             this._lastMerchantMs = 0;
             this._lastRiskMs = 0;
@@ -970,6 +1011,30 @@
 
         _bookKey(marketId, prodId) {
             return `${marketId}|${prodId}`;
+        }
+
+        _getToday() {
+            return this.game?.state?.time?.totalDaysPassed || 1;
+        }
+
+        _rebuildIndexes() {
+            this.agentsByMarket = {};
+            this.activeFarmers = [];
+            this.activeMerchants = [];
+            this.activeFunds = [];
+            this.activeRetail = [];
+            this.activeFutTraders = [];
+
+            for (let i = 0; i < this.agents.length; i++) {
+                const a = this.agents[i];
+                if (a.status === 'BANKRUPT') continue;
+                if (!this.agentsByMarket[a.homeMarket]) this.agentsByMarket[a.homeMarket] = [];
+                this.agentsByMarket[a.homeMarket].push(a);
+                if (a.type === 'farmer') this.activeFarmers.push(a);
+                else if (a.type === 'merchant') { this.activeMerchants.push(a); this.activeFutTraders.push(a); }
+                else if (a.type === 'fund') { this.activeFunds.push(a); this.activeFutTraders.push(a); }
+                else { this.activeRetail.push(a); this.activeFutTraders.push(a); }
+            }
         }
 
         getParticipantName(ownerId) {
@@ -993,6 +1058,8 @@
             this.tickKlines = {};
             this.emaShort = {};
             this.emaLong = {};
+            this.totalAgentDeliveries = 0;
+            this.totalAgentDefaults = 0;
             this._entrantSeq = 1;
             this.orderSeq = 1;
 
@@ -1001,7 +1068,7 @@
             const allFutProducts = this.game.getAllFuturesProductIds();
             const cropIds = typeof CROPS_CONFIG !== 'undefined' ? Object.keys(CROPS_CONFIG) : allSpotProducts.slice(0, 10);
 
-            // 1. 初始化现货真实订单簿（含 ±10% 涨跌停板）
+            // 1. 初始化现货真实订单簿（±10% 涨跌停板）
             markets.forEach(m => {
                 allSpotProducts.forEach(pid => {
                     const key = this._bookKey(m.id, pid);
@@ -1026,7 +1093,7 @@
                 });
             });
 
-            // 2. 初始化期货真实订单簿（含标记价格 Mark Price、精确 OI 与 ±10% 涨跌停板）
+            // 2. 初始化期货真实订单簿（Mark Price、精确 OI、±10% 涨跌停板）
             allFutProducts.forEach(pid => {
                 const existingQuote = this.game.state?.futures?.quotes?.[pid];
                 const spots = markets.map(m => this.game.state?.markets?.[m.id]?.currentPrices?.[pid]).filter(x => x > 0);
@@ -1060,51 +1127,61 @@
                     markPrice: clampedInit,
                     basisEMA: +(clampedInit - anchor).toFixed(4),
                     basis: anchor > 0 ? (clampedInit - anchor) / anchor : 0,
-                    oi: 0, // 严格从 0 开始，随真实开平仓双开/双平累加！
+                    oi: 0, // 严格从 0 开始，随真实双开/双平/交割核算
                     volume: existingQuote?.volume || 0
                 };
             });
 
-            // 3. 创建 24 位具名真实账户参与者（每市场 3 农场主 + 1 区域粮商 + 1 期货基金 + 1 散户）
-            markets.forEach(m => {
-                const defs = PARTICIPANT_NAMES[m.id] || PARTICIPANT_NAMES.local;
-                defs.forEach((def, idx) => {
+            // 3. 创建 120 位具名真实账户参与者（每区域 30 位 × 4 区域）
+            markets.forEach((m, mIdx) => {
+                const roster = buildRegionalRoster(m.id);
+                roster.forEach((def, idx) => {
                     const id = `${m.id}_${def.type}_${idx + 1}`;
                     const specCrops = [];
                     if (def.type === 'farmer' && cropIds.length) {
-                        const start = (idx * 2 + markets.indexOf(m)) % cropIds.length;
-                        for (let c = 0; c < Math.min(4, cropIds.length); c++) {
+                        const start = (idx * 2 + mIdx * 3) % cropIds.length;
+                        const cnt = def.style === 'estate_farm' ? 4 : def.style === 'coop_farm' ? 3 : 2;
+                        for (let c = 0; c < Math.min(cnt, cropIds.length); c++) {
                             specCrops.push(cropIds[(start + c) % cropIds.length]);
                         }
                     }
                     const agent = new MarketParticipant(id, def.type, def.name, def.cap, m.id, {
                         farmPlots: def.plots,
-                        specialtyCrops: specCrops
+                        specialtyCrops: specCrops,
+                        style: def.style,
+                        riskAppetite: def.risk,
+                        leverageRange: def.lev,
+                        reactionMs: def.reaction
                     });
-                    // 按真实角色分配初始实物库存（严禁凭空刷货）
+                    // 真实初始实物库存分布（覆盖全部 57 种商品，确保首日良种/农资/农产品有真实卖方）
                     allSpotProducts.forEach(pid => {
                         const px = this.spotBooks[this._bookKey(m.id, pid)]?.lastTradePrice || 15;
                         let qty = 0;
-                        const isToolOrSeed = this.game.isSupplyItem?.(pid);
+                        const isSupply = this.game.isSupplyItem?.(pid);
                         if (def.type === 'merchant') {
-                            qty = isToolOrSeed ? Math.floor(40 + Math.random() * 60) : Math.floor(55 + Math.random() * 95);
+                            qty = isSupply ? Math.floor(25 + Math.random() * 45) : Math.floor(35 + Math.random() * 65);
                         } else if (def.type === 'farmer') {
-                            if (specCrops.includes(pid)) qty = Math.floor(45 + Math.random() * 75);
-                            else if (isToolOrSeed) qty = Math.floor(15 + Math.random() * 25);
-                            else if (Math.random() < 0.35) qty = Math.floor(15 + Math.random() * 30);
+                            if (specCrops.includes(pid)) {
+                                qty = def.style === 'estate_farm' ? Math.floor(85 + Math.random() * 90)
+                                    : def.style === 'coop_farm' ? Math.floor(45 + Math.random() * 55)
+                                    : Math.floor(22 + Math.random() * 35);
+                            } else if (isSupply && Math.random() < 0.5) {
+                                qty = Math.floor(8 + Math.random() * 18);
+                            }
                         } else if (def.type === 'retail') {
-                            if (Math.random() < 0.35) qty = Math.floor(10 + Math.random() * 35);
+                            if (Math.random() < 0.25) qty = Math.floor(8 + Math.random() * 24);
                         }
                         if (qty > 0) {
                             agent.inventory[pid] = qty;
                             agent.avgCost[pid] = px;
                         }
                     });
-                    this._registerAgent(agent);
+                    this._registerAgent(agent, false);
                 });
             });
+            this._rebuildIndexes();
 
-            // 4. 恢复玩家存档中的挂单与条件单
+            // 4. 恢复玩家存档挂单与条件单
             if (Array.isArray(this.game.state?.spotLimitOrders)) {
                 this.game.state.spotLimitOrders.forEach(saved => {
                     if (!saved || !(saved.remaining > 0)) return;
@@ -1138,7 +1215,7 @@
                 });
             }
 
-            // 5. 由真实参与者（资金与库存受限）向盘口铺设初始挂单
+            // 5. 由真实参与者铺设首日流动性（活跃品种深档，非活跃品种轻量铺设保证启动 <100ms）
             const activeSpot = this._getActiveSpotProd();
             const activeFut = this.game.currentFutureProductId || 'wheat';
             markets.forEach(m => {
@@ -1150,17 +1227,23 @@
                 this._seedRealFutLiquidity(pid, pid === activeFut);
             });
 
-            // 产生数笔真实首日开盘成交（全部有真实对手方、资金扣减与精确 OI）
-            markets.forEach(m => this._runAgentSpotRound(m.id, activeSpot, true));
-            this._runAgentFutRound(activeFut, true);
-            this._runAgentFutRound(activeFut, true);
+            // 产生首日真实开盘撮合成交（让活跃合约和前 6 个农产品从第 1 天就有真实持仓与到期交割计划）
+            markets.forEach(m => {
+                for (let r = 0; r < 3; r++) this._runAgentSpotRound(m.id, activeSpot, true);
+            });
+            const seedFutTargets = [activeFut, ...allFutProducts.slice(0, 6).filter(x => x !== activeFut)];
+            seedFutTargets.forEach(pid => {
+                for (let r = 0; r < 4; r++) this._runAgentFutRound(pid, true);
+            });
+
             this._updateAllMarkPrices();
             this._syncAllPricesToGame();
         }
 
-        _registerAgent(agent) {
+        _registerAgent(agent, rebuild = true) {
             this.agents.push(agent);
             this.agentMap.set(agent.agentId, agent);
+            if (rebuild) this._rebuildIndexes();
         }
 
         _getActiveSpotProd() {
@@ -1184,7 +1267,14 @@
             return m ? (m.transportCostRate || 0) : 0;
         }
 
-        // ====== 严格资产负债表约束下单接口（零虚空交易） ======
+        _pickRoleDeliveryDays(agent) {
+            if (agent.type === 'farmer') return 4 + Math.floor(Math.random() * 5); // 4~8 天交割
+            if (agent.type === 'merchant') return 3 + Math.floor(Math.random() * 5); // 3~7 天交割
+            if (agent.type === 'fund') return 5 + Math.floor(Math.random() * 7); // 5~11 天交割
+            return 2 + Math.floor(Math.random() * 5); // 散户 2~6 天交割
+        }
+
+        // ====== 严格资产负债表约束下单（零虚空交易） ======
         _submitAgentSpotOrder(agent, marketId, prodId, rawOrder) {
             if (!agent || agent.status !== 'ACTIVE') return null;
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
@@ -1251,7 +1341,6 @@
                 realTs: Date.now()
             });
 
-            // 原子拒单立刻全额退回冻结资金/库存
             if (!res.ok && res.filled === 0) {
                 if (side === 'buy' && frozenCash > 0) {
                     agent.frozenCash = Math.max(0, agent.frozenCash - frozenCash);
@@ -1277,8 +1366,9 @@
 
             let frozenCash = 0;
             let frozenMargin = 0;
-            let marginRate = rawOrder.marginRate || 0.10;
-            let maintRate = rawOrder.maintRate || Math.max(0.03, +(marginRate * 0.65).toFixed(4));
+            const marginRate = rawOrder.marginRate || 0.12;
+            const maintRate = rawOrder.maintRate || Math.max(0.03, +(marginRate * 0.65).toFixed(4));
+            const deliveryDays = rawOrder.deliveryDays || this._pickRoleDeliveryDays(agent);
 
             if (action === 'close') {
                 const pos = agent.futPositions[prodId];
@@ -1290,13 +1380,12 @@
                 if (qty <= 0) return null;
                 pos.lockedQty = (pos.lockedQty || 0) + qty;
             } else {
-                // 不允许同一智能体同时反向开仓对锁；先平旧仓
                 const curPos = agent.futPositions[prodId];
                 if (curPos && curPos.qty > 0 && ((curPos.side === 'long' && side === 'sell') || (curPos.side === 'short' && side === 'buy'))) {
                     return this._submitAgentFutOrder(agent, prodId, { ...rawOrder, positionAction: 'close', qty: Math.min(qty, curPos.qty) });
                 }
                 const feeRate = (type === 'LIMIT' && tif === 'POST_ONLY') ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker;
-                let refPx = type === 'LIMIT' ? round2(rawOrder.price) : (side === 'buy' ? (book.bestAsk() || book.lastTradePrice) : (book.bestBid() || book.lastTradePrice));
+                const refPx = type === 'LIMIT' ? round2(rawOrder.price) : (side === 'buy' ? (book.bestAsk() || book.lastTradePrice) : (book.bestBid() || book.lastTradePrice));
                 if (!refPx || refPx <= 0) return null;
                 if (type === 'LIMIT' && !book.isPriceInLimits(toTicks(refPx))) return null;
 
@@ -1328,6 +1417,7 @@
                 frozenMargin,
                 marginRate,
                 maintRate,
+                deliveryDays,
                 ts: this.simTimeMs,
                 realTs: Date.now()
             });
@@ -1344,34 +1434,34 @@
             return res;
         }
 
-        // ====== 初始与增量真实流动性铺设（只跟随当前真实成交价/BBO，绝不强行锚定回老价） ======
+        // ====== 初始与增量真实流动性铺设（只跟随当前真实成交价与真实余量，绝不锚回老价） ======
         _seedRealBookLiquidity(marketId, prodId, isActive = false) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const farmers = this.agents.filter(a => a.status === 'ACTIVE' && a.homeMarket === marketId && a.type === 'farmer');
-            const merchant = this.agents.find(a => a.status === 'ACTIVE' && a.homeMarket === marketId && a.type === 'merchant');
+            const pool = this.agentsByMarket[marketId] || [];
+            const merchants = pool.filter(a => a.status === 'ACTIVE' && a.type === 'merchant');
+            const farmers = pool.filter(a => a.status === 'ACTIVE' && a.type === 'farmer' && a.availInventory(prodId) >= 4);
 
-            // 区域粮商以真实资金和真实库存挂出双边有限档位（无无限资金、随库存强烈偏斜！）
-            if (merchant) {
+            // 随机抽选活跃粮商挂出双边有限档位（库存越少报价越高！）
+            const pickedMerchants = isActive ? merchants : merchants.slice(0, 2);
+            pickedMerchants.forEach((merchant, mIdx) => {
                 const availInv = merchant.availInventory(prodId);
-                const maxLevels = isActive ? 5 : 2;
-                const invFactor = clamp((availInv - 40) / 120, -1, 1); // 库存越少报价越高（抢货补库+惜售！）
-                const skewPct = -invFactor * 0.018;
+                const levels = isActive ? 3 : 1;
+                const invFactor = clamp((availInv - 35) / 100, -1, 1);
+                const skewPct = -invFactor * 0.016;
                 const center = clamp(cur * (1 + skewPct), book.limitDown || 0.05, book.limitUp || 999999);
-                const step = Math.max(0.01, center * 0.0055);
-                const spreadHalf = Math.max(0.01, center * 0.004);
+                const step = Math.max(0.01, center * 0.005);
+                const spreadHalf = Math.max(0.01, center * (0.003 + mIdx * 0.0018));
 
-                for (let lvl = 0; lvl < maxLevels; lvl++) {
-                    if (merchant.cash > center * 12) {
+                for (let lvl = 0; lvl < levels; lvl++) {
+                    if (merchant.cash > center * 10) {
                         const bp = clamp(round2(center - spreadHalf - lvl * step), book.limitDown || 0.05, book.limitUp || 999999);
                         const bestA = book.bestAsk();
                         if (bestA == null || bp < bestA) {
-                            const buyQty = Math.min(isActive ? 28 + lvl * 12 : 18, Math.floor((merchant.cash * 0.06) / Math.max(0.05, bp)));
+                            const buyQty = Math.min(isActive ? 20 + lvl * 10 : 14, Math.floor((merchant.cash * 0.05) / Math.max(0.05, bp)));
                             if (buyQty >= 3) {
-                                this._submitAgentSpotOrder(merchant, marketId, prodId, {
-                                    side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bp, qty: buyQty
-                                });
+                                this._submitAgentSpotOrder(merchant, marketId, prodId, { side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bp, qty: buyQty });
                             }
                         }
                     }
@@ -1380,36 +1470,24 @@
                         const ap = clamp(round2(center + spreadHalf + lvl * step), book.limitDown || 0.05, book.limitUp || 999999);
                         const bestB = book.bestBid();
                         if (bestB == null || ap > bestB) {
-                            const sellQty = Math.min(leftInv, isActive ? 24 + lvl * 14 : 16);
+                            const sellQty = Math.min(leftInv, isActive ? 18 + lvl * 12 : 14);
                             if (sellQty >= 3) {
-                                this._submitAgentSpotOrder(merchant, marketId, prodId, {
-                                    side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty: sellQty
-                                });
+                                this._submitAgentSpotOrder(merchant, marketId, prodId, { side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty: sellQty });
                             }
                         }
                     }
                 }
-            }
+            });
 
-            // 虚拟农场主用自己真实种出来的库存挂卖单（或买农资）
-            farmers.forEach((f, idx) => {
+            // 最多挑 4 位有货的农场主挂载自己产出的真实卖盘
+            const sellFarmers = isActive ? farmers.slice(0, 6) : farmers.slice(0, 2);
+            sellFarmers.forEach((f, idx) => {
                 const avail = f.availInventory(prodId);
-                if (avail >= 4) {
-                    const markup = 0.006 + idx * 0.009 + Math.random() * 0.008;
-                    const ap = clamp(round2(cur * (1 + markup)), book.limitDown || 0.05, book.limitUp || 999999);
-                    const sellQty = Math.min(avail, Math.max(4, Math.floor(avail * 0.45)));
-                    this._submitAgentSpotOrder(f, marketId, prodId, {
-                        side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty: sellQty
-                    });
-                } else if (f.cash > cur * 10 && this.game.isSupplyItem?.(prodId)) {
-                    const bp = clamp(round2(cur * (0.985 - idx * 0.005)), book.limitDown || 0.05, book.limitUp || 999999);
-                    const buyQty = Math.min(12, Math.floor((f.cash * 0.08) / Math.max(0.05, bp)));
-                    if (buyQty >= 2) {
-                        this._submitAgentSpotOrder(f, marketId, prodId, {
-                            side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bp, qty: buyQty
-                        });
-                    }
-                }
+                if (avail < 4) return;
+                const markup = 0.005 + idx * 0.007 + Math.random() * 0.008;
+                const ap = clamp(round2(cur * (1 + markup)), book.limitDown || 0.05, book.limitUp || 999999);
+                const sellQty = Math.min(avail, Math.max(4, Math.floor(avail * 0.40)));
+                this._submitAgentSpotOrder(f, marketId, prodId, { side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty: sellQty });
             });
         }
 
@@ -1417,22 +1495,27 @@
             const book = this.futBooks[prodId];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const funds = this.agents.filter(a => a.status === 'ACTIVE' && (a.type === 'fund' || a.type === 'merchant'));
-            funds.forEach((ag, idx) => {
-                if (ag.cash < 500) return;
+            const pool = this.activeFutTraders;
+            if (!pool.length) return;
+            const count = isActive ? Math.min(10, pool.length) : Math.min(4, pool.length);
+            const start = Math.floor(Math.random() * pool.length);
+
+            for (let i = 0; i < count; i++) {
+                const ag = pool[(start + i) % pool.length];
+                if (!ag || ag.status !== 'ACTIVE' || ag.cash < 500) continue;
                 const pos = ag.futPositions[prodId];
-                const step = Math.max(0.02, cur * (0.004 + (idx % 3) * 0.004));
+                const step = Math.max(0.02, cur * (0.003 + (i % 4) * 0.0035));
                 const bp = clamp(round2(cur - step), book.limitDown || 0.05, book.limitUp || 999999);
                 const ap = clamp(round2(cur + step), book.limitDown || 0.05, book.limitUp || 999999);
                 const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
-                const qty = isActive ? (100 + Math.floor(Math.random() * 200)) : 100;
+                const qty = isActive ? (80 + Math.floor(Math.random() * 180)) : 80;
 
                 if (!pos || pos.side === 'long') {
                     this._submitAgentFutOrder(ag, prodId, {
                         side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bp, qty, positionAction: 'open', marginRate
                     });
                 }
-                if (pos && pos.side === 'long' && pos.qty >= 100) {
+                if (pos && pos.side === 'long' && pos.qty >= 80) {
                     this._submitAgentFutOrder(ag, prodId, {
                         side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty: Math.min(qty, pos.qty), positionAction: 'close'
                     });
@@ -1441,10 +1524,10 @@
                         side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty, positionAction: 'open', marginRate
                     });
                 }
-            });
+            }
         }
 
-        // ====== 主驱动循环 ======
+        // ====== 主驱动循环（120 人 O(batch) 预索引高频调度） ======
         tick(dtSec) {
             this.simTimeMs += dtSec * 1000;
             this._maybeSpawnRegionNews();
@@ -1455,15 +1538,12 @@
             const allFutProds = this.game.getAllFuturesProductIds();
             const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
 
-            // 1. 区域粮商与农场主根据当前真实价格与剩余资金/库存增量补撤单（绝不强行锚回老价！）
+            // 1. 增量维护活跃订单簿真实报价与深度
             if (this.simTimeMs - this._lastMerchantMs >= 650) {
                 this._lastMerchantMs = this.simTimeMs;
-                markets.forEach(m => {
-                    this._maintainRealSpotQuotes(m.id, activeSpotProd);
-                });
+                markets.forEach(m => this._maintainRealSpotQuotes(m.id, activeSpotProd));
                 this._maintainRealFutQuotes(activeFutProd);
 
-                // 后台低频轮巡
                 for (let k = 0; k < 2 && allSpotProds.length; k++) {
                     const pid = allSpotProds[(this._bgSpotCursor + k) % allSpotProds.length];
                     if (pid !== activeSpotProd) {
@@ -1480,19 +1560,27 @@
                 }
             }
 
-            // 2. 活跃品种真实多智能体吃单/挂单博弈
-            markets.forEach(m => this._runAgentSpotRound(m.id, activeSpotProd, false));
+            // 2. 活跃品种多智能体并发博弈（每区域 2-3 笔现货，期货 3-4 笔）
+            markets.forEach(m => {
+                this._runAgentSpotRound(m.id, activeSpotProd, false);
+                this._runAgentSpotRound(m.id, activeSpotProd, false);
+            });
             this._runAgentFutRound(activeFutProd, false);
-            this._runArbitrageur(activeSpotProd, activeFutProd);
+            this._runAgentFutRound(activeFutProd, false);
+            this._runAgentFutRound(activeFutProd, false);
 
-            // 3. 更新标记价格 (Mark Price) 并检查全部虚拟交易者的强平与破产！
+            // 3. 临近交割日（<=2天）主动备货或平仓收敛，外加期现正向/反向套利（零虚空套利！）
+            this._runPreDeliveryConvergence(activeFutProd);
+            this._runArbitrageur(activeSpotProd, activeFutProd);
+            this._runArbitrageur(activeFutProd, activeFutProd);
+
+            // 4. 更新 Mark Price 并检查强平/破产
             this._updateAllMarkPrices();
             if (this.simTimeMs - this._lastRiskMs >= 350) {
                 this._lastRiskMs = this.simTimeMs;
                 this._checkAgentLiquidationsAndBankruptcy();
             }
 
-            // 4. 同步最新行情到游戏状态
             this._syncAllPricesToGame();
         }
 
@@ -1500,19 +1588,18 @@
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const tol = Math.max(3, Math.round(cur * 0.045 * TICK_SCALE));
+            const tol = Math.max(3, Math.round(cur * 0.048 * TICK_SCALE));
+            const pool = this.agentsByMarket[marketId] || [];
 
-            // 仅清理自身挂单中严重偏离当前真实成交价或过老的挂单（资金/库存自动退回真实账户！）
-            this.agents.forEach(ag => {
-                if (ag.status !== 'ACTIVE' || ag.homeMarket !== marketId) return;
-                if (ag.type !== 'merchant' && ag.type !== 'farmer') return;
+            for (let i = 0; i < pool.length; i++) {
+                const ag = pool[i];
+                if (ag.status !== 'ACTIVE' || (ag.type !== 'merchant' && ag.type !== 'farmer')) continue;
                 book.cancelByOwner(ag.agentId, null, o =>
-                    this.simTimeMs - o.ts > 20000 || Math.abs(o.priceTicks - toTicks(cur)) > tol,
+                    this.simTimeMs - o.ts > 22000 || Math.abs(o.priceTicks - toTicks(cur)) > tol,
                     'QUOTE_REFRESH'
                 );
-            });
+            }
 
-            // 仅在档位稀薄时用真实资金/真实库存补充少量报价
             const bidsCnt = book.depth('buy', 6).length;
             const asksCnt = book.depth('sell', 6).length;
             if (bidsCnt < 4 || asksCnt < 4) {
@@ -1524,27 +1611,29 @@
             const book = this.futBooks[prodId];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const tol = Math.max(4, Math.round(cur * 0.04 * TICK_SCALE));
-            this.agents.forEach(ag => {
-                if (ag.status !== 'ACTIVE' || (ag.type !== 'fund' && ag.type !== 'merchant')) return;
+            const tol = Math.max(4, Math.round(cur * 0.045 * TICK_SCALE));
+            const pool = this.activeFutTraders;
+            for (let i = 0; i < Math.min(12, pool.length); i++) {
+                const ag = pool[Math.floor(Math.random() * pool.length)];
+                if (!ag || ag.status !== 'ACTIVE') continue;
                 book.cancelByOwner(ag.agentId, null, o =>
-                    this.simTimeMs - o.ts > 18000 || Math.abs(o.priceTicks - toTicks(cur)) > tol,
+                    this.simTimeMs - o.ts > 20000 || Math.abs(o.priceTicks - toTicks(cur)) > tol,
                     'QUOTE_REFRESH'
                 );
-            });
-            if (book.depth('buy', 5).length < 3 || book.depth('sell', 5).length < 3) {
+            }
+            if (book.depth('buy', 6).length < 4 || book.depth('sell', 6).length < 4) {
                 this._seedRealFutLiquidity(prodId, true);
             }
         }
 
         _runAgentSpotRound(marketId, prodId, forceActive = false) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
-            if (!book) return;
-            const candidates = this.agents.filter(a => a.status === 'ACTIVE' && a.homeMarket === marketId);
-            if (!candidates.length) return;
-            const agent = candidates[Math.floor(Math.random() * candidates.length)];
+            const pool = this.agentsByMarket[marketId];
+            if (!book || !pool || !pool.length) return;
+            const agent = pool[Math.floor(Math.random() * pool.length)];
+            if (!agent || agent.status !== 'ACTIVE') return;
             if (!forceActive && this.simTimeMs < agent.nextDecisionAt) return;
-            agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (0.6 + Math.random() * 0.9);
+            agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (0.55 + Math.random() * 0.9);
 
             const key = this._bookKey(marketId, prodId);
             const cur = book.lastTradePrice || 15;
@@ -1552,13 +1641,12 @@
             const newsBias = ev ? ev.bias : 0;
             const trend = ((this.emaShort[key] || cur) - (this.emaLong[key] || cur)) / Math.max(0.01, this.emaLong[key] || cur);
 
-            // 交易者追随真实盘口动量与事件（绝不把玩家拉升硬拽回老锚价！）
             let buyProb = 0.5 + newsBias * 3.0 + clamp(trend * 8, -0.22, 0.22);
-            if (agent.type === 'farmer' && !this.game.isSupplyItem?.(prodId)) buyProb = 0.25; // 农场主主卖农产品
+            if (agent.type === 'farmer' && !this.game.isSupplyItem?.(prodId)) buyProb = 0.22;
             const side = Math.random() < clamp(buyProb, 0.15, 0.85) ? 'buy' : 'sell';
             const qty = Math.max(3, Math.floor(6 + Math.random() * 28));
 
-            if (Math.random() < 0.45 || forceActive) {
+            if (Math.random() < 0.44 || forceActive) {
                 this._submitAgentSpotOrder(agent, marketId, prodId, { side, type: 'MARKET', tif: 'IOC', qty });
             } else {
                 const bb = book.bestBid() || cur;
@@ -1572,25 +1660,31 @@
 
         _runAgentFutRound(prodId, forceActive = false) {
             const book = this.futBooks[prodId];
-            if (!book) return;
-            const candidates = this.agents.filter(a => a.status === 'ACTIVE' && (a.type === 'fund' || a.type === 'retail' || a.type === 'merchant'));
-            if (!candidates.length) return;
-            const agent = candidates[Math.floor(Math.random() * candidates.length)];
+            const pool = this.activeFutTraders;
+            if (!book || !pool.length) return;
+            const agent = pool[Math.floor(Math.random() * pool.length)];
+            if (!agent || agent.status !== 'ACTIVE') return;
             if (!forceActive && this.simTimeMs < agent.nextDecisionAt) return;
-            agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (0.6 + Math.random() * 0.8);
+            agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (0.5 + Math.random() * 0.85);
 
             const fkey = 'FUT|' + prodId;
             const cur = book.lastTradePrice || 15;
+            const spotIdx = this._multiMarketSpotAnchor(prodId) || cur;
+            const basisPct = (cur - spotIdx) / Math.max(0.01, spotIdx);
             const trend = ((this.emaShort[fkey] || cur) - (this.emaLong[fkey] || cur)) / Math.max(0.01, this.emaLong[fkey] || cur);
-            let buyProb = 0.5 + clamp(trend * 12, -0.28, 0.28);
-            const side = Math.random() < clamp(buyProb, 0.18, 0.82) ? 'buy' : 'sell';
+
+            let buyProb = 0.5 + clamp(trend * 10, -0.22, 0.22);
+            if (agent.style === 'basis_arb' || agent.style === 'value') {
+                buyProb -= clamp(basisPct * 6, -0.32, 0.32); // 基差偏高倾向做空收敛
+            }
+            const side = Math.random() < clamp(buyProb, 0.16, 0.84) ? 'buy' : 'sell';
 
             const pos = agent.futPositions[prodId];
-            const shouldClose = pos && pos.qty >= 50 && ((pos.side === 'long' && side === 'sell' && Math.random() < 0.65) || (pos.side === 'short' && side === 'buy' && Math.random() < 0.65));
+            const shouldClose = pos && pos.qty >= 50 && ((pos.side === 'long' && side === 'sell' && Math.random() < 0.6) || (pos.side === 'short' && side === 'buy' && Math.random() < 0.6));
             const marginRate = agent.leverageRange[0] + Math.random() * (agent.leverageRange[1] - agent.leverageRange[0]);
-            const qty = shouldClose ? Math.min(pos.qty, 100 + Math.floor(Math.random() * 150)) : (50 + Math.floor(Math.random() * 150));
+            const qty = shouldClose ? Math.min(pos.qty, 80 + Math.floor(Math.random() * 140)) : (50 + Math.floor(Math.random() * 160));
 
-            if (Math.random() < 0.50 || forceActive) {
+            if (Math.random() < 0.48 || forceActive) {
                 this._submitAgentFutOrder(agent, prodId, {
                     side, type: 'MARKET', tif: 'IOC', qty,
                     positionAction: shouldClose ? 'close' : 'open',
@@ -1607,46 +1701,118 @@
             }
         }
 
+        // ====== 真实期现正向/反向套利：零虚空资金/库存，靠真实交割预期让期货跟随现货 ======
         _runArbitrageur(spotProdId, futProdId) {
-            // 跨市场搬砖由真实拥有资金和库存的基金执行（仅当净价差足以覆盖双边运费+手续费）
-            const funds = this.agents.filter(a => a.status === 'ACTIVE' && a.type === 'fund');
-            if (!funds.length) return;
-            const fund = funds[Math.floor(Math.random() * funds.length)];
             const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+            const fBook = this.futBooks[futProdId];
+            if (!fBook || !markets.length) return;
 
-            let bestBuyM = null, bestSellM = null, minBuy = Infinity, maxSell = -Infinity;
+            let bestBuyM = null, bestSellM = null;
+            let minBuyEff = Infinity, maxSellEff = -Infinity;
+            let minBuyAsk = null, maxSellBid = null;
+
             markets.forEach(m => {
-                const b = this.spotBooks[this._bookKey(m.id, spotProdId)];
+                const b = this.spotBooks[this._bookKey(m.id, futProdId)];
                 if (!b) return;
                 const a1 = b.bestAsk();
                 const b1 = b.bestBid();
                 const fee = (m.transportCostRate || 0) + EXCHANGE_FEES.spot.taker;
-                if (a1 != null && a1 * (1 + fee) < minBuy) { minBuy = a1 * (1 + fee); bestBuyM = m; }
-                if (b1 != null && b1 * (1 - fee) > maxSell) { maxSell = b1 * (1 - fee); bestSellM = m; }
+                if (a1 != null && a1 * (1 + fee) < minBuyEff) { minBuyEff = a1 * (1 + fee); minBuyAsk = a1; bestBuyM = m; }
+                if (b1 != null && b1 * (1 - fee) > maxSellEff) { maxSellEff = b1 * (1 - fee); maxSellBid = b1; bestSellM = m; }
             });
-            if (bestBuyM && bestSellM && bestBuyM.id !== bestSellM.id && maxSell - minBuy > minBuy * 0.025) {
-                const availToSell = fund.availInventory(spotProdId);
-                if (availToSell >= 10) {
-                    const qty = Math.min(availToSell, 25);
-                    this._submitAgentSpotOrder(fund, bestSellM.id, spotProdId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty });
-                    this._submitAgentSpotOrder(fund, bestBuyM.id, spotProdId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty });
+
+            const fBid = fBook.bestBid();
+            const fAsk = fBook.bestAsk();
+            const futFee = EXCHANGE_FEES.futures.taker;
+
+            // 1. 正向期现套利 (Cash-and-Carry): 期货买一明显高于最便宜现货含费卖一 -> 买真现货 + 开真期货空单等待实物交割！
+            if (bestBuyM && fBid != null && fBid * (1 - futFee) > minBuyEff * 1.012) {
+                const arbPool = this.activeMerchants.length ? this.activeMerchants.concat(this.activeFunds) : this.activeFunds;
+                if (arbPool.length) {
+                    const arb = arbPool[Math.floor(Math.random() * arbPool.length)];
+                    const qty = Math.min(120, Math.floor((arb.cash * 0.25) / Math.max(1, minBuyAsk * 1.3)));
+                    if (qty >= 15) {
+                        const sRes = this._submitAgentSpotOrder(arb, bestBuyM.id, futProdId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty });
+                        if (sRes && sRes.filled >= 10) {
+                            this._submitAgentFutOrder(arb, futProdId, {
+                                side: 'sell', type: 'MARKET', tif: 'IOC', qty: sRes.filled,
+                                positionAction: 'open', marginRate: 0.18, deliveryDays: 5
+                            });
+                            arb.lastAction = `正向期现套利 买现货${sRes.filled}+空期货`;
+                        }
+                    }
                 }
             }
 
-            // 期现极端价差套利（|基差| > 5% 时以有限资金反向入场）
-            const fBook = this.futBooks[futProdId];
-            const idx = this._multiMarketSpotAnchor(futProdId);
-            if (fBook && idx > 0) {
-                const prem = (fBook.midPrice() - idx) / idx;
-                if (Math.abs(prem) > 0.05) {
-                    this._submitAgentFutOrder(fund, futProdId, {
-                        side: prem > 0 ? 'sell' : 'buy',
-                        type: 'MARKET',
-                        tif: 'IOC',
-                        qty: 100,
-                        positionAction: 'open',
-                        marginRate: 0.15
-                    });
+            // 2. 反向期现套利 (Reverse Cash-and-Carry): 最贵现货净卖一明显高于期货卖一 -> 卖出现有真现货 + 开真期货多单接货交割！
+            if (bestSellM && fAsk != null && maxSellEff > fAsk * (1 + futFee) * 1.012) {
+                const holders = this.activeMerchants.concat(this.activeFarmers).filter(a => a.availInventory(futProdId) >= 20);
+                if (holders.length) {
+                    const arb = holders[Math.floor(Math.random() * holders.length)];
+                    const qty = Math.min(120, arb.availInventory(futProdId));
+                    const sRes = this._submitAgentSpotOrder(arb, bestSellM.id, futProdId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty });
+                    if (sRes && sRes.filled >= 10) {
+                        this._submitAgentFutOrder(arb, futProdId, {
+                            side: 'buy', type: 'MARKET', tif: 'IOC', qty: sRes.filled,
+                            positionAction: 'open', marginRate: 0.20, deliveryDays: 5
+                        });
+                        arb.lastAction = `反向期现套利 卖现货${sRes.filled}+多期货`;
+                    }
+                }
+            }
+
+            // 3. 跨市场纯现货搬砖
+            if (spotProdId !== futProdId && bestBuyM && bestSellM && bestBuyM.id !== bestSellM.id && maxSellEff - minBuyEff > minBuyEff * 0.025) {
+                const f = this.activeFunds[Math.floor(Math.random() * Math.max(1, this.activeFunds.length))];
+                if (f && f.availInventory(spotProdId) >= 10) {
+                    const q = Math.min(f.availInventory(spotProdId), 25);
+                    this._submitAgentSpotOrder(f, bestSellM.id, spotProdId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty: q });
+                    this._submitAgentSpotOrder(f, bestBuyM.id, spotProdId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty: q });
+                }
+            }
+        }
+
+        // ====== 临近交割日（<=2 天）强制收敛机制：无货空头/无钱多头主动买现货备货或平仓避罚 ======
+        _runPreDeliveryConvergence(prodId) {
+            const today = this._getToday();
+            const fBook = this.futBooks[prodId];
+            if (!fBook) return;
+            const pool = this.activeFutTraders;
+            const sample = Math.min(8, pool.length);
+            const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+
+            for (let i = 0; i < sample; i++) {
+                const ag = pool[Math.floor(Math.random() * pool.length)];
+                if (!ag || ag.status !== 'ACTIVE') continue;
+                const pos = ag.futPositions[prodId];
+                if (!pos || pos.qty <= 0) continue;
+                const daysLeft = (pos.deliveryDay || today + 5) - today;
+                if (daysLeft > 2) continue;
+
+                if (pos.side === 'short') {
+                    const shortfall = pos.qty - ag.availInventory(prodId);
+                    if (shortfall > 0) {
+                        // 优先尝试在最便宜现货市场买入备货交割；买不够或太贵则市价平空防 5% 违约罚金！
+                        let cheapM = null, cheapAsk = Infinity;
+                        markets.forEach(m => {
+                            const b = this.spotBooks[this._bookKey(m.id, prodId)];
+                            const a1 = b?.bestAsk();
+                            if (a1 != null && a1 < cheapAsk) { cheapAsk = a1; cheapM = m; }
+                        });
+                        if (cheapM && ag.cash > cheapAsk * Math.min(shortfall, 50) && cheapAsk <= (fBook.lastTradePrice || cheapAsk) * 1.01) {
+                            this._submitAgentSpotOrder(ag, cheapM.id, prodId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty: Math.min(shortfall, 80) });
+                            ag.lastAction = `临期备货交割 ${prodId}`;
+                        } else {
+                            this._submitAgentFutOrder(ag, prodId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty: pos.qty, positionAction: 'close' });
+                            ag.lastAction = `临期平空避违约 ${prodId}`;
+                        }
+                    }
+                } else {
+                    const needPay = Math.max(0, Math.round(pos.entryPrice * pos.qty - pos.margin));
+                    if (ag.cash < needPay) {
+                        this._submitAgentFutOrder(ag, prodId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty: pos.qty, positionAction: 'close' });
+                        ag.lastAction = `临期尾款不足平多 ${prodId}`;
+                    }
                 }
             }
         }
@@ -1660,7 +1826,6 @@
             this.emaShort[t.key] = this.emaShort[t.key] == null ? t.price : this.emaShort[t.key] * 0.80 + t.price * 0.20;
             this.emaLong[t.key] = this.emaLong[t.key] == null ? t.price : this.emaLong[t.key] * 0.96 + t.price * 0.04;
 
-            // 结算买方与卖方（区分玩家与虚拟交易者）
             const transportRate = this._getTransportRate(marketId);
             const settleAgent = (ownerId, isMaker, order, isBuyer) => {
                 if (ownerId === 'PLAYER') return;
@@ -1673,13 +1838,9 @@
 
                 if (isBuyer) {
                     const actualCost = Math.round(gross) + totalFee;
-                    let alloc = 0;
                     if (order && order.frozenCash > 0) {
-                        if (order.remaining <= 0) alloc = order.frozenCash;
-                        else {
-                            const prevRem = Math.max(1, order.remaining + t.qty);
-                            alloc = Math.min(order.frozenCash, Math.round(order.frozenCash * (t.qty / prevRem)));
-                        }
+                        const prevRem = Math.max(1, order.remaining + t.qty);
+                        const alloc = order.remaining <= 0 ? order.frozenCash : Math.min(order.frozenCash, Math.round(order.frozenCash * (t.qty / prevRem)));
                         order.frozenCash = Math.max(0, order.frozenCash - alloc);
                         ag.frozenCash = Math.max(0, ag.frozenCash - alloc);
                         const diff = alloc - actualCost;
@@ -1711,9 +1872,7 @@
                 const isMaker = t.makerOwnerId === 'PLAYER';
                 const pOrder = isMaker ? t.makerOrder : t.takerOrder;
                 const role = isMaker ? 'maker' : 'taker';
-                try {
-                    this.game.onPlayerSpotFill?.(t, marketId, prodId, pOrder, role);
-                } catch (e) { console.error('[onPlayerSpotFill error]', e); }
+                try { this.game.onPlayerSpotFill?.(t, marketId, prodId, pOrder, role); } catch (e) { console.error('[onPlayerSpotFill error]', e); }
             }
 
             this.tradeTape.unshift({ kind: 'spot', marketId, prodId, price: t.price, qty: t.qty, side: t.side, ts: t.ts });
@@ -1737,6 +1896,7 @@
             st.basis = idx > 0 ? (t.price - idx) / idx : 0;
             this.futuresState[prodId] = st;
 
+            const today = this._getToday();
             const settleFutAgent = (ownerId, isMaker, order, isBuyer) => {
                 if (ownerId === 'PLAYER' || ownerId === 'LIQUIDATION_ENGINE') return;
                 const ag = this.agentMap.get(ownerId);
@@ -1776,6 +1936,8 @@
                 } else {
                     const marginRate = order?.marginRate || 0.15;
                     const maintRate = order?.maintRate || Math.max(0.03, +(marginRate * 0.65).toFixed(4));
+                    const dDays = order?.deliveryDays || this._pickRoleDeliveryDays(ag);
+                    const dDay = today + dDays;
                     const actualMargin = Math.ceil(t.price * t.qty * marginRate);
                     const actualTotal = actualMargin + fee;
 
@@ -1798,6 +1960,8 @@
                         existing.entryPrice = +((existing.entryPrice * existing.qty + t.price * t.qty) / newQty).toFixed(2);
                         existing.qty = newQty;
                         existing.margin += actualMargin;
+                        existing.deliveryDay = Math.min(existing.deliveryDay || dDay, dDay);
+                        existing.deliveryDays = Math.max(1, existing.deliveryDay - today);
                         existing.liqPrice = calcLiqPrice(existing.entryPrice, side, existing.marginRate, existing.maintRate);
                     } else {
                         ag.futPositions[prodId] = {
@@ -1808,10 +1972,12 @@
                             margin: actualMargin,
                             marginRate,
                             maintRate,
+                            deliveryDay: dDay,
+                            deliveryDays: dDays,
                             liqPrice: calcLiqPrice(t.price, side, marginRate, maintRate)
                         };
                     }
-                    ag.lastAction = `开${side === 'long' ? '多' : '空'} ${prodId} ${t.qty}kg @¥${t.price.toFixed(2)}`;
+                    ag.lastAction = `开${side === 'long' ? '多' : '空'} ${prodId} ${t.qty}kg (D-${dDays}交割)`;
                 }
             };
 
@@ -1822,9 +1988,7 @@
                 const isMaker = t.makerOwnerId === 'PLAYER';
                 const pOrder = isMaker ? t.makerOrder : t.takerOrder;
                 const role = isMaker ? 'maker' : 'taker';
-                try {
-                    this.game.onPlayerFuturesFill?.(t, prodId, pOrder, role);
-                } catch (e) { console.error('[onPlayerFuturesFill error]', e); }
+                try { this.game.onPlayerFuturesFill?.(t, prodId, pOrder, role); } catch (e) { console.error('[onPlayerFuturesFill error]', e); }
             }
 
             this.tradeTape.unshift({ kind: 'futures', prodId, price: t.price, qty: t.qty, side: t.side, ts: t.ts, tag: t.positionActionTag });
@@ -1835,8 +1999,7 @@
         _onSpotOrderCanceled(order, reason, canceledQty) {
             if (!order || canceledQty <= 0) return;
             if (order.ownerId === 'PLAYER') {
-                const isStop = order.type === 'STOP_MARKET' || order.type === 'STOP_LIMIT';
-                this.game.onPlayerSpotOrderDone?.(order, reason, canceledQty, isStop);
+                this.game.onPlayerSpotOrderDone?.(order, reason, canceledQty, order.type === 'STOP_MARKET' || order.type === 'STOP_LIMIT');
                 return;
             }
             const ag = this.agentMap.get(order.ownerId);
@@ -1854,8 +2017,7 @@
         _onFutOrderCanceled(order, reason, canceledQty) {
             if (!order || canceledQty <= 0) return;
             if (order.ownerId === 'PLAYER') {
-                const isStop = order.type === 'STOP_MARKET' || order.type === 'STOP_LIMIT';
-                this.game.onPlayerFuturesOrderDone?.(order, reason, canceledQty, isStop);
+                this.game.onPlayerFuturesOrderDone?.(order, reason, canceledQty, order.type === 'STOP_MARKET' || order.type === 'STOP_LIMIT');
                 return;
             }
             const ag = this.agentMap.get(order.ownerId);
@@ -1871,8 +2033,134 @@
             }
         }
 
+        // ====== 模拟交易者强制期货交割（实物交割或按现货指数现金交割+违约罚金） ======
+        processAgentFuturesDelivery() {
+            const today = this._getToday();
+            let physicalCount = 0;
+            let defaultCount = 0;
+            let deliveredQty = 0;
+
+            this.agents.forEach(ag => {
+                if (ag.status === 'BANKRUPT') return;
+                Object.entries({ ...ag.futPositions }).forEach(([prodId, pos]) => {
+                    if (!pos || pos.qty <= 0 || (pos.deliveryDay || 999999) > today) return;
+
+                    // 先撤销该账户在该期货合约的挂单，释放冻结资源
+                    const book = this.futBooks[prodId];
+                    if (book) book.cancelByOwner(ag.agentId, null, null, 'DELIVERY');
+
+                    const spotIdx = round2(this._multiMarketSpotAnchor(prodId) || this.futuresState[prodId]?.indexPrice || book?.lastTradePrice || pos.entryPrice);
+                    let evKind = 'DELIVERY_PHYSICAL';
+                    let detail = '';
+
+                    if (pos.side === 'long') {
+                        const totalCost = Math.round(pos.entryPrice * pos.qty);
+                        const needPay = Math.max(0, totalCost - Math.round(pos.margin));
+                        if (ag.cash >= needPay) {
+                            // 真实多头实物交割：补尾款、现货真实入库
+                            ag.cash -= needPay;
+                            const oldQ = ag.inventory[prodId] || 0;
+                            const oldAvg = ag.avgCost[prodId] || pos.entryPrice;
+                            ag.inventory[prodId] = oldQ + pos.qty;
+                            ag.avgCost[prodId] = (oldQ * oldAvg + totalCost) / Math.max(1, ag.inventory[prodId]);
+                            ag.deliveryCount += 1;
+                            physicalCount += 1;
+                            this.totalAgentDeliveries += 1;
+                            deliveredQty += pos.qty;
+                            detail = `多头实物交割：补尾款 ¥${needPay}，收货 ${pos.qty}kg`;
+                            ag.lastAction = `📦 交割入库 ${prodId} ${pos.qty}kg`;
+                        } else {
+                            // 尾款不足：按现货指数价现金交割并罚 2% 违约金进风险准备金
+                            const grossPnl = (spotIdx - pos.entryPrice) * pos.qty;
+                            const penalty = Math.round(spotIdx * pos.qty * 0.02);
+                            const rawReturn = Math.round(pos.margin + grossPnl - penalty);
+                            if (rawReturn < 0) {
+                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - Math.abs(rawReturn));
+                            } else {
+                                ag.cash += rawReturn;
+                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + penalty;
+                            }
+                            ag.realizedPnL += Math.round(grossPnl - penalty);
+                            ag.defaultCount += 1;
+                            defaultCount += 1;
+                            this.totalAgentDefaults += 1;
+                            evKind = 'DELIVERY_DEFAULT';
+                            detail = `多头尾款不足：按现货指数 ¥${spotIdx.toFixed(2)} 结算（罚2% ¥${penalty}）`;
+                            ag.lastAction = `⚠️ 交割违约 ${prodId} (${pos.qty}kg)`;
+                        }
+                    } else {
+                        const avail = ag.availInventory(prodId);
+                        if (avail >= pos.qty) {
+                            // 真实空头实物交割：扣现货、收开仓全款并退保证金
+                            ag.inventory[prodId] = Math.max(0, (ag.inventory[prodId] || 0) - pos.qty);
+                            const receive = Math.round(pos.entryPrice * pos.qty);
+                            const costBasis = (ag.avgCost[prodId] || pos.entryPrice) * pos.qty;
+                            ag.cash += receive + Math.round(pos.margin);
+                            ag.realizedPnL += Math.round(receive - costBasis);
+                            ag.deliveryCount += 1;
+                            physicalCount += 1;
+                            this.totalAgentDeliveries += 1;
+                            deliveredQty += pos.qty;
+                            detail = `空头实物交割：交货 ${pos.qty}kg，收款 ¥${receive}`;
+                            ag.lastAction = `📦 交割出库 ${prodId} ${pos.qty}kg`;
+                        } else {
+                            // 缺货部分按现货指数价现金交割并罚 5% 违约金进风险准备金
+                            const delivered = Math.max(0, avail);
+                            const shortage = pos.qty - delivered;
+                            if (delivered > 0) {
+                                ag.inventory[prodId] = Math.max(0, (ag.inventory[prodId] || 0) - delivered);
+                                ag.cash += Math.round(pos.entryPrice * delivered);
+                                deliveredQty += delivered;
+                            }
+                            const shortagePnl = (pos.entryPrice - spotIdx) * shortage;
+                            const penalty = Math.round(spotIdx * shortage * 0.05);
+                            const rawMarginReturn = Math.round(pos.margin + shortagePnl - penalty);
+                            if (rawMarginReturn < 0) {
+                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - Math.abs(rawMarginReturn));
+                            } else {
+                                ag.cash += rawMarginReturn;
+                                if (this.game.state?.futures) this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + penalty;
+                            }
+                            ag.realizedPnL += Math.round(shortagePnl - penalty);
+                            ag.defaultCount += 1;
+                            defaultCount += 1;
+                            this.totalAgentDefaults += 1;
+                            evKind = 'DELIVERY_DEFAULT';
+                            detail = `空头缺货违约：实交${delivered}kg，缺${shortage}kg按指数¥${spotIdx.toFixed(2)}结算（罚5% ¥${penalty}）`;
+                            ag.lastAction = `⚠️ 空头交割缺货 ${prodId} (${shortage}kg)`;
+                        }
+                    }
+
+                    // 精确核销未平仓持仓量 OI
+                    if (this.futuresState[prodId]) {
+                        this.futuresState[prodId].oi = Math.max(0, (this.futuresState[prodId].oi || 0) - pos.qty);
+                    }
+                    delete ag.futPositions[prodId];
+
+                    const ev = {
+                        ts: Date.now(),
+                        agentId: ag.agentId,
+                        name: ag.name,
+                        type: TYPE_LABELS[ag.type] || ag.type,
+                        prodId,
+                        side: pos.side,
+                        qty: pos.qty,
+                        spotIndex: spotIdx,
+                        detail,
+                        kind: evKind
+                    };
+                    this.liquidationFeed.unshift(ev);
+                    if (this.liquidationFeed.length > 80) this.liquidationFeed.pop();
+                    this.game.onAgentDelivery?.(ev);
+                });
+            });
+
+            return { physicalCount, defaultCount, deliveredQty };
+        }
+
         // ====== 真实虚拟交易者强平与破产清算 ======
         _checkAgentLiquidationsAndBankruptcy() {
+            let needRebuild = false;
             this.agents.forEach(ag => {
                 if (ag.status === 'BANKRUPT') return;
                 Object.entries({ ...ag.futPositions }).forEach(([prodId, pos]) => {
@@ -1884,62 +2172,43 @@
                     const eq = pos.margin + pnl;
                     const maint = markPx * pos.qty * pos.maintRate;
                     if (eq <= maint) {
-                        // 先撤销该账户在该合约上的挂单
                         book.cancelByOwner(ag.agentId, null, null, 'LIQ_CANCEL');
                         const closeSide = pos.side === 'long' ? 'sell' : 'buy';
                         const res = this._submitAgentFutOrder(ag, prodId, {
-                            side: closeSide,
-                            type: 'MARKET',
-                            tif: 'IOC',
-                            qty: pos.qty,
-                            positionAction: 'close',
-                            isLiquidation: true
+                            side: closeSide, type: 'MARKET', tif: 'IOC', qty: pos.qty,
+                            positionAction: 'close', isLiquidation: true
                         });
                         if (res && res.filled > 0) {
                             ag.liquidationCount += 1;
                             const ev = {
-                                ts: Date.now(),
-                                agentId: ag.agentId,
-                                name: ag.name,
-                                type: TYPE_LABELS[ag.type] || ag.type,
-                                prodId,
-                                side: pos.side,
-                                qty: res.filled,
-                                price: res.avgPrice,
-                                markPrice: markPx,
-                                remainingCash: Math.round(ag.cash),
-                                kind: 'LIQUIDATION'
+                                ts: Date.now(), agentId: ag.agentId, name: ag.name,
+                                type: TYPE_LABELS[ag.type] || ag.type, prodId, side: pos.side,
+                                qty: res.filled, price: res.avgPrice, markPrice: markPx,
+                                remainingCash: Math.round(ag.cash), kind: 'LIQUIDATION'
                             };
                             this.liquidationFeed.unshift(ev);
-                            if (this.liquidationFeed.length > 60) this.liquidationFeed.pop();
+                            if (this.liquidationFeed.length > 80) this.liquidationFeed.pop();
                             this.game.onAgentLiquidation?.(ev);
                         }
                     }
                 });
 
-                // 判定彻底破产
                 const totalEq = ag.computeEquity((pid, m) => this._getSpotRefPrice(pid, m), pid => this._getMarkPrice(pid));
                 const hasFut = Object.keys(ag.futPositions).length > 0;
                 if (totalEq < 300 && !hasFut) {
-                    // 撤销所有残余挂单
                     Object.values(this.spotBooks).forEach(b => b.cancelByOwner(ag.agentId, null, null, 'BANKRUPT'));
                     Object.values(this.futBooks).forEach(b => b.cancelByOwner(ag.agentId, null, null, 'BANKRUPT'));
                     ag.status = 'BANKRUPT';
                     ag.bankruptAt = Date.now();
                     ag.lastAction = '资金枯竭 · 已破产退出';
-                    const ev = {
-                        ts: Date.now(),
-                        agentId: ag.agentId,
-                        name: ag.name,
-                        type: TYPE_LABELS[ag.type] || ag.type,
-                        equity: Math.round(totalEq),
-                        kind: 'BANKRUPT'
-                    };
+                    needRebuild = true;
+                    const ev = { ts: Date.now(), agentId: ag.agentId, name: ag.name, type: TYPE_LABELS[ag.type] || ag.type, equity: Math.round(totalEq), kind: 'BANKRUPT' };
                     this.liquidationFeed.unshift(ev);
-                    if (this.liquidationFeed.length > 60) this.liquidationFeed.pop();
+                    if (this.liquidationFeed.length > 80) this.liquidationFeed.pop();
                     this.game.onAgentBankrupt?.(ev);
                 }
             });
+            if (needRebuild) this._rebuildIndexes();
         }
 
         _multiMarketSpotAnchor(prodId) {
@@ -1964,7 +2233,6 @@
                 const idx = this._multiMarketSpotAnchor(pid) || st.indexPrice || book.lastTradePrice || 15;
                 const fMid = book.midPrice();
                 const instBasis = fMid - idx;
-                // 更敏捷的标记价格响应，让真实大额逼空/砸盘能有效推进标记价并触发对手盘爆仓！
                 st.basisEMA = st.basisEMA * 0.72 + instBasis * 0.28;
                 st.indexPrice = round2(idx);
                 book.updateMarkPrice(idx + st.basisEMA, st.indexPrice);
@@ -1976,8 +2244,7 @@
         // ====== 玩家下单 / 撤单 / 强平 / 模拟接口 ======
         simulateSpotOrder(marketId, prodId, side, qty, opts = {}) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
-            if (!book) return null;
-            return book.simulateOrder(side, qty, { ...opts, ownerId: 'PLAYER' });
+            return book ? book.simulateOrder(side, qty, { ...opts, ownerId: 'PLAYER' }) : null;
         }
         simulateMarketOrder(marketId, prodId, side, qty) {
             return this.simulateSpotOrder(marketId, prodId, side, qty, { type: 'MARKET', tif: 'IOC' });
@@ -1985,13 +2252,8 @@
         submitPlayerSpotOrder(marketId, prodId, params) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return { ok: false, reason: '无对应现货订单簿' };
-            const res = book.submitOrder({
-                ...params, ownerId: 'PLAYER', agentId: 'PLAYER', marketId, productId: prodId,
-                isPlayer: true, ts: this.simTimeMs, realTs: Date.now()
-            });
-            if (res.order && res.order.remaining > 0 && res.order.type === 'LIMIT' && (res.order.tif === 'GTC' || res.order.tif === 'POST_ONLY')) {
-                this.playerOrders.push(res.order);
-            }
+            const res = book.submitOrder({ ...params, ownerId: 'PLAYER', agentId: 'PLAYER', marketId, productId: prodId, isPlayer: true, ts: this.simTimeMs, realTs: Date.now() });
+            if (res.order && res.order.remaining > 0 && res.order.type === 'LIMIT' && (res.order.tif === 'GTC' || res.order.tif === 'POST_ONLY')) this.playerOrders.push(res.order);
             this.playerOrders = this.playerOrders.filter(o => o.remaining > 0);
             this._updateAllMarkPrices();
             this._checkAgentLiquidationsAndBankruptcy();
@@ -2000,8 +2262,7 @@
         }
         submitPlayerSpotStopOrder(marketId, prodId, params) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
-            if (!book) return { ok: false, reason: '无对应现货订单簿' };
-            return book.placeStopOrder({ ...params, ownerId: 'PLAYER', marketId, productId: prodId, isPlayer: true, ts: this.simTimeMs });
+            return book ? book.placeStopOrder({ ...params, ownerId: 'PLAYER', marketId, productId: prodId, isPlayer: true, ts: this.simTimeMs }) : { ok: false, reason: '无对应现货订单簿' };
         }
         cancelPlayerSpotOrder(orderId) {
             let found = null;
@@ -2018,19 +2279,13 @@
 
         simulateFuturesOrder(prodId, side, qtyKg, opts = {}) {
             const book = this.futBooks[prodId];
-            if (!book) return null;
-            return book.simulateOrder(side, qtyKg, { ...opts, ownerId: 'PLAYER' });
+            return book ? book.simulateOrder(side, qtyKg, { ...opts, ownerId: 'PLAYER' }) : null;
         }
         submitPlayerFuturesOrder(prodId, params) {
             const book = this.futBooks[prodId];
             if (!book) return { ok: false, reason: '无对应期货订单簿' };
-            const res = book.submitOrder({
-                ...params, ownerId: 'PLAYER', agentId: 'PLAYER', productId: prodId,
-                isPlayer: true, ts: this.simTimeMs, realTs: Date.now()
-            });
-            if (res.order && res.order.remaining > 0 && res.order.type === 'LIMIT' && (res.order.tif === 'GTC' || res.order.tif === 'POST_ONLY')) {
-                this.playerFutOrders.push(res.order);
-            }
+            const res = book.submitOrder({ ...params, ownerId: 'PLAYER', agentId: 'PLAYER', productId: prodId, isPlayer: true, ts: this.simTimeMs, realTs: Date.now() });
+            if (res.order && res.order.remaining > 0 && res.order.type === 'LIMIT' && (res.order.tif === 'GTC' || res.order.tif === 'POST_ONLY')) this.playerFutOrders.push(res.order);
             this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0);
             this._updateAllMarkPrices();
             this._checkAgentLiquidationsAndBankruptcy();
@@ -2039,8 +2294,7 @@
         }
         submitPlayerFuturesStopOrder(prodId, params) {
             const book = this.futBooks[prodId];
-            if (!book) return { ok: false, reason: '无对应期货订单簿' };
-            return book.placeStopOrder({ ...params, ownerId: 'PLAYER', productId: prodId, isPlayer: true, ts: this.simTimeMs });
+            return book ? book.placeStopOrder({ ...params, ownerId: 'PLAYER', productId: prodId, isPlayer: true, ts: this.simTimeMs }) : { ok: false, reason: '无对应期货订单簿' };
         }
         cancelPlayerFuturesOrder(orderId) {
             let found = null;
@@ -2079,14 +2333,18 @@
             return arr;
         }
 
-        // ====== 每日日终结算：有机农产收获 + 新交易者补位 + 更新 ±10% 涨跌停 ======
+        // ====== 每日日终结算：强制到期实物交割 + 有机农场采收 + 新人补位 + 更新 ±10% 涨跌停 ======
         onDailyReset() {
             const weatherBoost = this.game.state?.weather?.growthBonus || 1;
             const season = (typeof SEASONS !== 'undefined' && this.game.state?.time) ? SEASONS[this.game.state.time.seasonIndex] : '春';
 
-            // 1. 活跃虚拟农场主每日从自己耕地中真实收获农产品（零凭空刷货）
-            this.agents.forEach(ag => {
-                if (ag.status !== 'ACTIVE' || ag.type !== 'farmer') return;
+            // 1. 先执行所有虚拟交易者到期期货合约交割！
+            this.processAgentFuturesDelivery();
+            this._checkAgentLiquidationsAndBankruptcy();
+
+            // 2. 活跃虚拟农场主每日从自己耕地中真实收获农产品
+            this.activeFarmers.forEach(ag => {
+                if (ag.status !== 'ACTIVE') return;
                 ag.specialtyCrops.forEach(cropId => {
                     const cfg = typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG[cropId] : null;
                     const suit = cfg && cfg.suitableSeasons ? (cfg.suitableSeasons.includes(season) ? 1.2 : 0.7) : 1;
@@ -2100,12 +2358,12 @@
                 ag.lastAction = `农场每日采收 (${ag.farmPlots}亩)`;
             });
 
-            // 2. 若超过 30% 参与者已破产退出，最多补入 2 位新参与者维持市场生态（原破产者永久破产）
+            // 3. 若生态破产率超过 30%，次日最多补入 3 位新参与者（原破产者永久淘汰）
             const bankruptCnt = this.agents.filter(a => a.status === 'BANKRUPT').length;
             if (bankruptCnt / Math.max(1, this.agents.length) > 0.30) {
                 const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
                 const cropIds = typeof CROPS_CONFIG !== 'undefined' ? Object.keys(CROPS_CONFIG) : ['wheat'];
-                for (let n = 0; n < 2; n++) {
+                for (let n = 0; n < 3; n++) {
                     const m = markets[Math.floor(Math.random() * markets.length)] || { id: 'local' };
                     const isFarmer = Math.random() < 0.5;
                     const seq = this._entrantSeq++;
@@ -2115,18 +2373,19 @@
                         isFarmer ? `新晋农场主#${seq}` : `新锐农投#${seq}`,
                         isFarmer ? 32000 : 120000,
                         m.id,
-                        { farmPlots: 20, specialtyCrops: [cropIds[seq % cropIds.length]] }
+                        { farmPlots: 24, specialtyCrops: [cropIds[seq % cropIds.length]] }
                     );
                     if (isFarmer) {
                         const cid = cropIds[seq % cropIds.length];
-                        ag.inventory[cid] = 40;
+                        ag.inventory[cid] = 45;
                         ag.avgCost[cid] = this._getSpotRefPrice(cid, m.id);
                     }
-                    this._registerAgent(ag);
+                    this._registerAgent(ag, false);
                 }
+                this._rebuildIndexes();
             }
 
-            // 3. 更新全部现货/期货订单簿新一日 ±10% 涨跌停板
+            // 4. 更新全部现货/期货订单簿新一日 ±10% 涨跌停板
             Object.values(this.spotBooks).forEach(book => {
                 const close = book.lastTradePrice || book.prevClose || 15;
                 book.setPriceLimits(close, PRICE_LIMIT_BAND);
@@ -2149,9 +2408,11 @@
 
         // ====== 生态面板快照 API ======
         getMarketEcologySnapshot() {
+            const today = this._getToday();
             const getSpot = (pid, m) => this._getSpotRefPrice(pid, m);
             const getMark = pid => this._getMarkPrice(pid);
             let activeCount = 0, bankruptCount = 0, totalLiquidations = 0, totalCash = 0, totalEquity = 0;
+
             const list = this.agents.map(ag => {
                 const eq = ag.computeEquity(getSpot, getMark);
                 const pnl = eq - ag.initialCapital;
@@ -2171,45 +2432,36 @@
                 const futPosList = Object.entries(ag.futPositions).map(([pid, pos]) => {
                     const mp = getMark(pid);
                     const upnl = (mp - pos.entryPrice) * pos.qty * (pos.side === 'long' ? 1 : -1);
-                    return { prodId: pid, side: pos.side, qty: pos.qty, entryPrice: pos.entryPrice, markPrice: mp, liqPrice: pos.liqPrice, margin: pos.margin, upnl: Math.round(upnl) };
+                    const daysLeft = Math.max(0, (pos.deliveryDay || today + 5) - today);
+                    return { prodId: pid, side: pos.side, qty: pos.qty, entryPrice: pos.entryPrice, markPrice: mp, liqPrice: pos.liqPrice, margin: pos.margin, upnl: Math.round(upnl), deliveryDay: pos.deliveryDay, daysLeft };
                 });
 
                 return {
-                    agentId: ag.agentId,
-                    name: ag.name,
-                    type: ag.type,
-                    typeLabel: TYPE_LABELS[ag.type] || ag.type,
-                    homeMarket: ag.homeMarket,
-                    status: ag.status,
-                    initialCapital: ag.initialCapital,
-                    cash: Math.round(ag.cash),
-                    frozenCash: Math.round(ag.frozenCash),
-                    equity: Math.round(eq),
-                    pnl: Math.round(pnl),
-                    roiPct: +roiPct.toFixed(1),
+                    agentId: ag.agentId, name: ag.name, type: ag.type, style: ag.style,
+                    typeLabel: TYPE_LABELS[ag.type] || ag.type, homeMarket: ag.homeMarket,
+                    status: ag.status, initialCapital: ag.initialCapital,
+                    cash: Math.round(ag.cash), frozenCash: Math.round(ag.frozenCash),
+                    equity: Math.round(eq), pnl: Math.round(pnl), roiPct: +roiPct.toFixed(1),
                     realizedPnL: Math.round(ag.realizedPnL),
                     liquidationCount: ag.liquidationCount,
-                    tradeCount: ag.tradeCount,
-                    farmPlots: ag.farmPlots,
-                    topInv,
-                    futPositions: futPosList,
-                    lastAction: ag.lastAction
+                    deliveryCount: ag.deliveryCount || 0,
+                    defaultCount: ag.defaultCount || 0,
+                    tradeCount: ag.tradeCount, farmPlots: ag.farmPlots,
+                    topInv, futPositions: futPosList, lastAction: ag.lastAction
                 };
-            }).sort((a, b) => {
-                if (a.status === 'BANKRUPT' && b.status !== 'BANKRUPT') return 1;
-                if (a.status !== 'BANKRUPT' && b.status === 'BANKRUPT') return -1;
-                return b.equity - a.equity;
             });
 
             return {
                 activeCount,
                 bankruptCount,
                 totalLiquidations,
+                totalDeliveries: this.totalAgentDeliveries,
+                totalDefaults: this.totalAgentDefaults,
                 totalCash: Math.round(totalCash),
                 totalEquity: Math.round(totalEquity),
                 insuranceFund: Math.round(this.game.state?.futures?.insuranceFund || 500000),
                 participants: list,
-                liquidationFeed: this.liquidationFeed.slice(0, 25)
+                liquidationFeed: this.liquidationFeed.slice(0, 30)
             };
         }
 
@@ -2221,10 +2473,7 @@
                 if (Math.random() > 0.009) return;
                 const pool = REGION_NEWS_POOL[m.id] || REGION_NEWS_POOL.local;
                 const n = pool[Math.floor(Math.random() * pool.length)];
-                this.regionEvents[m.id] = {
-                    title: n.title, bias: n.bias, vol: n.vol, desc: n.desc,
-                    expireAt: this.simTimeMs + 15000 + Math.random() * 18000
-                };
+                this.regionEvents[m.id] = { title: n.title, bias: n.bias, vol: n.vol, desc: n.desc, expireAt: this.simTimeMs + 15000 + Math.random() * 18000 };
                 try { this.game.addNews?.(`🏛 ${m.name}·${n.title}`, n.desc); } catch (e) {}
             });
         }
@@ -2297,13 +2546,11 @@
 
         getTickKlines(marketId, prodId, interval) {
             const store = this.tickKlines[this._bookKey(marketId, prodId)];
-            if (!store) return [];
-            return store[interval] || store['1s'] || [];
+            return store ? (store[interval] || store['1s'] || []) : [];
         }
         getFutTickKlines(prodId, interval) {
             const store = this.tickKlines['FUT|' + prodId];
-            if (!store) return [];
-            return store[interval] || store['1s'] || [];
+            return store ? (store[interval] || store['1s'] || []) : [];
         }
         getOrderBookSnapshot(marketId, prodId) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
@@ -2311,19 +2558,12 @@
             return {
                 bids: book.depth('buy', 10, 'PLAYER'),
                 asks: book.depth('sell', 10, 'PLAYER'),
-                last: book.lastTradePrice,
-                lastQty: book.lastTradeQty,
-                bestBid: book.bestBid(),
-                bestAsk: book.bestAsk(),
-                spread: book.spread(),
-                bidQty: book.totalQty('buy'),
-                askQty: book.totalQty('sell'),
+                last: book.lastTradePrice, lastQty: book.lastTradeQty,
+                bestBid: book.bestBid(), bestAsk: book.bestAsk(), spread: book.spread(),
+                bidQty: book.totalQty('buy'), askQty: book.totalQty('sell'),
                 imbalance: book.imbalance(5),
-                limitUp: book.limitUp,
-                limitDown: book.limitDown,
-                prevClose: book.prevClose,
-                isLimitUpLocked: book.isLimitUpLocked(),
-                isLimitDownLocked: book.isLimitDownLocked(),
+                limitUp: book.limitUp, limitDown: book.limitDown, prevClose: book.prevClose,
+                isLimitUpLocked: book.isLimitUpLocked(), isLimitDownLocked: book.isLimitDownLocked(),
                 trades: book.trades.slice(-14).reverse()
             };
         }
@@ -2334,30 +2574,21 @@
             return {
                 bids: book.depth('buy', 10, 'PLAYER'),
                 asks: book.depth('sell', 10, 'PLAYER'),
-                last: book.lastTradePrice,
-                lastQty: book.lastTradeQty,
-                bestBid: book.bestBid(),
-                bestAsk: book.bestAsk(),
-                spread: book.spread(),
-                bidQty: book.totalQty('buy'),
-                askQty: book.totalQty('sell'),
+                last: book.lastTradePrice, lastQty: book.lastTradeQty,
+                bestBid: book.bestBid(), bestAsk: book.bestAsk(), spread: book.spread(),
+                bidQty: book.totalQty('buy'), askQty: book.totalQty('sell'),
                 imbalance: book.imbalance(5),
-                markPrice: st.markPrice || book.markPrice,
-                indexPrice: st.indexPrice || book.indexPrice,
-                limitUp: book.limitUp,
-                limitDown: book.limitDown,
-                prevClose: book.prevClose,
+                markPrice: st.markPrice || book.markPrice, indexPrice: st.indexPrice || book.indexPrice,
+                limitUp: book.limitUp, limitDown: book.limitDown, prevClose: book.prevClose,
                 oi: st.oi || 0,
-                isLimitUpLocked: book.isLimitUpLocked(),
-                isLimitDownLocked: book.isLimitDownLocked(),
+                isLimitUpLocked: book.isLimitUpLocked(), isLimitDownLocked: book.isLimitDownLocked(),
                 trades: book.trades.slice(-14).reverse(),
                 basis: st.basis || 0
             };
         }
         getRegionEvent(marketId) {
             const e = this.regionEvents[marketId];
-            if (!e || this.simTimeMs > e.expireAt) return null;
-            return e;
+            return (!e || this.simTimeMs > e.expireAt) ? null : e;
         }
     }
 

@@ -36,9 +36,9 @@
             </div>
 
             <div class="status-actions">
-                <button id="btn-floating-participants" type="button" class="btn btn-dock" title="查看全部虚拟农场主、粮商、基金真实资金与爆仓榜">
+                <button id="btn-floating-participants" type="button" class="btn btn-dock" title="查看全部 120 位虚拟农场主、粮商、基金真实资金、交割与爆仓榜">
                     <span>👥 生态</span>
-                    <span id="floating-participants-badge" class="dock-badge" style="background:var(--green-2);">24</span>
+                    <span id="floating-participants-badge" class="dock-badge" style="background:var(--green-2);">120</span>
                 </button>
                 <button id="btn-floating-contracts" type="button" class="btn btn-dock" title="查看待交割期货合约">
                     <span>📑 交割</span>
@@ -866,33 +866,48 @@
         </div>
     </div>
 
-    <!-- 7. 真实市场生态与虚拟交易者账户面板 -->
+    <!-- 7. 真实市场生态与 120 位虚拟交易者账户面板 -->
     <div id="modal-participants" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="eco-modal-title">
-        <div class="modal-box news-modal-box" style="max-width:860px;">
+        <div class="modal-box news-modal-box" style="max-width:900px;">
             <div class="modal-header">
-                <h3 id="eco-modal-title">👥 真实交易生态与虚拟账户实时账本（零虚空资金/零刷货）</h3>
+                <h3 id="eco-modal-title">👥 120 位真实交易者账户与期货交割生态</h3>
                 <button id="btn-close-participants-modal" type="button" class="btn-close" aria-label="关闭">×</button>
             </div>
             <div class="modal-body list-vertical">
                 <div class="eco-summary-grid mono-num">
-                    <div class="eco-stat"><span>存活交易者</span><b id="eco-active-count" class="text-up">24</b></div>
+                    <div class="eco-stat"><span>存活交易者</span><b id="eco-active-count" class="text-up">120</b></div>
                     <div class="eco-stat"><span>破产淘汰</span><b id="eco-bankrupt-count" style="color:var(--orange);">0</b></div>
-                    <div class="eco-stat"><span>累计爆仓次数</span><b id="eco-liq-count" style="color:var(--gold);">0</b></div>
-                    <div class="eco-stat"><span>生态总流动现金</span><b id="eco-total-cash" style="color:var(--blue);">¥0</b></div>
+                    <div class="eco-stat"><span>累计爆仓</span><b id="eco-liq-count" style="color:var(--gold);">0</b></div>
+                    <div class="eco-stat"><span>实物交割</span><b id="eco-delivery-count" style="color:var(--mint);">0</b></div>
+                    <div class="eco-stat"><span>总流动现金</span><b id="eco-total-cash" style="color:var(--blue);">¥0</b></div>
+                </div>
+                <div class="eco-controls-row">
+                    <input id="eco-search-input" type="text" class="form-control" placeholder="搜索农场/粮商/基金/散户名称...">
+                    <select id="eco-sort-select" class="form-control" aria-label="排序方式">
+                        <option value="equity" selected>按总净资产排序</option>
+                        <option value="pnl">按累计盈亏排序</option>
+                        <option value="liq">按爆仓次数排序</option>
+                        <option value="delivery">按交割次数排序</option>
+                    </select>
                 </div>
                 <div class="eco-filter-bar">
                     <button type="button" class="ledger-tab-btn active" data-eco-filter="all">全部角色</button>
-                    <button type="button" class="ledger-tab-btn" data-eco-filter="farmer">🌾 农场主</button>
-                    <button type="button" class="ledger-tab-btn" data-eco-filter="merchant">🏪 区域粮商</button>
-                    <button type="button" class="ledger-tab-btn" data-eco-filter="fund">🏦 期货基金</button>
-                    <button type="button" class="ledger-tab-btn" data-eco-filter="retail">⚡ 散户游资</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="farmer">🌾 农场主 (48)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="merchant">🏪 区域粮商 (20)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="fund">🏦 期货基金 (20)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="retail">⚡ 散户游资 (32)</button>
                     <button type="button" class="ledger-tab-btn" data-eco-filter="bankrupt">☠️ 已破产</button>
                 </div>
                 <div class="eco-liq-section">
-                    <div style="font-size:11px;font-weight:800;color:var(--gold);margin-bottom:4px;">💥 实时强平与破产通报</div>
+                    <div style="font-size:11px;font-weight:800;color:var(--gold);margin-bottom:4px;">💥 实时强平、破产与到期实物交割通报</div>
                     <div id="participants-liq-feed" class="eco-liq-feed"></div>
                 </div>
                 <div id="participants-list" class="eco-list-grid"></div>
+                <div class="eco-page-bar">
+                    <button id="eco-page-prev" type="button" class="btn btn-secondary btn-sm">‹ 上一页</button>
+                    <span id="eco-page-info" class="mono-num">第 1 / 5 页 (共 120 位)</span>
+                    <button id="eco-page-next" type="button" class="btn btn-secondary btn-sm">下一页 ›</button>
+                </div>
             </div>
         </div>
     </div>
