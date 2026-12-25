@@ -1672,12 +1672,20 @@ button {
     .status-actions {
         grid-column: 1 / -1;
         justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 4px;
     }
     .status-actions .btn {
-        flex: 1;
+        flex: 1 1 auto;
         justify-content: center;
-        padding: 5px 6px;
-        font-size: 11px;
+        padding: 4px 5px;
+        font-size: 10px;
+        min-height: 30px;
+    }
+    .status-actions .dock-badge {
+        min-width: 15px;
+        height: 15px;
+        font-size: 9px;
     }
 }
 
@@ -1976,4 +1984,119 @@ input, textarea, .log-box, #news-log-content {
 .fut-limit-close-row .btn {
     white-space: nowrap;
     flex-shrink: 0;
+}
+
+/* ============================== 真实交易生态与对手盘账本样式 ============================== */
+.cp-tag {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(112, 196, 232, 0.14);
+    border: 1px solid rgba(112, 196, 232, 0.25);
+    color: var(--blue);
+    font-size: 9px;
+    font-weight: 700;
+}
+
+.eco-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+}
+@media (max-width: 520px) {
+    .eco-summary-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+.eco-stat {
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid var(--line);
+    font-size: 10px;
+    color: var(--text-dim);
+}
+.eco-stat b {
+    display: block;
+    margin-top: 2px;
+    font-size: 14px;
+}
+
+.eco-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.eco-liq-section {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(64, 24, 24, 0.35);
+    border: 1px solid rgba(240, 101, 104, 0.25);
+}
+.eco-liq-feed {
+    max-height: 92px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.eco-feed-item {
+    font-size: 11px;
+    line-height: 1.45;
+    padding: 2px 4px;
+    border-radius: 4px;
+}
+.eco-feed-item.liq { color: #ffd9a8; background: rgba(240, 161, 94, 0.08); }
+.eco-feed-item.bankrupt { color: #ffb3b5; background: rgba(240, 101, 104, 0.14); }
+
+.eco-list-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 8px;
+}
+.eco-participant-card {
+    padding: 10px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.03);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11px;
+}
+.eco-participant-card.is-bankrupt {
+    opacity: 0.65;
+    border-color: rgba(240, 101, 104, 0.35);
+    background: rgba(64, 22, 26, 0.28);
+}
+.eco-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+}
+.eco-status {
+    font-size: 10px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+.eco-status-active { background: rgba(78, 201, 133, 0.16); color: var(--mint); border: 1px solid rgba(78, 201, 133, 0.3); }
+.eco-status-warn { background: rgba(244, 200, 107, 0.18); color: var(--gold); border: 1px solid rgba(244, 200, 107, 0.35); }
+.eco-status-bankrupt { background: rgba(240, 101, 104, 0.22); color: #ffb3b5; border: 1px solid rgba(240, 101, 104, 0.4); }
+
+.eco-metrics {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px 8px;
+    font-size: 10px;
+    color: var(--text-soft);
+}
+.eco-detail-row {
+    font-size: 10px;
+    line-height: 1.45;
+    color: var(--text-soft);
+    word-break: break-word;
 }

@@ -220,6 +220,7 @@ class GameEngine {
         this.currentFutOrderType = 'market';  // market | limit | stop
         this.currentSpotLedgerTab = 'orders'; // orders | stops | fills
         this.currentFutLedgerTab = 'positions'; // positions | orders | stops | fills
+        this.currentEcoFilter = 'all'; // all | farmer | merchant | fund | retail | bankrupt
         this._lastChartDrawKey = '';
         this._lastFutChartDrawKey = '';
         this.timerInterval = null;
@@ -2175,6 +2176,7 @@ class GameEngine {
         const transportFee = Math.round(grossExact * transportRate);
         const totalFee = exchFee + transportFee;
         const ms = this.state.markets?.[marketId];
+        const cpName = t.makerOwnerId === 'PLAYER' ? (t.takerName || t.takerOwnerId) : (t.makerName || t.makerOwnerId);
 
         if (t.buyAgent === 'PLAYER') {
             const actualTotalCost = Math.round(grossExact) + totalFee;
@@ -2197,7 +2199,7 @@ class GameEngine {
                 ms.dailyBuyVolume[prodId] = (ms.dailyBuyVolume[prodId] || 0) + t.qty;
                 ms.demandPressure[prodId] = Math.min(0.35, (ms.demandPressure[prodId] || 0) + (t.qty / Math.max(200, t.price * 40)) * 0.04);
             }
-            this.addLog(`现货买成[${role.toUpperCase()}]：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}（交易费¥${exchFee}+运费¥${transportFee}，实支¥${actualTotalCost.toLocaleString()}）`);
+            this.addLog(`现货买成[${role.toUpperCase()}·对手:${cpName}]：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}（费¥${exchFee}+运¥${transportFee}，实支¥${actualTotalCost.toLocaleString()}）`);
         } else if (t.sellAgent === 'PLAYER') {
             let left = t.qty;
             const itemsWithRes = this.state.warehouse.items.filter(it => it.cropId === prodId && (it.reservedForContract || 0) > 0);
@@ -2226,7 +2228,7 @@ class GameEngine {
                 ms.supplyPressure[prodId] = Math.min(0.35, (ms.supplyPressure[prodId] || 0) + (t.qty / Math.max(200, t.price * 40)) * 0.04);
             }
             this.gainXP(Math.max(4, Math.round(t.qty * 0.25)), 'sold', t.qty);
-            this.addLog(`现货卖成[${role.toUpperCase()}]：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}（交易费¥${exchFee}+运费¥${transportFee}，净回款¥${netRevenue.toLocaleString()}）`);
+            this.addLog(`现货卖成[${role.toUpperCase()}·对手:${cpName}]：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}（费¥${exchFee}+运¥${transportFee}，净回款¥${netRevenue.toLocaleString()}）`);
         }
 
         if (!this.state.spotFills) this.state.spotFills = [];
@@ -2236,6 +2238,7 @@ class GameEngine {
             prodId,
             side: t.buyAgent === 'PLAYER' ? 'buy' : 'sell',
             role,
+            counterpartyName: cpName,
             price: t.price,
             qty: t.qty,
             exchFee,
@@ -2391,8 +2394,9 @@ class GameEngine {
                 ? fills.slice(0, 30).map(f => {
                     const mName = (MARKETS_CONFIG.find(m => m.id === f.marketId) || {}).shortName || f.marketId;
                     const tStr = typeof formatClock === 'function' ? formatClock(f.ts) : '';
-                    return `<div class="player-order-row mono-num">
-                        <span><small style="opacity:.6">${tStr}</small> [${mName}] <b class="${f.side === 'buy' ? 'text-up' : 'text-down'}">${f.side === 'buy' ? '买' : '卖'}</b> ${this.getItemName(f.prodId)} ${f.qty}@<b>¥${Number(f.price).toFixed(2)}</b> <small class="role-tag ${f.role}">${f.role === 'maker' ? 'M' : 'T'}</small></span>
+                    const cp = f.counterpartyName ? `<small class="cp-tag">对手:${f.counterpartyName}</small>` : '';
+                    return `<div class="player-order-row mono-num" style="flex-wrap:wrap;gap:4px;">
+                        <span><small style="opacity:.6">${tStr}</small> [${mName}] <b class="${f.side === 'buy' ? 'text-up' : 'text-down'}">${f.side === 'buy' ? '买' : '卖'}</b> ${this.getItemName(f.prodId)} ${f.qty}@<b>¥${Number(f.price).toFixed(2)}</b> <small class="role-tag ${f.role}">${f.role === 'maker' ? 'M' : 'T'}</small> ${cp}</span>
                         <span style="opacity:.8">费¥${f.exchFee + f.transportFee}</span>
                     </div>`;
                 }).join('')
@@ -2688,8 +2692,8 @@ class GameEngine {
                 deliveryDay: this.state.time.totalDaysPassed + days,
                 marginRate: 0.10,
                 maintenanceMarginRate: 0.065,
-                volume: Math.floor(800 + Math.random() * 4200),
-                openInterest: Math.max(100, Math.floor((old.openInterest || 600) + (Math.random() - 0.46) * 180)),
+                volume: old.volume || 0,
+                openInterest: old.openInterest || 0,
                 tick: 0.01,
                 history
             };
@@ -2986,6 +2990,7 @@ class GameEngine {
         const feeRate = role === 'maker' ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker;
         const fee = Math.round(t.price * t.qty * feeRate);
         const fillContracts = t.qty / unitSize;
+        const cpName = t.makerOwnerId === 'PLAYER' ? (t.takerName || t.takerOwnerId) : (t.makerName || t.makerOwnerId);
 
         if (!this.state.futures.fills) this.state.futures.fills = [];
 
@@ -3014,7 +3019,7 @@ class GameEngine {
                 this.addLog(`期货平仓[${role.toUpperCase()}·${t.positionActionTag}]：${this.getItemName(prodId)} ${fillContracts.toFixed(0)}手 @ ¥${t.price.toFixed(2)}，盈亏 ${pnl >= 0 ? '+' : ''}¥${pnl}，手续费 ¥${fee}。`);
                 this.state.futures.fills.unshift({
                     tradeId: t.tradeId, prodId, side: playerOrder.side, action: '平仓', role, tag: t.positionActionTag,
-                    price: t.price, qty: t.qty, fee, pnl, ts: t.ts
+                    counterpartyName: cpName, price: t.price, qty: t.qty, fee, pnl, ts: t.ts
                 });
             }
         } else {
@@ -3078,7 +3083,7 @@ class GameEngine {
             this.addLog(`期货开仓[${role.toUpperCase()}·${t.positionActionTag}]：${this.getItemName(prodId)} ${side === 'long' ? '多' : '空'} ${fillContracts.toFixed(0)}手 @ ¥${t.price.toFixed(2)}，保证金¥${actualMargin}，费¥${fee}。`);
             this.state.futures.fills.unshift({
                 tradeId: t.tradeId, prodId, side: playerOrder?.side || 'buy', action: '开仓', role, tag: t.positionActionTag,
-                price: t.price, qty: t.qty, fee, pnl: 0, ts: t.ts
+                counterpartyName: cpName, price: t.price, qty: t.qty, fee, pnl: 0, ts: t.ts
             });
         }
 
@@ -4211,6 +4216,11 @@ class GameEngine {
         }
         const newsBadge = document.getElementById('floating-news-badge');
         if (newsBadge) newsBadge.innerText = (this.state.news || []).length;
+        const ecoBadge = document.getElementById('floating-participants-badge');
+        if (ecoBadge && this.multiAgentMarket) {
+            const active = this.multiAgentMarket.agents.filter(a => a.status !== 'BANKRUPT').length;
+            ecoBadge.innerText = active;
+        }
     }
 
     openPlotActionCard(index) {
@@ -4453,6 +4463,11 @@ class GameEngine {
             this._refreshFuturesOrderPreview(prodId);
             this._renderFuturesLedger();
             if (q) this._drawLiveFutChart(prodId, q.price);
+        }
+
+        const ecoModal = document.getElementById('modal-participants');
+        if (ecoModal && !ecoModal.classList.contains('hidden')) {
+            this.renderParticipantsModal();
         }
     }
 
@@ -5000,8 +5015,9 @@ class GameEngine {
                 ? fills.slice(0, 30).map(f => {
                     const tStr = typeof formatClock === 'function' ? formatClock(f.ts) : '';
                     const pnlTxt = f.action === '平仓' || f.action === '强平' ? ` · 盈亏<b class="${f.pnl >= 0 ? 'text-up' : 'text-down'}">${f.pnl >= 0 ? '+' : ''}¥${f.pnl}</b>` : '';
-                    return `<div class="player-order-row mono-num" style="grid-column:1/-1;">
-                        <span><small style="opacity:.6">${tStr}</small> <b class="${f.side === 'buy' ? 'text-up' : 'text-down'}">${f.action}</b> ${this.getItemName(f.prodId)} ${f.qty}kg @ <b>¥${Number(f.price).toFixed(2)}</b> <small class="role-tag ${f.role}">${f.tag || (f.role === 'maker' ? 'M' : 'T')}</small>${pnlTxt}</span>
+                    const cp = f.counterpartyName ? `<small class="cp-tag">对手:${f.counterpartyName}</small>` : '';
+                    return `<div class="player-order-row mono-num" style="grid-column:1/-1;flex-wrap:wrap;gap:4px;">
+                        <span><small style="opacity:.6">${tStr}</small> <b class="${f.side === 'buy' ? 'text-up' : 'text-down'}">${f.action}</b> ${this.getItemName(f.prodId)} ${f.qty}kg @ <b>¥${Number(f.price).toFixed(2)}</b> <small class="role-tag ${f.role}">${f.tag || (f.role === 'maker' ? 'M' : 'T')}</small> ${cp}${pnlTxt}</span>
                         <span style="opacity:.8">费¥${f.fee}</span>
                     </div>`;
                 }).join('')
@@ -5464,6 +5480,109 @@ class GameEngine {
             .join('');
     }
 
+    onAgentLiquidation(ev) {
+        if (!ev) return;
+        const prodName = this.getItemName(ev.prodId);
+        const dir = ev.side === 'long' ? '多头' : '空头';
+        const msg = `💥 对手爆仓强平：【${ev.name}】(${ev.type}) ${prodName}${dir} ${ev.qty}kg 在 ¥${Number(ev.price).toFixed(2)} 被强平（标记价¥${Number(ev.markPrice).toFixed(2)}），剩余现金 ¥${ev.remainingCash.toLocaleString()}。`;
+        this.addLog(msg);
+        if (this.state.news) {
+            this.state.news.unshift({ title: `💥 ${ev.name} 期货爆仓`, text: `${prodName}${dir} ${ev.qty}kg @ ¥${Number(ev.price).toFixed(2)}`, time: `第${this.state.time.totalDaysPassed}天` });
+            if (this.state.news.length > 200) this.state.news.pop();
+        }
+        if (ev.prodId === this.currentFutureProductId && document.getElementById('tab-futures')?.classList.contains('active')) {
+            this.showToast(`💥 ${ev.name} ${prodName}${dir}被强平 @ ¥${Number(ev.price).toFixed(2)}！`, 'warn', 3200);
+        }
+    }
+
+    onAgentBankrupt(ev) {
+        if (!ev) return;
+        const msg = `☠️ 市场淘汰破产：【${ev.name}】(${ev.type}) 净资产仅剩 ¥${ev.equity}，已强制撤销全部挂单并破产退出市场！`;
+        this.addLog(msg);
+        if (this.state.news) {
+            this.state.news.unshift({ title: `☠️ ${ev.name} 破产退出`, text: `净资产枯竭（¥${ev.equity}），已退出交易生态`, time: `第${this.state.time.totalDaysPassed}天` });
+            if (this.state.news.length > 200) this.state.news.pop();
+        }
+        this.showToast(`☠️ 虚拟交易者【${ev.name}】已破产退出！`, 'error', 3600);
+    }
+
+    renderParticipantsModal(filter = this.currentEcoFilter || 'all') {
+        this.currentEcoFilter = filter;
+        if (!this.multiAgentMarket) return;
+        const snap = this.multiAgentMarket.getMarketEcologySnapshot();
+
+        const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+        setTxt('eco-active-count', `${snap.activeCount}`);
+        setTxt('eco-bankrupt-count', `${snap.bankruptCount}`);
+        setTxt('eco-liq-count', `${snap.totalLiquidations}`);
+        setTxt('eco-total-cash', `¥${snap.totalCash.toLocaleString()}`);
+
+        document.querySelectorAll('[data-eco-filter]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.ecoFilter === filter);
+        });
+
+        const feedEl = document.getElementById('participants-liq-feed');
+        if (feedEl) {
+            feedEl.innerHTML = snap.liquidationFeed.length
+                ? snap.liquidationFeed.slice(0, 12).map(ev => {
+                    const tStr = typeof formatClock === 'function' ? formatClock(ev.ts) : '';
+                    if (ev.kind === 'BANKRUPT') {
+                        return `<div class="eco-feed-item bankrupt"><span class="mono-num">[${tStr}]</span> ☠️ <b>${ev.name}</b> (${ev.type}) 破产退出（净值 ¥${ev.equity}）</div>`;
+                    }
+                    return `<div class="eco-feed-item liq"><span class="mono-num">[${tStr}]</span> 💥 <b>${ev.name}</b> ${this.getItemName(ev.prodId)}${ev.side === 'long' ? '多' : '空'} ${ev.qty}kg 爆仓强平 @ ¥${Number(ev.price).toFixed(2)}</div>`;
+                }).join('')
+                : '<div class="sub-hint" style="padding:6px;">暂无爆仓或破产事件 — 拉升或砸盘期货标记价格即可真实引爆高杠杆对手盘！</div>';
+        }
+
+        const listEl = document.getElementById('participants-list');
+        if (!listEl) return;
+        const rows = snap.participants.filter(p => {
+            if (filter === 'all') return true;
+            if (filter === 'bankrupt') return p.status === 'BANKRUPT';
+            return p.type === filter;
+        });
+
+        if (!rows.length) {
+            listEl.innerHTML = '<div class="sub-hint" style="grid-column:1/-1;padding:18px;text-align:center;">该分类下暂无参与者</div>';
+            return;
+        }
+
+        listEl.innerHTML = rows.map(p => {
+            const mName = (MARKETS_CONFIG.find(m => m.id === p.homeMarket) || {}).shortName || p.homeMarket;
+            const statusCls = p.status === 'BANKRUPT' ? 'eco-status-bankrupt' : (p.liquidationCount > 0 ? 'eco-status-warn' : 'eco-status-active');
+            const statusTxt = p.status === 'BANKRUPT' ? '☠️ 已破产' : (p.liquidationCount > 0 ? `⚠️ 爆仓×${p.liquidationCount}` : '正常交易');
+            const invTxt = p.topInv.length
+                ? p.topInv.map(i => `${this.getItemIcon(i.prodId)}${this.getItemName(i.prodId)}:${i.qty}`).join(' · ')
+                : '无现货库存';
+            const futTxt = p.futPositions.length
+                ? p.futPositions.map(fp => {
+                    const cls = fp.upnl >= 0 ? 'text-up' : 'text-down';
+                    return `${this.getItemName(fp.prodId)}<b class="${fp.side === 'long' ? 'text-up' : 'text-down'}">[${fp.side === 'long' ? '多' : '空'}${fp.qty}kg]</b> 强平¥${Number(fp.liqPrice).toFixed(2)} (<span class="${cls}">${fp.upnl >= 0 ? '+' : ''}¥${fp.upnl}</span>)`;
+                }).join('<br>')
+                : '无期货持仓';
+
+            return `<div class="eco-participant-card ${p.status === 'BANKRUPT' ? 'is-bankrupt' : ''}">
+                <div class="eco-card-top">
+                    <div>
+                        <b style="font-size:13px;">${p.name}</b>
+                        <span class="role-tag">${p.typeLabel}${p.farmPlots > 0 ? `·${p.farmPlots}亩` : ''}</span>
+                        <span class="role-tag">${mName}</span>
+                    </div>
+                    <span class="eco-status ${statusCls}">${statusTxt}</span>
+                </div>
+                <div class="eco-metrics mono-num">
+                    <span>可用现金: <b>¥${p.cash.toLocaleString()}</b>${p.frozenCash > 0 ? ` <small>(冻¥${p.frozenCash})</small>` : ''}</span>
+                    <span>总净资产: <b style="color:var(--gold)">¥${p.equity.toLocaleString()}</b></span>
+                    <span>累计盈亏: <b class="${p.pnl >= 0 ? 'text-up' : 'text-down'}">${p.pnl >= 0 ? '+' : ''}¥${p.pnl.toLocaleString()} (${p.roiPct >= 0 ? '+' : ''}${p.roiPct}%)</b></span>
+                    <span>成交笔数: <b>${p.tradeCount}</b></span>
+                </div>
+                <div class="eco-detail-row">📦 <b>库存:</b> ${invTxt}</div>
+                <div class="eco-detail-row">📉 <b>期货:</b> ${futTxt}</div>
+                <div class="eco-detail-row" style="opacity:.72;">🕒 ${p.lastAction}</div>
+            </div>`;
+        }).join('');
+    }
+
     renderNewsLogModal() {
         const box = document.getElementById('news-log-content');
         if (!box) return;
@@ -5716,6 +5835,24 @@ class GameEngine {
         });
         document.getElementById('btn-close-news-log')?.addEventListener('click', () => {
             document.getElementById('modal-news-log').classList.add('hidden');
+        });
+
+        const openEcoModal = () => {
+            window.soundEngine.playClick();
+            this.renderParticipantsModal(this.currentEcoFilter || 'all');
+            document.getElementById('modal-participants')?.classList.remove('hidden');
+        };
+        document.getElementById('btn-floating-participants')?.addEventListener('click', openEcoModal);
+        document.getElementById('btn-spot-ecology')?.addEventListener('click', openEcoModal);
+        document.getElementById('btn-fut-ecology')?.addEventListener('click', openEcoModal);
+        document.getElementById('btn-close-participants-modal')?.addEventListener('click', () => {
+            document.getElementById('modal-participants')?.classList.add('hidden');
+        });
+        document.querySelectorAll('[data-eco-filter]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                window.soundEngine.playClick();
+                this.renderParticipantsModal(btn.dataset.ecoFilter);
+            });
         });
 
         document.getElementById('btn-audio-toggle')?.addEventListener('click', () => {

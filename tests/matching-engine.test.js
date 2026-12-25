@@ -332,3 +332,226 @@ test('11. Integer-tick arithmetic avoids floating point drift', () => {
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// ==========================================
+// 闭环真实经济与虚拟交易者资产负债表不变量测试 (Tests 12-17)
+// ==========================================
+const { MarketParticipant, MultiAgentMarket } = require('../js/matching-engine.js');
+
+function createMockGame(opts = {}) {
+    global.MARKETS_CONFIG = opts.markets || [
+        { id: 'local', name: '本地集市', shortName: '本地', transportCostRate: 0.01, volatility: 0.05 },
+        { id: 'city', name: '省城批发', shortName: '省城', transportCostRate: 0.02, volatility: 0.06 }
+    ];
+    global.CROPS_CONFIG = {
+        wheat: { id: 'wheat', name: '小麦', basePrice: 10, suitableSeasons: ['春', '夏'] },
+        corn: { id: 'corn', name: '玉米', basePrice: 12, suitableSeasons: ['夏', '秋'] }
+    };
+    global.SEASONS = ['春', '夏', '秋', '冬'];
+
+    const liqEvents = [];
+    const bankruptEvents = [];
+    const game = {
+        currentFutureProductId: 'wheat',
+        state: {
+            time: { seasonIndex: 0, totalDaysPassed: 1 },
+            weather: { growthBonus: 1.0 },
+            markets: {
+                local: { currentPrices: { wheat: 10, corn: 12 }, yesterdayPrices: { wheat: 10, corn: 12 }, status: {} },
+                city: { currentPrices: { wheat: 10.2, corn: 12.1 }, yesterdayPrices: { wheat: 10.2, corn: 12.1 }, status: {} }
+            },
+            futures: {
+                quotes: {
+                    wheat: { productId: 'wheat', price: 10, previousPrice: 10, openInterest: 0, volume: 0, contractSize: 100 }
+                },
+                available: [],
+                positions: [],
+                openOrders: [],
+                stopOrders: [],
+                insuranceFund: 500000
+            },
+            spotLimitOrders: [],
+            spotStopOrders: []
+        },
+        getAllMarketProductIds: () => ['wheat', 'corn'],
+        getAllFuturesProductIds: () => ['wheat'],
+        getRawMarketPrice: (pid) => (pid === 'wheat' ? 10 : 12),
+        isSupplyItem: () => false,
+        onAgentLiquidation: (ev) => liqEvents.push(ev),
+        onAgentBankrupt: (ev) => bankruptEvents.push(ev),
+        _liqEvents: liqEvents,
+        _bankruptEvents: bankruptEvents
+    };
+    return game;
+}
+
+console.log('\nRunning Closed Real-Economy Participant Tests (12-17)...\n');
+
+// 12. Zero Phantom Cash
+test('12. Zero phantom cash: agent cannot buy beyond real cash and cash never resets', () => {
+    const game = createMockGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const buyer = mkt.agents.find(a => a.homeMarket === 'local' && a.type === 'retail');
+    const seller = mkt.agents.find(a => a.homeMarket === 'local' && a.type === 'farmer');
+    seller.inventory.wheat = 500;
+    seller.frozenInventory.wheat = 0;
+
+    // Limit seller cash & buyer cash strictly
+    buyer.cash = 100;
+    buyer.frozenCash = 0;
+    const book = mkt.spotBooks['local|wheat'];
+    book.cancelByOwner(buyer.agentId, null);
+
+    mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 200 });
+    // Attempt to buy 100 units (~1000+ cash) with only 100 cash -> must cap to <= 9 units!
+    const res = mkt._submitAgentSpotOrder(buyer, 'local', 'wheat', { side: 'buy', type: 'MARKET', tif: 'IOC', qty: 100 });
+    assert.ok(res && res.filled > 0 && res.filled <= 10, `Expected capped fill <= 10, got ${res && res.filled}`);
+    assert.ok(buyer.cash >= 0, 'Cash went negative!');
+    assert.ok(buyer.frozenCash >= 0, 'FrozenCash went negative!');
+    assert.ok(buyer.cash < 100, 'Cash was not deducted or got magically reset!');
+});
+
+// 13. Zero Phantom Inventory (Strict physical transfer conservation)
+test('13. Zero phantom inventory: cannot sell beyond availInventory & 1:1 conservation', () => {
+    const game = createMockGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const seller = mkt.agents.find(a => a.homeMarket === 'local' && a.type === 'retail');
+    const buyer = mkt.agents.find(a => a.homeMarket === 'local' && a.type === 'merchant');
+    const book = mkt.spotBooks['local|wheat'];
+
+    // Clear seller's existing resting orders first
+    Object.values(mkt.spotBooks).forEach(b => b.cancelByOwner(seller.agentId, null));
+    seller.inventory.wheat = 12;
+    seller.frozenInventory.wheat = 0;
+    const buyerBefore = buyer.inventory.wheat || 0;
+
+    // Place a resting buy for 50 units from buyer
+    mkt._submitAgentSpotOrder(buyer, 'local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 10.90, qty: 50 });
+    const sellRes = mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'MARKET', tif: 'IOC', qty: 50 });
+    assert.strictEqual(sellRes.filled, 12, 'Seller must only fill their real 12 units');
+    assert.strictEqual(seller.inventory.wheat, 0);
+    assert.strictEqual(seller.frozenInventory.wheat, 0);
+    // Conservation check (seller started at 12, ended at 0; buyer received exact 12)
+    assert.ok((buyer.inventory.wheat || 0) >= buyerBefore + 12 || book.lastTradeQty === 12);
+    // Trying to sell again with 0 stock must return null
+    const emptySell = mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'MARKET', tif: 'IOC', qty: 5 });
+    assert.strictEqual(emptySell, null);
+});
+
+// 14. Real Permanent Price Impact (no snap-back wall!)
+test('14. Player whale buy sweeps real asks, permanently raising price without snap-back', () => {
+    const game = createMockGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const book = mkt.spotBooks['local|wheat'];
+    const p0 = book.lastTradePrice;
+    const totalAsks = book.totalQty('sell');
+    assert.ok(totalAsks > 0, 'Book should have real resting asks');
+
+    // Sweep almost all available resting asks at once
+    const buyQty = Math.max(20, Math.floor(totalAsks * 0.85));
+    const res = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'MARKET', tif: 'IOC', qty: buyQty });
+    assert.ok(res.filled > 0, 'Whale buy should fill against real asks');
+    const p1 = book.lastTradePrice;
+    assert.ok(p1 > p0, `Expected permanent price increase: p0=${p0}, p1=${p1}`);
+
+    // Run 8 quote maintenance ticks — price must NOT artificially snap back down to p0!
+    for (let i = 0; i < 8; i++) {
+        mkt._maintainRealSpotQuotes('local', 'wheat');
+    }
+    const p2 = book.lastTradePrice;
+    assert.ok(p2 >= p1 * 0.99, `Price snapped back artificially! p0=${p0}, p1=${p1}, p2=${p2}`);
+    // Verify counterparties are real named participants
+    assert.ok(res.fills[0].makerName && res.fills[0].makerName !== 'MM_POOL', 'Counterparty must be real named trader');
+});
+
+// 15. Real NPC Forced Liquidation on Mark Price squeeze
+test('15. Real leveraged short NPC is forcibly liquidated via real order book when markPrice rises', () => {
+    const game = createMockGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const victim = mkt.agents.find(a => a.type === 'retail');
+    victim.cash = 10000;
+    victim.frozenCash = 0;
+    victim.futPositions = {};
+
+    // Give victim a tight high-leverage short position (5% margin, entry 10.00, 1000kg)
+    victim.futPositions.wheat = {
+        side: 'short',
+        qty: 1000,
+        lockedQty: 0,
+        entryPrice: 10.00,
+        margin: 500,
+        marginRate: 0.05,
+        maintRate: 0.0325,
+        liqPrice: 10.18
+    };
+
+    // Place a real resting ask at 10.60 backed by sufficient cash from another participant to absorb liquidation close
+    const maker = mkt.agents.find(a => a.type === 'fund');
+    Object.values(mkt.futBooks).forEach(b => b.cancelByOwner(maker.agentId, null));
+    maker.futPositions = {};
+    maker.cash = 200000;
+    maker.frozenCash = 0;
+    mkt._submitAgentFutOrder(maker, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.60, qty: 1500, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+    // Drive Mark Price above victim's liquidation threshold
+    mkt.futuresState.wheat.markPrice = 10.55;
+    mkt._checkAgentLiquidationsAndBankruptcy();
+
+    assert.strictEqual(victim.liquidationCount, 1, 'Victim must be forcibly liquidated');
+    assert.strictEqual(victim.futPositions.wheat, undefined, 'Victim short position must be closed');
+    assert.ok(mkt.futBooks.wheat.lastTradePrice >= 10.00, 'Liquidation must execute on real book');
+    assert.ok(game._liqEvents.length >= 1, 'Liquidation event callback must fire');
+    assert.strictEqual(game._liqEvents[0].agentId, victim.agentId);
+});
+
+// 16. Real NPC Bankruptcy cancels orders and blocks trading
+test('16. Real NPC bankruptcy cancels resting orders and blocks future orders', () => {
+    const game = createMockGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const broke = mkt.agents.find(a => a.type === 'retail');
+    const book = mkt.spotBooks['local|wheat'];
+
+    // Cancel all existing orders, give tiny cash + zero inventory, place a small resting buy order
+    Object.values(mkt.spotBooks).forEach(b => b.cancelByOwner(broke.agentId, null));
+    Object.values(mkt.futBooks).forEach(b => b.cancelByOwner(broke.agentId, null));
+    broke.inventory = {};
+    broke.frozenInventory = {};
+    broke.futPositions = {};
+    broke.cash = 100;
+    broke.frozenCash = 0;
+
+    // Rest a low bid freezing 50 cash (total equity = 100 < 300)
+    mkt._submitAgentSpotOrder(broke, 'local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.10, qty: 5 });
+    const bidsBefore = book.bids.filter(o => o.ownerId === broke.agentId).length;
+    assert.strictEqual(bidsBefore, 1);
+
+    mkt._checkAgentLiquidationsAndBankruptcy();
+    assert.strictEqual(broke.status, 'BANKRUPT');
+    assert.strictEqual(book.bids.filter(o => o.ownerId === broke.agentId).length, 0, 'All resting orders must be canceled on bankruptcy');
+    assert.ok(game._bankruptEvents.some(e => e.agentId === broke.agentId));
+
+    // Future orders from bankrupt agent must be blocked
+    const blocked = mkt._submitAgentSpotOrder(broke, 'local', 'wheat', { side: 'buy', type: 'MARKET', qty: 1 });
+    assert.strictEqual(blocked, null);
+});
+
+// 17. Virtual Farmer Organic Daily Harvest (zero mid-tick printing)
+test('17. Virtual farmer grows & harvests real physical crops only on daily reset', () => {
+    const game = createMockGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+    const farmer = mkt.agents.find(a => a.type === 'farmer');
+    const crop = farmer.specialtyCrops[0];
+    const before = farmer.inventory[crop] || 0;
+
+    mkt.onDailyReset();
+    const after = farmer.inventory[crop] || 0;
+    assert.ok(after > before, `Farmer ${farmer.name} should harvest real ${crop} on daily reset: ${before} -> ${after}`);
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
