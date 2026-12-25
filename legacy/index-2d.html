@@ -1,0 +1,936 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#07120e">
+    <meta name="description" content="农业模拟 PRO v5.1.0 深度交易终端版 — 集千亩农场经营、自动化工人、深加工工坊、立体仓储与多智能体现货/期货深度撮合交易于一体的纯 HTML5 网页游戏。">
+    <title>农业模拟 PRO v5.1.0 · 深度交易终端</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230c1b15'/%3E%3Cpath d='M32 50V24' stroke='%234ec985' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M32 30c-9-1-15-8-15-16 8 0 15 6 15 16z' fill='%234ec985'/%3E%3Cpath d='M32 24c9-1 15-8 15-16-8 0-15 6-15 16z' fill='%23f4c86b'/%3E%3Cpath d='M14 50h36' stroke='%23a8e6b4' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+    <div id="game-container">
+        <!-- ============================== 顶部全局 HUD ============================== -->
+        <header id="top-bar">
+            <div class="status-block">
+                <div class="date-time-row">
+                    <span id="display-date">第 1 年 · 春 · 第 1 天</span>
+                    <span id="display-time">08:00</span>
+                </div>
+                <div class="weather-speed-row">
+                    <span id="display-weather" class="badge">☀️ 晴朗</span>
+                    <button id="btn-speed-toggle" type="button" class="badge badge-interactive" title="切换游戏时间流速">⏱️ 1x</button>
+                </div>
+            </div>
+
+            <div class="status-block status-wealth">
+                <div class="wealth-line">
+                    <span class="wealth-label">现金</span>
+                    <span id="display-cash" class="cash-text">💰 ¥5,000</span>
+                </div>
+                <div class="wealth-line sub-wealth">
+                    <span class="wealth-label">净资产</span>
+                    <span id="display-networth" class="networth-text">¥5,000</span>
+                </div>
+            </div>
+
+            <div class="status-actions">
+                <button id="btn-floating-participants" type="button" class="btn btn-dock" title="查看全部 160 位虚拟农场主、粮商、基金、套利者与散户真实资金、交割与爆仓榜">
+                    <span>👥 生态</span>
+                    <span id="floating-participants-badge" class="dock-badge" style="background:var(--green-2);">160</span>
+                </button>
+                <button id="btn-floating-contracts" type="button" class="btn btn-dock" title="查看待交割期货合约">
+                    <span>📑 交割</span>
+                    <span id="floating-contract-badge" class="dock-badge">0</span>
+                </button>
+                <button id="btn-floating-news" type="button" class="btn btn-dock" title="查看市场快讯与经营日志">
+                    <span>📰 日报</span>
+                    <span id="floating-news-badge" class="dock-badge">0</span>
+                </button>
+                <button id="btn-audio-toggle" type="button" class="btn btn-audio" title="开启/静音背景音乐与音效">🔊</button>
+                <button id="btn-next-day" type="button" class="btn btn-primary" title="立即结算并进入下一天">⏭️ 下一天</button>
+            </div>
+        </header>
+
+        <!-- 非阻塞 Toast 通知容器 -->
+        <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+        <!-- ============================== 主内容区（8 个模块页面） ============================== -->
+        <main id="main-content">
+            <!-- 1. 农田视图 -->
+            <section id="tab-farm" class="tab-pane active">
+                <div class="farm-top-toolbar">
+                    <div class="farm-toolbar-info">
+                        <span>🌾 智慧农田 · 点击地块精细照料，或使用下方一键全页批处理</span>
+                        <span class="mono-num">千亩扩建 · 多工人巡检</span>
+                    </div>
+                    <div class="farm-batch-bar">
+                        <button id="btn-batch-plant" type="button" class="btn btn-primary btn-sm">🌱 全页播种</button>
+                        <button id="btn-batch-water" type="button" class="btn btn-secondary btn-sm">💧 全页浇水</button>
+                        <button id="btn-batch-fertilize" type="button" class="btn btn-action btn-sm">🧪 全页施肥</button>
+                        <button id="btn-batch-weed" type="button" class="btn btn-secondary btn-sm">🌿 全页除草</button>
+                        <button id="btn-batch-pest" type="button" class="btn btn-danger btn-sm">🧴 全页除虫</button>
+                        <button id="btn-batch-harvest" type="button" class="btn btn-success btn-sm">🌾 全页采收</button>
+                    </div>
+                </div>
+
+                <div class="farm-page-bar">
+                    <button id="farm-page-prev" type="button" class="btn btn-secondary btn-sm">‹ 上一页</button>
+                    <span id="farm-page-info" class="mono-num">第 1 / 21 页 (1-48)</span>
+                    <button id="farm-page-next" type="button" class="btn btn-secondary btn-sm">下一页 ›</button>
+                </div>
+
+                <div class="farm-workspace-grid">
+                    <div id="canvas-scroll-container" class="canvas-wrapper">
+                        <canvas id="farm-canvas"></canvas>
+                    </div>
+
+                    <aside class="farm-2-dashboard">
+                        <div class="farm-progress-card">
+                            <div class="farm-level-line">
+                                <span id="farm-level-val" class="farm-level-badge">Lv.1</span>
+                                <strong>农场经营等级</strong>
+                                <span id="farm-xp-val" class="mono-num">0 / 100 XP</span>
+                            </div>
+                            <div class="xp-track">
+                                <div id="farm-xp-bar" class="xp-fill"></div>
+                            </div>
+                        </div>
+
+                        <div class="farm-event-card">
+                            <strong>🌦️ 今日农场动态</strong>
+                            <div id="farm-event-box">今日暂无特殊事件，稳健经营也是一种策略。</div>
+                        </div>
+
+                        <div class="farm-task-card">
+                            <div class="farm-card-title">
+                                <strong>📋 每日经营任务</strong>
+                                <span>次日零点刷新</span>
+                            </div>
+                            <div id="farm-task-list"></div>
+                        </div>
+
+                        <div class="farm-achievements">
+                            <strong>🏆 经营成就</strong>
+                            <div id="farm-achievement-list"></div>
+                        </div>
+                    </aside>
+                </div>
+
+                <!-- 地块精细操作浮动卡 -->
+                <div id="plot-action-card" class="action-card hidden">
+                    <div class="card-header">
+                        <span id="selected-plot-title">地块 #1 精细照料</span>
+                        <button id="btn-close-plot-card" type="button" class="btn-close" aria-label="关闭地块面板">×</button>
+                    </div>
+                    <div class="card-body">
+                        <div class="stat-row">
+                            <span>作物：<b id="plot-crop-name">未播种 (休耕)</b></span>
+                            <span>生长进度：<b id="plot-growth-text" class="mono-num">0%</b></span>
+                            <span>预估品质：<b id="plot-quality-text">-</b></span>
+                            <span>预估产量：<b id="plot-yield-text" class="mono-num">0 kg</b></span>
+                            <span>土壤肥力：<b id="plot-fertility-text" class="mono-num">80</b></span>
+                            <span>土壤水分：<b id="plot-water-text" class="mono-num">60%</b></span>
+                            <span>杂草状态：<b id="plot-weed-text">整洁</b></span>
+                            <span>病虫害：<b id="plot-pest-text">无虫</b></span>
+                        </div>
+                        <div class="button-grid">
+                            <button id="btn-action-plant" type="button" class="btn btn-primary btn-sm">🌱 播种</button>
+                            <button id="btn-action-water" type="button" class="btn btn-secondary btn-sm">💧 浇水</button>
+                            <button id="btn-action-fertilize" type="button" class="btn btn-action btn-sm">🧪 施肥</button>
+                            <button id="btn-action-weed" type="button" class="btn btn-secondary btn-sm">🌿 除草</button>
+                            <button id="btn-action-pest" type="button" class="btn btn-danger btn-sm">🧴 除虫</button>
+                            <button id="btn-action-harvest" type="button" class="btn btn-success btn-sm">🌾 采收</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 2. 现货深度交易终端 -->
+            <section id="tab-market" class="tab-pane">
+                <div class="terminal-top-bar">
+                    <div class="spot-market-tabs">
+                        <button type="button" class="spot-category-btn active" data-category="agri">🌾 农产品</button>
+                        <button type="button" class="spot-category-btn" data-category="processed">🏭 加工品</button>
+                        <button type="button" class="spot-category-btn" data-category="seeds">🌱 良种</button>
+                        <button type="button" class="spot-category-btn" data-category="tools">🧰 农资工具</button>
+                    </div>
+                    <div class="market-header">
+                        <div class="select-row">
+                            <label for="market-select">区域市场</label>
+                            <select id="market-select" class="form-control"></select>
+                        </div>
+                        <div class="select-row">
+                            <label for="crop-market-select">交易标的</label>
+                            <select id="crop-market-select" class="form-control"></select>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 跨市场套利雷达 -->
+                <div class="arb-radar-panel">
+                    <div class="arb-radar-head">
+                        <span>📡 跨市场套利雷达（点击卡片秒切市场）</span>
+                        <span id="spot-arb-hint" class="arb-hint">实时扫描四大市场价差...</span>
+                    </div>
+                    <div id="spot-arb-radar" class="arb-radar-grid"></div>
+                </div>
+
+                <div class="terminal-main-grid">
+                    <!-- 左栏：K线图 + 核心指标 + 动态诊断 -->
+                    <div class="terminal-col-left">
+                        <div class="chart-container">
+                            <div class="chart-title-bar">
+                                <div class="chart-title-left">
+                                    <span id="market-product-name">🌾 小麦 · 1秒K线</span>
+                                    <span id="market-status-badge" class="badge">∞ 连续竞价</span>
+                                </div>
+                                <div id="spot-kline-intervals" class="kline-interval-bar">
+                                    <button type="button" class="kline-iv-btn active" data-iv="1s">1秒</button>
+                                    <button type="button" class="kline-iv-btn" data-iv="5s">5秒</button>
+                                    <button type="button" class="kline-iv-btn" data-iv="10s">10秒</button>
+                                    <button type="button" class="kline-iv-btn" data-iv="day">日线</button>
+                                </div>
+                            </div>
+
+                            <div class="market-info-grid">
+                                <div class="info-card">
+                                    <span class="info-label">最新成交价</span>
+                                    <span id="market-price-val" class="info-val highlight mono-num">¥0.00 / kg</span>
+                                </div>
+                                <div class="info-card">
+                                    <span class="info-label">日涨跌幅</span>
+                                    <span id="market-change-val" class="info-val mono-num">0.00%</span>
+                                </div>
+                                <div class="info-card">
+                                    <span class="info-label">运输成本</span>
+                                    <span id="market-quota-val" class="info-val mono-num">运费 0%</span>
+                                </div>
+                                <div class="info-card">
+                                    <span class="info-label">今日流向</span>
+                                    <span id="market-supply-demand-val" class="info-val mono-num">供需均衡</span>
+                                </div>
+                            </div>
+
+                            <div id="spot-chart-hud" class="chart-crosshair-hud">拖动或悬停 K 线查看 OHLC 与均线明细</div>
+                            <div class="kline-canvas-box">
+                                <canvas id="market-chart"></canvas>
+                            </div>
+                        </div>
+
+                        <div id="market-region-news" class="region-news-box">🏛 区域政策与市场动态加载中...</div>
+                        <div id="market-reject-reason-box" class="alert-box">📊 定价因子诊断：供需均衡波动。</div>
+                    </div>
+
+                    <!-- 右栏：深度盘口 + 真实交易所下单台 -->
+                    <div class="terminal-col-right">
+                        <div class="orderbook-panel">
+                            <div class="orderbook-header-row">
+                                <span class="orderbook-title">📊 实时 CLOB 深度盘口（最高50档）</span>
+                                <div class="orderbook-header-right">
+                                    <select id="spot-depth-select" class="ob-depth-select" aria-label="现货盘口档位">
+                                        <option value="10">10档</option>
+                                        <option value="20">20档</option>
+                                        <option value="30">30档</option>
+                                        <option value="50" selected>50档</option>
+                                    </select>
+                                    <span class="badge mono-num">总卖 <span id="spot-ask-qty">0</span> / 总买 <span id="spot-bid-qty">0</span></span>
+                                </div>
+                            </div>
+                            <div class="exchange-meta-strip mono-num">
+                                <span id="spot-limit-band">涨跌停 ¥0.00 ~ ¥0.00</span>
+                                <button id="btn-spot-ecology" type="button" class="btn btn-secondary btn-tiny" style="min-height:20px;padding:1px 7px;font-size:10px;">👥 查看对手盘账户</button>
+                            </div>
+                            <div id="spot-ob-imbalance" class="ob-imbalance-bar" title="买卖五档失衡比率（红买 / 绿卖）">
+                                <div class="ob-imb-buy" style="width:50%"></div>
+                                <div class="ob-imb-sell" style="width:50%"></div>
+                            </div>
+                            <div class="orderbook-cols">
+                                <div class="orderbook-side asks">
+                                    <div class="ob-head"><span>卖价</span><span>数量</span></div>
+                                    <div id="spot-asks-list" class="ob-list"></div>
+                                    <div class="ob-total">卖盘 <span id="spot-ask-levels">0</span>/50档</div>
+                                </div>
+                                <div class="orderbook-mid">
+                                    <span class="ob-last">最新成交</span>
+                                    <span id="spot-last-trade" class="ob-last-val mono-num">—</span>
+                                    <span id="spot-spread" class="ob-spread mono-num">价差 —</span>
+                                    <div class="ob-tape-mini-head" style="margin-top:8px;">实时成交流</div>
+                                    <div id="spot-trade-tape" class="trade-tape"></div>
+                                </div>
+                                <div class="orderbook-side bids">
+                                    <div class="ob-head"><span>买价</span><span>数量</span></div>
+                                    <div id="spot-bids-list" class="ob-list"></div>
+                                    <div class="ob-total">买盘 <span id="spot-bid-levels">0</span>/50档</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="trade-box">
+                            <div class="trade-box-header">
+                                <h3>⚡ 现货真实撮合交易台</h3>
+                                <div class="trade-stock-pills mono-num">
+                                    <span>可售库存 <b id="trade-warehouse-avail">0 kg</b></span>
+                                    <span>剩余仓容 <b id="trade-warehouse-free-cap">0 kg</b></span>
+                                </div>
+                            </div>
+
+                            <div class="order-type-tabs" role="tablist">
+                                <button type="button" class="order-type-btn active" data-spot-otype="market">市价单 (IOC)</button>
+                                <button type="button" class="order-type-btn" data-spot-otype="limit">限价单 (CLOB)</button>
+                                <button type="button" class="order-type-btn" data-spot-otype="stop">条件止盈止损</button>
+                            </div>
+
+                            <div id="spot-quick-qty-bar" class="quick-qty-bar">
+                                <button type="button" class="qty-chip" data-qty="10">10</button>
+                                <button type="button" class="qty-chip" data-qty="50">50</button>
+                                <button type="button" class="qty-chip" data-qty="100">100</button>
+                                <button type="button" class="qty-chip" data-qty="500">500</button>
+                                <button type="button" class="qty-chip" data-mode="half-buy">半仓买</button>
+                                <button type="button" class="qty-chip" data-mode="max-buy">满仓买</button>
+                                <button type="button" class="qty-chip" data-mode="max-sell">全仓卖</button>
+                            </div>
+
+                            <!-- 市价单面板 -->
+                            <div id="spot-panel-market">
+                                <div class="market-order-dual">
+                                    <div class="order-action-group">
+                                        <input id="trade-buy-amount" type="number" min="1" step="1" class="form-control" placeholder="买入数量">
+                                        <button id="btn-trade-buy" type="button" class="btn btn-buy-red">市价买入</button>
+                                    </div>
+                                    <div class="order-action-group">
+                                        <input id="trade-sell-amount" type="number" min="1" step="1" class="form-control" placeholder="卖出数量">
+                                        <button id="btn-trade-sell" type="button" class="btn btn-sell-green">市价卖出</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- 限价单面板 (支持 GTC / IOC / FOK / POST_ONLY) -->
+                            <div id="spot-panel-limit" class="hidden">
+                                <div class="limit-grid-3">
+                                    <label class="future-field">
+                                        <span>委托单价 (¥)</span>
+                                        <input id="limit-order-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="委托单价">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>委托数量</span>
+                                        <input id="limit-order-qty" type="number" min="1" step="1" class="form-control" placeholder="委托数量">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>有效期 (TIF)</span>
+                                        <select id="spot-tif-select" class="form-control">
+                                            <option value="GTC" selected>GTC 永久有效</option>
+                                            <option value="IOC">IOC 即成剩撤</option>
+                                            <option value="FOK">FOK 全成或撤</option>
+                                            <option value="POST_ONLY">只做 Maker</option>
+                                        </select>
+                                    </label>
+                                </div>
+                                <div class="future-action-dual" style="margin-top:6px;">
+                                    <button id="btn-limit-buy" type="button" class="btn btn-buy-red">限价买入</button>
+                                    <button id="btn-limit-sell" type="button" class="btn btn-sell-green">限价卖出</button>
+                                </div>
+                            </div>
+
+                            <!-- 条件止盈止损单面板 -->
+                            <div id="spot-panel-stop" class="hidden">
+                                <div class="limit-grid-2">
+                                    <label class="future-field">
+                                        <span>触发条件</span>
+                                        <select id="spot-stop-dir" class="form-control">
+                                            <option value="lte" selected>最新价 ≤ 触发价</option>
+                                            <option value="gte">最新价 ≥ 触发价</option>
+                                        </select>
+                                    </label>
+                                    <label class="future-field">
+                                        <span>触发价 (¥)</span>
+                                        <input id="spot-stop-trigger" type="number" min="0.01" step="0.01" class="form-control" placeholder="触发价">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>委托限价 (留空为市价)</span>
+                                        <input id="spot-stop-limit-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="可选限价">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>委托数量</span>
+                                        <input id="spot-stop-qty" type="number" min="1" step="1" class="form-control" placeholder="数量">
+                                    </label>
+                                </div>
+                                <div class="future-action-dual" style="margin-top:6px;">
+                                    <button id="btn-stop-buy" type="button" class="btn btn-buy-red">挂条件买单</button>
+                                    <button id="btn-stop-sell" type="button" class="btn btn-sell-green">挂条件卖单</button>
+                                </div>
+                            </div>
+
+                            <div id="spot-trade-estimate" class="trade-estimate-bar">
+                                💡 输入数量测算真实订单簿吃单均价、档位滑点、交易费(M 0.05% / T 0.10%)与运费
+                            </div>
+
+                            <!-- 现货账本页签 -->
+                            <div class="limit-order-panel">
+                                <div class="limit-order-head" style="flex-wrap:wrap;gap:6px;">
+                                    <div class="ledger-tabs">
+                                        <button type="button" class="ledger-tab-btn active" data-spot-ledger="orders">当前委托 (<span id="spot-ledger-cnt-orders">0</span>)</button>
+                                        <button type="button" class="ledger-tab-btn" data-spot-ledger="stops">条件单 (<span id="spot-ledger-cnt-stops">0</span>)</button>
+                                        <button type="button" class="ledger-tab-btn" data-spot-ledger="fills">成交明细 (<span id="spot-ledger-cnt-fills">0</span>)</button>
+                                    </div>
+                                    <button id="btn-cancel-all-orders" type="button" class="btn btn-secondary btn-tiny">全部撤单</button>
+                                </div>
+                                <div id="player-orders-list" class="player-orders-list"></div>
+                                <div id="spot-stop-orders-list" class="player-orders-list hidden"></div>
+                                <div id="spot-fills-list" class="player-orders-list hidden"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 3. 期货杠杆交易终端 -->
+            <section id="tab-futures" class="tab-pane">
+                <div class="future-terminal-card">
+                    <div class="future-terminal-head" style="flex-wrap:wrap;justify-content:space-between;">
+                        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                            <select id="future-product-select" class="form-control" aria-label="选择期货品种"></select>
+                            <span id="future-product-name" class="future-product-name">🌾 小麦 主力期货合约</span>
+                            <button id="btn-fut-ecology" type="button" class="btn btn-secondary btn-tiny">👥 对手盘持仓与爆仓榜</button>
+                        </div>
+                        <span id="future-region-anchor" class="sub-hint mono-num" style="font-size:11px;color:var(--blue);">⚓ 现货指数计算中...</span>
+                    </div>
+                    <div class="future-quote-row">
+                        <span id="future-price-val" class="future-price mono-num">¥0.00 / kg</span>
+                        <span>日涨跌 <b id="future-change-val" class="mono-num">0.00%</b></span>
+                        <span>标记价 <b id="future-mark-val" class="mono-num" style="color:var(--gold)">¥0.00</b></span>
+                        <span>现货指数 <b id="future-index-val" class="mono-num">¥0.00</b></span>
+                        <span>基差 <b id="future-basis-val" class="mono-num">0.00%</b></span>
+                        <span>成交量 <b id="future-volume-val" class="mono-num">0</b></span>
+                        <span>持仓量(OI) <b id="future-oi-val" class="mono-num">0</b></span>
+                        <span>涨跌幅 <b id="future-limit-band" class="mono-num">无限制</b></span>
+                        <span>风险准备金 <b id="future-insurance-val" class="mono-num" style="color:var(--green)">¥500,000</b></span>
+                    </div>
+                </div>
+
+                <div class="terminal-main-grid">
+                    <!-- 左栏：期货 K 线与主力合约卡片 -->
+                    <div class="terminal-col-left">
+                        <div class="chart-container future-chart-wrap">
+                            <div class="chart-title-bar">
+                                <div class="chart-title-left">
+                                    <span>📈 连续合约 K 线</span>
+                                </div>
+                                <div id="fut-kline-intervals" class="kline-interval-bar">
+                                    <button type="button" class="kline-iv-btn active" data-iv="1s">1秒</button>
+                                    <button type="button" class="kline-iv-btn" data-iv="5s">5秒</button>
+                                    <button type="button" class="kline-iv-btn" data-iv="10s">10秒</button>
+                                    <button type="button" class="kline-iv-btn" data-iv="day">日线</button>
+                                </div>
+                            </div>
+                            <div id="fut-chart-hud" class="chart-crosshair-hud">拖动或悬停 K 线查看 OHLC 与均线明细</div>
+                            <canvas id="future-chart"></canvas>
+                        </div>
+
+                        <div id="available-futures-list" class="contract-list"></div>
+                    </div>
+
+                    <!-- 右栏：期货盘口与真实合约下单台 -->
+                    <div class="terminal-col-right">
+                        <div class="orderbook-panel">
+                            <div class="orderbook-header-row">
+                                <span class="orderbook-title">📉 期货 CLOB 深度盘口（最高50档）</span>
+                                <div class="orderbook-header-right">
+                                    <select id="fut-depth-select" class="ob-depth-select" aria-label="期货盘口档位">
+                                        <option value="10">10档</option>
+                                        <option value="20">20档</option>
+                                        <option value="30">30档</option>
+                                        <option value="50" selected>50档</option>
+                                    </select>
+                                    <span class="badge mono-num">总卖 <span id="fut-ask-qty">0</span> / 总买 <span id="fut-bid-qty">0</span></span>
+                                </div>
+                            </div>
+                            <div id="fut-ob-imbalance" class="ob-imbalance-bar" title="期货五档买卖失衡比率（红买 / 绿卖）">
+                                <div class="ob-imb-buy" style="width:50%"></div>
+                                <div class="ob-imb-sell" style="width:50%"></div>
+                            </div>
+                            <div class="orderbook-cols">
+                                <div class="orderbook-side asks">
+                                    <div class="ob-head"><span>卖价</span><span>数量</span></div>
+                                    <div id="fut-asks-list" class="ob-list"></div>
+                                    <div class="ob-total">卖盘 <span id="fut-ask-levels">0</span>/50档</div>
+                                </div>
+                                <div class="orderbook-mid">
+                                    <span class="ob-last">最新价</span>
+                                    <span id="fut-last-trade" class="ob-last-val mono-num">—</span>
+                                    <span id="fut-spread" class="ob-spread mono-num">基差 —</span>
+                                    <div class="ob-tape-mini-head" style="margin-top:8px;">实时成交 / 开平</div>
+                                    <div id="fut-trade-tape" class="trade-tape"></div>
+                                </div>
+                                <div class="orderbook-side bids">
+                                    <div class="ob-head"><span>买价</span><span>数量</span></div>
+                                    <div id="fut-bids-list" class="ob-list"></div>
+                                    <div class="ob-total">买盘 <span id="fut-bid-levels">0</span>/50档</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="future-order-panel">
+                            <div class="future-order-meta">
+                                <span>⚖️ 杠杆保证金开仓控制台</span>
+                                <span id="future-leverage-badge" class="badge badge-unlocked mono-num">10x 杠杆</span>
+                            </div>
+
+                            <div class="order-type-tabs" role="tablist">
+                                <button type="button" class="order-type-btn active" data-fut-otype="market">市价 (IOC)</button>
+                                <button type="button" class="order-type-btn" data-fut-otype="limit">限价 (CLOB)</button>
+                                <button type="button" class="order-type-btn" data-fut-otype="stop">条件触发单</button>
+                            </div>
+
+                            <div class="future-custom-row">
+                                <label class="future-field">
+                                    <span>保证金比例</span>
+                                    <select id="future-margin-rate" class="form-control">
+                                        <option value="0.50">50% (2x)</option>
+                                        <option value="0.20">20% (5x)</option>
+                                        <option value="0.10" selected>10% (10x)</option>
+                                        <option value="0.05">5% (20x)</option>
+                                        <option value="0.03">3% (33x)</option>
+                                    </select>
+                                </label>
+                                <label class="future-field">
+                                    <span>交割周期</span>
+                                    <select id="future-delivery-days" class="form-control">
+                                        <option value="7">7 天交割</option>
+                                        <option value="14" selected>14 天交割</option>
+                                        <option value="30">30 天交割</option>
+                                    </select>
+                                </label>
+                                <label class="future-field">
+                                    <span>开仓手数</span>
+                                    <input id="future-order-qty" type="number" min="1" step="1" value="1" class="form-control">
+                                </label>
+                            </div>
+
+                            <div id="fut-limit-row" class="limit-grid-2 hidden" style="margin-bottom:8px;">
+                                <label class="future-field">
+                                    <span>委托限价 (¥)</span>
+                                    <input id="fut-limit-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="委托限价">
+                                </label>
+                                <label class="future-field">
+                                    <span>有效期 (TIF)</span>
+                                    <select id="fut-tif-select" class="form-control">
+                                        <option value="GTC" selected>GTC 永久有效</option>
+                                        <option value="IOC">IOC 即成剩撤</option>
+                                        <option value="FOK">FOK 全成或撤</option>
+                                        <option value="POST_ONLY">只做 Maker</option>
+                                    </select>
+                                </label>
+                            </div>
+
+                            <div id="fut-stop-row" class="limit-grid-2 hidden" style="margin-bottom:8px;">
+                                <label class="future-field">
+                                    <span>触发价格源</span>
+                                    <select id="fut-stop-source" class="form-control">
+                                        <option value="mark" selected>标记价 (防插针)</option>
+                                        <option value="last">最新成交价</option>
+                                    </select>
+                                </label>
+                                <label class="future-field">
+                                    <span>触发方向</span>
+                                    <select id="fut-stop-dir" class="form-control">
+                                        <option value="lte" selected>≤ 触发价</option>
+                                        <option value="gte">≥ 触发价</option>
+                                    </select>
+                                </label>
+                                <label class="future-field">
+                                    <span>触发价 (¥)</span>
+                                    <input id="fut-stop-trigger" type="number" min="0.01" step="0.01" class="form-control" placeholder="触发价">
+                                </label>
+                                <label class="future-field">
+                                    <span>委托限价 (留空市价)</span>
+                                    <input id="fut-stop-limit-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="可选限价">
+                                </label>
+                            </div>
+
+                            <div id="fut-quick-qty-bar" class="quick-qty-bar">
+                                <button type="button" class="qty-chip" data-lots="1">1手</button>
+                                <button type="button" class="qty-chip" data-lots="5">5手</button>
+                                <button type="button" class="qty-chip" data-lots="10">10手</button>
+                                <button type="button" class="qty-chip" data-lots="50">50手</button>
+                                <button type="button" class="qty-chip" data-fut-mode="half">半仓</button>
+                                <button type="button" class="qty-chip" data-fut-mode="max">满仓</button>
+                            </div>
+
+                            <div class="future-liq-preview mono-num">
+                                <span>预估保证金：<b id="future-margin-val" style="color:var(--gold)">¥0</b></span>
+                                <span>多强平 <b id="future-est-liq-long" class="text-down">¥0.00</b> · 空强平 <b id="future-est-liq-short" class="text-up">¥0.00</b></span>
+                            </div>
+
+                            <div id="fut-trade-estimate" class="trade-estimate-bar" style="margin:0 0 8px;">
+                                Maker 0.02% / Taker 0.05% · 强平按标记价格触发并进入真实盘口清算
+                            </div>
+
+                            <div class="future-action-dual">
+                                <button id="btn-fut-open-long" type="button" class="btn btn-buy-red">📈 买入开多</button>
+                                <button id="btn-fut-open-short" type="button" class="btn btn-sell-green">📉 卖出开空</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 期货全账本（持仓 / 委托 / 条件单 / 成交明细） -->
+                <div class="finance-card" style="margin-top:12px;">
+                    <div class="futures-pos-header">
+                        <div>
+                            <h4 style="margin:0;">💼 期货账户账本 <span id="future-current-label" style="color:var(--blue);font-size:12px;"></span></h4>
+                            <span id="future-positions-summary" class="sub-hint mono-num" style="font-size:11px;color:var(--text-soft);">当前无持仓</span>
+                        </div>
+                        <div class="futures-pos-actions" style="flex-wrap:wrap;">
+                            <button id="btn-fut-filter-all" type="button" class="btn btn-secondary btn-sm active">全部持仓</button>
+                            <button id="btn-fut-filter-cur" type="button" class="btn btn-secondary btn-sm">仅看当前</button>
+                            <button id="btn-fut-cancel-all-orders" type="button" class="btn btn-secondary btn-sm">撤全部挂单</button>
+                            <button id="btn-fut-close-all" type="button" class="btn btn-danger btn-sm">一键全平</button>
+                        </div>
+                    </div>
+                    <div class="ledger-tabs" style="margin-bottom:10px;">
+                        <button type="button" class="ledger-tab-btn active" data-fut-ledger="positions">当前持仓 (<span id="fut-ledger-cnt-pos">0</span>)</button>
+                        <button type="button" class="ledger-tab-btn" data-fut-ledger="orders">期货委托 (<span id="fut-ledger-cnt-orders">0</span>)</button>
+                        <button type="button" class="ledger-tab-btn" data-fut-ledger="stops">条件单 (<span id="fut-ledger-cnt-stops">0</span>)</button>
+                        <button type="button" class="ledger-tab-btn" data-fut-ledger="fills">成交明细 (<span id="fut-ledger-cnt-fills">0</span>)</button>
+                    </div>
+                    <div id="holding-futures-list" class="contract-list"></div>
+                    <div id="fut-open-orders-list" class="player-orders-list hidden" style="max-height:240px;"></div>
+                    <div id="fut-stop-orders-list" class="player-orders-list hidden" style="max-height:240px;"></div>
+                    <div id="fut-fills-list" class="player-orders-list hidden" style="max-height:240px;"></div>
+                </div>
+            </section>
+
+            <!-- 4. 定向直供订单 -->
+            <section id="tab-orders" class="tab-pane">
+                <div class="section-title-bar">
+                    <h3>📦 定向直供订单</h3>
+                    <span class="sub-hint">按时向采购商交付指定品质与数量的农产品，赚取高于市场均价的溢价合同收益</span>
+                </div>
+                <div id="orders-list" class="orders-list"></div>
+            </section>
+
+            <!-- 5. 智能仓储 -->
+            <section id="tab-warehouse" class="tab-pane">
+                <div class="section-title-bar">
+                    <h3>🏬 智能仓储中心</h3>
+                    <span class="sub-hint">实时监控库容、格位与保鲜状态；点击任意库存卡片可直接跳转至现货交易终端</span>
+                </div>
+                <div class="warehouse-overview-card">
+                    <div class="wh-stat">
+                        <span>载重占用</span>
+                        <b id="wh-capacity-text" class="mono-num">0 / 600 kg</b>
+                    </div>
+                    <div class="wh-stat">
+                        <span>格位使用</span>
+                        <b id="wh-slots-text" class="mono-num">0 / 14 格</b>
+                    </div>
+                    <div class="wh-stat">
+                        <span>日仓储费</span>
+                        <b id="wh-cost-text" class="mono-num">¥0 / 日</b>
+                    </div>
+                    <div class="wh-stat">
+                        <span>恒温冷库</span>
+                        <b id="wh-cold-status">未安装</b>
+                    </div>
+                </div>
+                <div class="warehouse-inventory-header">
+                    <h4>库存明细</h4>
+                </div>
+                <div id="warehouse-item-grid" class="item-grid"></div>
+            </section>
+
+            <!-- 6. 深加工工坊 -->
+            <section id="tab-workshop" class="tab-pane">
+                <div class="section-title-bar">
+                    <h3>🏭 深加工工坊</h3>
+                    <span id="processing-lines-count" class="sub-hint mono-num">Lv.1 · 0/2条产线 · 单次最大1批</span>
+                </div>
+                <div class="finance-card">
+                    <h4>⚙️ 运转中的生产线</h4>
+                    <div id="processing-running-list" class="running-list"></div>
+                </div>
+                <div class="section-title-bar" style="margin-top:8px;">
+                    <h4>📜 可用加工配方</h4>
+                    <span class="sub-hint">升级加工厂可解锁更多并发产线、更大单次批量与更高加工效率</span>
+                </div>
+                <div id="workshop-recipe-list" class="recipe-list"></div>
+            </section>
+
+            <!-- 7. 农场扩建与自动化 -->
+            <section id="tab-expansion" class="tab-pane">
+                <div class="section-title-bar">
+                    <h3>🏗️ 扩建与自动化中心</h3>
+                    <span class="sub-hint">扩建千亩农田、升级百万公斤级仓储枢纽，并部署自动灌溉/除草/施肥/植保/播种/收割小人</span>
+                </div>
+                <div class="expansion-sub-nav">
+                    <button type="button" class="sub-nav-btn active" data-sub="land">🌱 耕地扩建</button>
+                    <button type="button" class="sub-nav-btn" data-sub="warehouse">🏬 仓储冷链</button>
+                    <button type="button" class="sub-nav-btn" data-sub="automation">🤖 自动化设施</button>
+                </div>
+                <div id="expansion-content-list" class="upgrade-list"></div>
+            </section>
+
+            <!-- 8. 财务、存档与系统设置 -->
+            <section id="tab-finance" class="tab-pane">
+                <div class="section-title-bar">
+                    <h3>📊 财务报表与存档中心</h3>
+                    <span class="sub-hint">网页版自动保存至浏览器本地存储（localStorage），支持 JSON 存档文件导出与跨设备导入</span>
+                </div>
+
+                <div class="finance-card">
+                    <h4>💰 累计收支总览</h4>
+                    <div class="finance-grid">
+                        <div class="finance-item">
+                            <span>累计营业总收入</span>
+                            <b id="fin-total-rev" class="mono-num text-up">¥0</b>
+                        </div>
+                        <div class="finance-item">
+                            <span>累计经营总支出</span>
+                            <b id="fin-total-exp" class="mono-num text-down">¥0</b>
+                        </div>
+                        <div class="finance-item">
+                            <span>累计净利润</span>
+                            <b id="fin-net-profit" class="mono-num">¥0</b>
+                        </div>
+                        <div class="finance-item">
+                            <span>昨日仓储维护费</span>
+                            <b id="fin-yesterday-storage" class="mono-num">¥0</b>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="finance-card">
+                    <h4>💾 本地存档与备份管理</h4>
+                    <div class="save-actions-grid">
+                        <button id="btn-save-manual" type="button" class="btn btn-primary">💾 立即保存</button>
+                        <button id="btn-reload-save" type="button" class="btn btn-secondary">🔄 重新载入</button>
+                        <button id="btn-export-save" type="button" class="btn btn-action">📤 导出 JSON</button>
+                        <button id="btn-import-save" type="button" class="btn btn-secondary">📥 导入 JSON</button>
+                        <button id="btn-clear-save" type="button" class="btn btn-danger">🗑️ 重置存档</button>
+                    </div>
+                    <input id="import-save-file" type="file" accept=".json,application/json" style="display:none;">
+                </div>
+
+                <div class="finance-card log-container">
+                    <h4>📒 经营操作日志</h4>
+                    <div id="game-logs" class="log-box"></div>
+                </div>
+
+                <div class="admin-panel-card">
+                    <div class="admin-header">
+                        <h4 style="margin:0;">🛠️ 管理员调试控制台</h4>
+                        <span id="admin-status-badge" class="badge badge-locked">未授权</span>
+                    </div>
+                    <div id="admin-lock-box" class="admin-lock-area">
+                        <p class="admin-tip">输入管理员密码以解锁调试工具（默认调试密码可在提示中查看）。</p>
+                        <div class="admin-input-group">
+                            <input id="admin-password-input" type="password" class="form-control" placeholder="请输入调试密码">
+                            <button id="btn-unlock-admin" type="button" class="btn btn-danger" style="flex:0 0 auto;">解锁授权</button>
+                        </div>
+                    </div>
+                    <div id="admin-features-box" class="admin-features-area hidden">
+                        <p class="admin-tip">⚠️ 调试模式已激活，以下操作将直接修改当前存档数据。</p>
+                        <div class="debug-actions">
+                            <button id="btn-debug-cash" type="button" class="btn btn-action">💰 注资 +¥100,000</button>
+                            <button id="btn-debug-items" type="button" class="btn btn-primary">🧰 全农资与良种 +50</button>
+                            <button id="btn-debug-mature" type="button" class="btn btn-success">⚡ 一键催熟全田</button>
+                            <button id="btn-debug-spoil" type="button" class="btn btn-danger">🐛 触发干旱与虫害</button>
+                            <button id="btn-lock-admin" type="button" class="btn btn-secondary">🔒 锁定退出</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+
+        <!-- ============================== 底部主导航栏 ============================== -->
+        <nav id="bottom-nav" aria-label="主导航">
+            <button type="button" class="nav-item active" data-tab="tab-farm">
+                <span class="icon">🌾</span>
+                <span class="label">农田</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-market">
+                <span class="icon">📈</span>
+                <span class="label">现货</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-futures">
+                <span class="icon">📉</span>
+                <span class="label">期货</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-orders">
+                <span class="icon">📦</span>
+                <span class="label">订单</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-warehouse">
+                <span class="icon">🏬</span>
+                <span class="label">仓库</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-workshop">
+                <span class="icon">🏭</span>
+                <span class="label">工坊</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-expansion">
+                <span class="icon">🏗️</span>
+                <span class="label">扩建</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="tab-finance">
+                <span class="icon">📊</span>
+                <span class="label">财务</span>
+            </button>
+        </nav>
+    </div>
+
+    <!-- ============================== 弹窗集合 ============================== -->
+    <!-- 1. 良种选择弹窗 -->
+    <div id="modal-seed-selection" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="seed-modal-title">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="seed-modal-title">🌱 选择单块耕地播种良种</h3>
+                <button id="btn-close-seed-modal" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div id="seed-list-container" class="modal-body list-vertical"></div>
+        </div>
+    </div>
+
+    <!-- 2. 待交割合约弹窗 -->
+    <div id="modal-pending-contracts" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pending-modal-title">
+        <div class="modal-box news-modal-box">
+            <div class="modal-header">
+                <h3 id="pending-modal-title">📑 待交割期货与合同总览</h3>
+                <button id="btn-close-pending-modal" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div id="pending-contracts-content" class="modal-body list-vertical"></div>
+        </div>
+    </div>
+
+    <!-- 3. 市场日报与全部日志弹窗 -->
+    <div id="modal-news-log" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="news-modal-title">
+        <div class="modal-box news-modal-box">
+            <div class="modal-header">
+                <h3 id="news-modal-title">📰 市场快讯与经营日报</h3>
+                <button id="btn-close-news-log" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div id="news-log-content" class="modal-body"></div>
+        </div>
+    </div>
+
+    <!-- 4. 自动种植小人策略配置弹窗 -->
+    <div id="modal-planter-config" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="planter-config-title">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="planter-config-title">配置自动种植小人策略</h3>
+                <button id="btn-close-planter-modal" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div class="modal-body list-vertical">
+                <div class="select-row">
+                    <label for="planter-crop-select">指定播种作物</label>
+                    <select id="planter-crop-select" class="form-control"></select>
+                </div>
+                <div class="select-row">
+                    <label for="planter-row-select">管辖地块范围（每页 12 行）</label>
+                    <select id="planter-row-select" class="form-control">
+                        <option value="all">全田通用 (第 1-12 行)</option>
+                        <option value="row_1_3">北部地块 (第 1-3 行)</option>
+                        <option value="row_4_6">中北地块 (第 4-6 行)</option>
+                        <option value="row_7_9">中南地块 (第 7-9 行)</option>
+                        <option value="row_10_12">南部地块 (第 10-12 行)</option>
+                    </select>
+                </div>
+                <button id="btn-save-planter-config" type="button" class="btn btn-primary" style="margin-top:8px;">保存种植策略</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 5. 自动收割小人策略配置弹窗 -->
+    <div id="modal-harvester-config" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="harvester-config-title">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="harvester-config-title">配置自动收割小人策略</h3>
+                <button id="btn-close-harvester-modal" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div class="modal-body list-vertical">
+                <div class="select-row">
+                    <label for="harvester-row-select">管辖地块范围（每页 12 行）</label>
+                    <select id="harvester-row-select" class="form-control">
+                        <option value="all">全田通用 (第 1-12 行)</option>
+                        <option value="row_1_3">北部地块 (第 1-3 行)</option>
+                        <option value="row_4_6">中北地块 (第 4-6 行)</option>
+                        <option value="row_7_9">中南地块 (第 7-9 行)</option>
+                        <option value="row_10_12">南部地块 (第 10-12 行)</option>
+                    </select>
+                </div>
+                <button id="btn-save-harvester-config" type="button" class="btn btn-primary" style="margin-top:8px;">保存收割策略</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 6. 通用确认对话框 -->
+    <div id="modal-confirm-dialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="confirm-dialog-title">操作确认</h3>
+                <button id="btn-close-confirm-modal" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div class="modal-body list-vertical">
+                <p id="confirm-dialog-message" style="font-size:13px;line-height:1.6;color:var(--text-soft);"></p>
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+                    <button id="btn-confirm-cancel" type="button" class="btn btn-secondary">取消</button>
+                    <button id="btn-confirm-ok" type="button" class="btn btn-danger">确认执行</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 7. 真实市场生态与 160 位虚拟交易者账户面板 -->
+    <div id="modal-participants" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="eco-modal-title">
+        <div class="modal-box news-modal-box" style="max-width:900px;">
+            <div class="modal-header">
+                <h3 id="eco-modal-title">👥 160 位真实交易者、市场套利者与期货交割生态</h3>
+                <button id="btn-close-participants-modal" type="button" class="btn-close" aria-label="关闭">×</button>
+            </div>
+            <div class="modal-body list-vertical">
+                <div class="eco-summary-grid mono-num">
+                    <div class="eco-stat"><span>存活交易者</span><b id="eco-active-count" class="text-up">160</b></div>
+                    <div class="eco-stat"><span>破产淘汰</span><b id="eco-bankrupt-count" style="color:var(--orange);">0</b></div>
+                    <div class="eco-stat"><span>累计爆仓</span><b id="eco-liq-count" style="color:var(--gold);">0</b></div>
+                    <div class="eco-stat"><span>实物交割</span><b id="eco-delivery-count" style="color:var(--mint);">0</b></div>
+                    <div class="eco-stat"><span>总流动现金</span><b id="eco-total-cash" style="color:var(--blue);">¥0</b></div>
+                </div>
+                <div class="eco-controls-row">
+                    <input id="eco-search-input" type="text" class="form-control" placeholder="搜索农场/粮商/基金/套利者/散户名称...">
+                    <select id="eco-sort-select" class="form-control" aria-label="排序方式">
+                        <option value="equity" selected>按总净资产排序</option>
+                        <option value="pnl">按累计盈亏排序</option>
+                        <option value="liq">按爆仓次数排序</option>
+                        <option value="delivery">按交割次数排序</option>
+                    </select>
+                </div>
+                <div class="eco-filter-bar">
+                    <button type="button" class="ledger-tab-btn active" data-eco-filter="all">全部角色</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="arbitrageur">⚖️ 套利者 (40)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="farmer">🌾 农场主 (48)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="merchant">🏪 区域粮商 (20)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="fund">🏦 期货基金 (20)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="retail">⚡ 散户游资 (32)</button>
+                    <button type="button" class="ledger-tab-btn" data-eco-filter="bankrupt">☠️ 已破产</button>
+                </div>
+                <div class="eco-liq-section">
+                    <div style="font-size:11px;font-weight:800;color:var(--gold);margin-bottom:4px;">💥 实时强平、破产与到期实物交割通报</div>
+                    <div id="participants-liq-feed" class="eco-liq-feed"></div>
+                </div>
+                <div id="participants-list" class="eco-list-grid"></div>
+                <div class="eco-page-bar">
+                    <button id="eco-page-prev" type="button" class="btn btn-secondary btn-sm">‹ 上一页</button>
+                    <span id="eco-page-info" class="mono-num">第 1 / 7 页 (共 160 位)</span>
+                    <button id="eco-page-next" type="button" class="btn btn-secondary btn-sm">下一页 ›</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="js/audio.js"></script>
+    <script src="js/matching-engine.js"></script>
+    <script src="js/game.js"></script>
+</body>
+</html>

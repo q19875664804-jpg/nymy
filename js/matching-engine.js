@@ -2609,7 +2609,7 @@
 
         // ====== 每日日终结算：强制到期实物交割 + 有机农场采收 + 新人补位 + 更新 ±10% 涨跌停 ======
         onDailyReset() {
-            const weatherBoost = this.game.state?.weather?.growthBonus || 1;
+            const weatherBoost = this.game.state?.weather?.growthMod || this.game.state?.weather?.growthBonus || 1;
             const season = (typeof SEASONS !== 'undefined' && this.game.state?.time) ? SEASONS[this.game.state.time.seasonIndex] : '春';
 
             // 1. 先执行所有虚拟交易者到期期货合约交割！

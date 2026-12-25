@@ -1,0 +1,183 @@
+{
+  "version": "6.0.0",
+  "crops": {
+    "wheat": {
+      "seed": "/assets/models/crops/wheat_seed.glb",
+      "sprout": "/assets/models/crops/wheat_sprout.glb",
+      "fruiting": "/assets/models/crops/wheat_fruiting.glb",
+      "mature": "/assets/models/crops/wheat_mature.glb"
+    },
+    "corn": {
+      "seed": "/assets/models/crops/corn_seed.glb",
+      "sprout": "/assets/models/crops/corn_sprout.glb",
+      "fruiting": "/assets/models/crops/corn_fruiting.glb",
+      "mature": "/assets/models/crops/corn_mature.glb"
+    },
+    "tomato": {
+      "seed": "/assets/models/crops/tomato_seed.glb",
+      "sprout": "/assets/models/crops/tomato_sprout.glb",
+      "fruiting": "/assets/models/crops/tomato_fruiting.glb",
+      "mature": "/assets/models/crops/tomato_mature.glb"
+    },
+    "strawberry": {
+      "seed": "/assets/models/crops/strawberry_seed.glb",
+      "sprout": "/assets/models/crops/strawberry_sprout.glb",
+      "fruiting": "/assets/models/crops/strawberry_fruiting.glb",
+      "mature": "/assets/models/crops/strawberry_mature.glb"
+    },
+    "potato": {
+      "seed": "/assets/models/crops/potato_seed.glb",
+      "sprout": "/assets/models/crops/potato_sprout.glb",
+      "fruiting": "/assets/models/crops/potato_fruiting.glb",
+      "mature": "/assets/models/crops/potato_mature.glb"
+    },
+    "rice": {
+      "seed": "/assets/models/crops/rice_seed.glb",
+      "sprout": "/assets/models/crops/rice_sprout.glb",
+      "fruiting": "/assets/models/crops/rice_fruiting.glb",
+      "mature": "/assets/models/crops/rice_mature.glb"
+    },
+    "soybean": {
+      "seed": "/assets/models/crops/soybean_seed.glb",
+      "sprout": "/assets/models/crops/soybean_sprout.glb",
+      "fruiting": "/assets/models/crops/soybean_fruiting.glb",
+      "mature": "/assets/models/crops/soybean_mature.glb"
+    },
+    "carrot": {
+      "seed": "/assets/models/crops/carrot_seed.glb",
+      "sprout": "/assets/models/crops/carrot_sprout.glb",
+      "fruiting": "/assets/models/crops/carrot_fruiting.glb",
+      "mature": "/assets/models/crops/carrot_mature.glb"
+    },
+    "cucumber": {
+      "seed": "/assets/models/crops/cucumber_seed.glb",
+      "sprout": "/assets/models/crops/cucumber_sprout.glb",
+      "fruiting": "/assets/models/crops/cucumber_fruiting.glb",
+      "mature": "/assets/models/crops/cucumber_mature.glb"
+    },
+    "onion": {
+      "seed": "/assets/models/crops/onion_seed.glb",
+      "sprout": "/assets/models/crops/onion_sprout.glb",
+      "fruiting": "/assets/models/crops/onion_fruiting.glb",
+      "mature": "/assets/models/crops/onion_mature.glb"
+    },
+    "cabbage": {
+      "seed": "/assets/models/crops/cabbage_seed.glb",
+      "sprout": "/assets/models/crops/cabbage_sprout.glb",
+      "fruiting": "/assets/models/crops/cabbage_fruiting.glb",
+      "mature": "/assets/models/crops/cabbage_mature.glb"
+    },
+    "pumpkin": {
+      "seed": "/assets/models/crops/pumpkin_seed.glb",
+      "sprout": "/assets/models/crops/pumpkin_sprout.glb",
+      "fruiting": "/assets/models/crops/pumpkin_fruiting.glb",
+      "mature": "/assets/models/crops/pumpkin_mature.glb"
+    },
+    "apple": {
+      "seed": "/assets/models/crops/apple_seed.glb",
+      "sprout": "/assets/models/crops/apple_sprout.glb",
+      "fruiting": "/assets/models/crops/apple_fruiting.glb",
+      "mature": "/assets/models/crops/apple_mature.glb"
+    },
+    "grape": {
+      "seed": "/assets/models/crops/grape_seed.glb",
+      "sprout": "/assets/models/crops/grape_sprout.glb",
+      "fruiting": "/assets/models/crops/grape_fruiting.glb",
+      "mature": "/assets/models/crops/grape_mature.glb"
+    },
+    "cotton": {
+      "seed": "/assets/models/crops/cotton_seed.glb",
+      "sprout": "/assets/models/crops/cotton_sprout.glb",
+      "fruiting": "/assets/models/crops/cotton_fruiting.glb",
+      "mature": "/assets/models/crops/cotton_mature.glb"
+    },
+    "chili": {
+      "seed": "/assets/models/crops/chili_seed.glb",
+      "sprout": "/assets/models/crops/chili_sprout.glb",
+      "fruiting": "/assets/models/crops/chili_fruiting.glb",
+      "mature": "/assets/models/crops/chili_mature.glb"
+    },
+    "tea": {
+      "seed": "/assets/models/crops/tea_seed.glb",
+      "sprout": "/assets/models/crops/tea_sprout.glb",
+      "fruiting": "/assets/models/crops/tea_fruiting.glb",
+      "mature": "/assets/models/crops/tea_mature.glb"
+    }
+  },
+  "goods": {
+    "flour": "/assets/models/goods/flour.glb",
+    "bread": "/assets/models/goods/bread.glb",
+    "ketchup": "/assets/models/goods/ketchup.glb",
+    "jam": "/assets/models/goods/jam.glb",
+    "rice_flour": "/assets/models/goods/rice_flour.glb",
+    "tofu": "/assets/models/goods/tofu.glb",
+    "soy_oil": "/assets/models/goods/soy_oil.glb",
+    "cornmeal": "/assets/models/goods/cornmeal.glb",
+    "chips": "/assets/models/goods/chips.glb",
+    "pickle": "/assets/models/goods/pickle.glb",
+    "onion_powder": "/assets/models/goods/onion_powder.glb",
+    "canned_veg": "/assets/models/goods/canned_veg.glb",
+    "pumpkin_puree": "/assets/models/goods/pumpkin_puree.glb",
+    "apple_juice": "/assets/models/goods/apple_juice.glb",
+    "grape_juice": "/assets/models/goods/grape_juice.glb",
+    "chili_sauce": "/assets/models/goods/chili_sauce.glb",
+    "cotton_fabric": "/assets/models/goods/cotton_fabric.glb",
+    "tea_pack": "/assets/models/goods/tea_pack.glb",
+    "veggie_crate": "/assets/models/goods/veggie_crate.glb"
+  },
+  "tools": {
+    "water_bucket": "/assets/models/tools/water_bucket.glb",
+    "fertilizer_pack": "/assets/models/tools/fertilizer_pack.glb",
+    "weed_tool": "/assets/models/tools/weed_tool.glb",
+    "pest_spray": "/assets/models/tools/pest_spray.glb"
+  },
+  "seeds": {
+    "seed_wheat": "/assets/models/seeds/seed_wheat.glb",
+    "seed_corn": "/assets/models/seeds/seed_corn.glb",
+    "seed_tomato": "/assets/models/seeds/seed_tomato.glb",
+    "seed_strawberry": "/assets/models/seeds/seed_strawberry.glb",
+    "seed_potato": "/assets/models/seeds/seed_potato.glb",
+    "seed_rice": "/assets/models/seeds/seed_rice.glb",
+    "seed_soybean": "/assets/models/seeds/seed_soybean.glb",
+    "seed_carrot": "/assets/models/seeds/seed_carrot.glb",
+    "seed_cucumber": "/assets/models/seeds/seed_cucumber.glb",
+    "seed_onion": "/assets/models/seeds/seed_onion.glb",
+    "seed_cabbage": "/assets/models/seeds/seed_cabbage.glb",
+    "seed_pumpkin": "/assets/models/seeds/seed_pumpkin.glb",
+    "seed_apple": "/assets/models/seeds/seed_apple.glb",
+    "seed_grape": "/assets/models/seeds/seed_grape.glb",
+    "seed_cotton": "/assets/models/seeds/seed_cotton.glb",
+    "seed_chili": "/assets/models/seeds/seed_chili.glb",
+    "seed_tea": "/assets/models/seeds/seed_tea.glb"
+  },
+  "buildings": {
+    "warehouse": "/assets/models/buildings/warehouse.glb",
+    "cold_storage": "/assets/models/buildings/cold_storage.glb",
+    "workshop": "/assets/models/buildings/workshop.glb",
+    "greenhouse": "/assets/models/buildings/greenhouse.glb",
+    "market_terminal": "/assets/models/buildings/market_terminal.glb",
+    "order_board": "/assets/models/buildings/order_board.glb",
+    "sleep_cabin": "/assets/models/buildings/sleep_cabin.glb",
+    "upgrade_kiosk": "/assets/models/buildings/upgrade_kiosk.glb",
+    "water_tower": "/assets/models/buildings/water_tower.glb",
+    "fence_section": "/assets/models/buildings/fence_section.glb"
+  },
+  "env": {
+    "weed": "/assets/models/env/weed.glb",
+    "pest": "/assets/models/env/pest.glb",
+    "tree_oak": "/assets/models/env/tree_oak.glb",
+    "tree_pine": "/assets/models/env/tree_pine.glb",
+    "windmill": "/assets/models/env/windmill.glb",
+    "stone_well": "/assets/models/env/stone_well.glb",
+    "hay_bale": "/assets/models/env/hay_bale.glb",
+    "crate_stack": "/assets/models/env/crate_stack.glb"
+  },
+  "workers": {
+    "water": "/assets/models/workers/worker_water.glb",
+    "weed": "/assets/models/workers/worker_weed.glb",
+    "fertilize": "/assets/models/workers/worker_fertilize.glb",
+    "pest": "/assets/models/workers/worker_pest.glb",
+    "planter": "/assets/models/workers/worker_planter.glb",
+    "harvester": "/assets/models/workers/worker_harvester.glb"
+  }
+}

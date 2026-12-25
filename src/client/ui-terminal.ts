@@ -1,0 +1,1004 @@
+import {
+  ACHIEVEMENTS_DEF,
+  CROPS_CONFIG,
+  FARM_PAGE_SIZE,
+  MARKETS_CONFIG,
+  PROCESSED_GOODS_CONFIG,
+  SEASONS,
+  SUPPLIES_CONFIG,
+  TOTAL_PLOTS,
+  getAllFuturesProductIds,
+  getItemUnitWeight,
+  getMarketUnit,
+  getProductConfig,
+  getProductIcon,
+  getProductName,
+  isSeedItem,
+  isToolItem
+} from '../shared/config.js';
+import type { OrderBookSnapshot, PlotState, WarehouseItem } from '../shared/protocol.js';
+import { soundEngine } from './audio.js';
+import { KlineChartRenderer } from './kline-chart.js';
+import { ModelInspectorModal, modelLoader } from './model-loader.js';
+import type { CloudNetClient } from './net-client.js';
+
+function esc(s: unknown): string {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+}
+
+function fmtMoney(n: number): string {
+  return `¥${Math.round(Number(n) || 0).toLocaleString()}`;
+}
+
+export class TerminalUI {
+  private net: CloudNetClient;
+  private getState: () => Record<string, any> | null;
+  private getZone: () => number;
+  private setZone: (z: number) => void;
+  private onHotbarAssign?: (slotIdx: number, seedCropId: string) => void;
+  private onOpenChange?: (open: boolean) => void;
+
+  public isOpen = false;
+  public activeTab = 'tab-farm';
+  public spotCategory: 'agri' | 'processed' | 'seeds' | 'tools' = 'agri';
+  public spotMarketId = 'local';
+  public spotProductId = 'wheat';
+  public spotLevels = 50;
+  public spotKlineInterval: '1s' | '5s' | '10s' | 'day' = '1s';
+  public spotOrderType: 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'STOP_LIMIT' = 'MARKET';
+  public spotLedgerTab: 'orders' | 'stops' | 'fills' = 'orders';
+
+  public futProductId = 'wheat';
+  public futLevels = 50;
+  public futKlineInterval: '1s' | '5s' | '10s' | 'day' = '1s';
+  public futOrderType: 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'STOP_LIMIT' = 'MARKET';
+  public futLedgerTab: 'positions' | 'orders' | 'stops' | 'fills' = 'positions';
+  public futPosFilter: 'all' | 'cur' = 'all';
+
+  public expansionSubTab: 'land' | 'warehouse' | 'automation' = 'land';
+  public spotBook: OrderBookSnapshot | null = null;
+  public spotKlines: any[] = [];
+  public futBook: OrderBookSnapshot | null = null;
+  public futKlines: any[] = [];
+  public spotArb: Record<string, { bid: number | null; ask: number | null; last: number | null }> = {};
+  public regionEvent: any = null;
+  public ecoSummary = { active: 160, bankrupt: 0, liquidations: 0, deliveries: 0, totalCash: 0 };
+
+  private spotChart: KlineChartRenderer | null = null;
+  private futChart: KlineChartRenderer | null = null;
+  private spotChartCanvas: HTMLCanvasElement | null = null;
+  private futChartCanvas: HTMLCanvasElement | null = null;
+  private modelInspector = new ModelInspectorModal();
+
+  private adminUnlocked = false;
+  private adminPass = '';
+  private modalRoot: HTMLElement;
+  private bodyEl: HTMLElement;
+  private backdropEl: HTMLElement;
+  private _lastFactors: Array<{ name: string; val: number }> = [];
+  private _lastFactorsProd = '';
+  private ecoFilter = 'all';
+  private ecoSearch = '';
+  private ecoSort = 'equity';
+  private ecoPage = 0;
+
+  constructor(opts: {
+    net: CloudNetClient;
+    getState: () => Record<string, any> | null;
+    getZone: () => number;
+    setZone: (z: number) => void;
+    onHotbarAssign?: (slotIdx: number, seedCropId: string) => void;
+    onOpenChange?: (open: boolean) => void;
+  }) {
+    this.net = opts.net;
+    this.getState = opts.getState;
+    this.getZone = opts.getZone;
+    this.setZone = opts.setZone;
+    this.onHotbarAssign = opts.onHotbarAssign;
+    this.onOpenChange = opts.onOpenChange;
+    this.backdropEl = document.getElementById('terminal-backdrop')!;
+    this.bodyEl = document.getElementById('terminal-body')!;
+    this.modalRoot = document.getElementById('modal-root')!;
+
+    document.querySelectorAll<HTMLButtonElement>('#terminal-nav .nav-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        soundEngine.playClick();
+        this.switchTab(btn.dataset.tab!);
+      });
+    });
+    document.getElementById('btn-close-terminal')?.addEventListener('click', () => this.close());
+    this.backdropEl.addEventListener('click', e => {
+      if (e.target === this.backdropEl) this.close();
+    });
+    this.modalRoot.addEventListener('click', e => {
+      if (e.target === this.modalRoot) this.closeModal();
+    });
+  }
+
+  open(tab?: string): void {
+    this.isOpen = true;
+    if (tab) this.activeTab = tab;
+    this.backdropEl.classList.remove('hidden');
+    this._syncNavActive();
+    this._pushSubscription();
+    this.render();
+    this.onOpenChange?.(true);
+  }
+
+  close(): void {
+    this.isOpen = false;
+    this.backdropEl.classList.add('hidden');
+    this._pushSubscription();
+    this.onOpenChange?.(false);
+  }
+
+  switchTab(tab: string): void {
+    this.activeTab = tab;
+    this._syncNavActive();
+    this._pushSubscription();
+    this.render();
+    if (tab === 'tab-market') this._loadFactors(this.spotProductId);
+  }
+
+  private _syncNavActive(): void {
+    document.querySelectorAll<HTMLButtonElement>('#terminal-nav .nav-tab').forEach(b => {
+      b.classList.toggle('active', b.dataset.tab === this.activeTab);
+    });
+  }
+
+  private _pushSubscription(): void {
+    this.net.updateSubscription({
+      terminalOpen: this.isOpen,
+      activeTab: this.activeTab,
+      spotMarketId: this.spotMarketId,
+      spotProductId: this.spotProductId,
+      spotLevels: this.spotLevels,
+      spotKlineInterval: this.spotKlineInterval,
+      futProductId: this.futProductId,
+      futLevels: this.futLevels,
+      futKlineInterval: this.futKlineInterval
+    });
+  }
+
+  private async _loadFactors(prodId: string): Promise<void> {
+    if (prodId === this._lastFactorsProd) return;
+    this._lastFactorsProd = prodId;
+    try {
+      const res = await this.net.query('factors', { productId: prodId });
+      this._lastFactors = res.factors || [];
+      const el = document.getElementById('spot-factors-box');
+      if (el) el.innerHTML = this._renderFactorsHtml();
+    } catch {}
+  }
+
+  private _renderFactorsHtml(): string {
+    if (!this._lastFactors.length) return '<span class="muted">暂无因子波动诊断</span>';
+    return this._lastFactors
+      .map(f => `<span class="badge">${esc(f.name)} <b class="${f.val >= 0 ? 'red' : 'green'}">${f.val >= 0 ? '+' : ''}${f.val.toFixed(2)}</b></span>`)
+      .join(' ');
+  }
+
+  render(): void {
+    if (!this.isOpen) return;
+    const st = this.getState();
+    if (!st) {
+      this.bodyEl.innerHTML = '<div class="panel">正在连接云端农场 Durable Object 服务器...</div>';
+      return;
+    }
+    switch (this.activeTab) {
+      case 'tab-farm': this._renderFarmTab(st); break;
+      case 'tab-market': this._renderMarketTab(st); break;
+      case 'tab-futures': this._renderFuturesTab(st); break;
+      case 'tab-orders': this._renderOrdersTab(st); break;
+      case 'tab-warehouse': this._renderWarehouseTab(st); break;
+      case 'tab-workshop': this._renderWorkshopTab(st); break;
+      case 'tab-expansion': this._renderExpansionTab(st); break;
+      case 'tab-finance': this._renderFinanceTab(st); break;
+    }
+  }
+
+  // Incremental refresh for subscribed market ticks without nuking user inputs!
+  refreshLiveMarket(): void {
+    if (!this.isOpen) return;
+    if (this.activeTab === 'tab-market') {
+      const ob = document.getElementById('spot-ob-body');
+      if (ob) ob.innerHTML = this._renderBookHtml(this.spotBook, 'spot');
+      const arb = document.getElementById('spot-arb-grid');
+      if (arb) arb.innerHTML = this._renderArbCardsHtml(this.spotProductId);
+      const canvas = document.getElementById('spot-kline-canvas') as HTMLCanvasElement | null;
+      if (canvas) {
+        if (this.spotChartCanvas !== canvas) { this.spotChartCanvas = canvas; this.spotChart = new KlineChartRenderer(canvas); }
+        this.spotChart?.setData(this.spotKlines, `${this.spotMarketId.toUpperCase()} · ${getProductName(this.spotProductId)}`);
+      }
+    } else if (this.activeTab === 'tab-futures') {
+      const ob = document.getElementById('fut-ob-body');
+      if (ob) ob.innerHTML = this._renderBookHtml(this.futBook, 'fut');
+      const kpi = document.getElementById('fut-kpi-strip');
+      if (kpi) kpi.innerHTML = this._renderFutKpis(this.getState()!);
+      const canvas = document.getElementById('fut-kline-canvas') as HTMLCanvasElement | null;
+      if (canvas) {
+        if (this.futChartCanvas !== canvas) { this.futChartCanvas = canvas; this.futChart = new KlineChartRenderer(canvas); }
+        this.futChart?.setData(this.futKlines, `FUT · ${getProductName(this.futProductId)}`);
+      }
+    }
+  }
+
+  // ==================== TAB 1: FARM ====================
+  private _renderFarmTab(st: Record<string, any>): void {
+    const z = this.getZone();
+    const start = z * FARM_PAGE_SIZE;
+    const end = Math.min(TOTAL_PLOTS, start + FARM_PAGE_SIZE);
+    const slice: PlotState[] = st.plots.slice(start, end);
+    const unlockedCount = st.plots.filter((p: PlotState) => p.unlocked).length;
+    const p = st.progression;
+    const pct = Math.min(100, Math.round((p.xp / Math.max(1, p.xpToNext)) * 100));
+
+    this.bodyEl.innerHTML = `
+      <div class="kpi-row">
+        <div class="kpi-card"><small>已解锁良田</small><strong>${unlockedCount} / ${TOTAL_PLOTS}</strong></div>
+        <div class="kpi-card"><small>农场等级</small><strong class="gold">Lv.${p.level} (${p.xp}/${p.xpToNext})</strong><div class="progress-bar" style="margin-top:4px"><div class="progress-fill" style="width:${pct}%"></div></div></div>
+        <div class="kpi-card"><small>今日事件</small><strong>${p.event ? esc(p.event.title) : '风调雨顺'}</strong></div>
+        <div class="kpi-card"><small>天气预报</small><strong>${(st.weatherForecast || []).map((w: any) => `${w.icon}${w.name}`).join(' → ')}</strong></div>
+      </div>
+      <div class="panel">
+        <div class="row-between">
+          <strong>当前 3D 分区 #${z + 1} (地块 ${start + 1}~${end})</strong>
+          <div class="row">
+            <button class="btn sm" data-farm-zone="${Math.max(0, z - 1)}">◀ 上一区</button>
+            <select id="farm-zone-select">${Array.from({ length: 21 }, (_, i) => `<option value="${i}" ${i === z ? 'selected' : ''}>第 ${i + 1} 分区</option>`).join('')}</select>
+            <button class="btn sm" data-farm-zone="${Math.min(20, z + 1)}">下一区 ▶</button>
+            <button class="btn sm primary" id="btn-batch-plant">🌱 批量播种</button>
+            <button class="btn sm" data-batch="water">💧 灌溉</button>
+            <button class="btn sm" data-batch="fertilize">🧪 施肥</button>
+            <button class="btn sm" data-batch="weed">🌿 除草</button>
+            <button class="btn sm" data-batch="pest">🧴 除虫</button>
+            <button class="btn sm accent" data-batch="harvest">🧺 收获</button>
+          </div>
+        </div>
+        <div class="plot-mini-grid" style="margin-top:10px">
+          ${slice.map(pl => {
+            const cls = !pl.unlocked ? 'locked' : pl.crop?.stage === 'mature' ? 'mature' : '';
+            const body = !pl.unlocked ? '🔒' : pl.crop ? `${getProductIcon(pl.crop.cropId)} ${Math.round(pl.crop.growth)}%` : '空';
+            return `<div class="plot-mini ${cls}" data-inspect-plot="${pl.id}"><div>#${pl.id + 1}</div><b>${body}</b><div class="muted">水${pl.soilWater} 肥${pl.soilFertility}</div></div>`;
+          }).join('')}
+        </div>
+      </div>
+      <div class="trade-layout" style="grid-template-columns:1fr 1fr">
+        <div class="panel"><strong>🎯 今日任务 (3)</strong>${(p.dailyTasks || []).map((t: any) => `<div class="row-between" style="margin-top:6px"><span>${esc(t.title)} (${t.progress}/${t.target})</span><b class="${t.completed ? 'green' : 'gold'}">${t.completed ? '✅已领' : fmtMoney(t.reward)}</b></div>`).join('')}</div>
+        <div class="panel"><strong>🏆 永久成就 (6)</strong>${ACHIEVEMENTS_DEF.map(a => {
+          const done = (p.achievements || []).includes(a.id);
+          return `<div class="row-between" style="margin-top:5px"><span>${done ? '✅' : '⬜'} ${a.title} <small class="muted">${a.desc}</small></span><b class="${done ? 'green' : 'muted'}">${fmtMoney(a.reward)}</b></div>`;
+        }).join('')}</div>
+      </div>
+    `;
+
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-farm-zone]').forEach(b => b.onclick = () => {
+      this.setZone(Number(b.dataset.farmZone));
+      this.render();
+    });
+    (document.getElementById('farm-zone-select') as HTMLSelectElement).onchange = e => {
+      this.setZone(Number((e.target as HTMLSelectElement).value));
+      this.render();
+    };
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-batch]').forEach(b => b.onclick = () => {
+      this.net.action('batch_action', { page: this.getZone(), op: b.dataset.batch }).catch(() => {});
+    });
+    document.getElementById('btn-batch-plant')!.onclick = () => this.openSeedPicker('batch');
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-inspect-plot]').forEach(el => el.onclick = () => {
+      this.openPlotModal(Number(el.dataset.inspectPlot));
+    });
+  }
+
+  // ==================== TAB 2: SPOT 50-LEVEL CLOB ====================
+  private _getSpotProdList(): string[] {
+    if (this.spotCategory === 'agri') return Object.keys(CROPS_CONFIG);
+    if (this.spotCategory === 'processed') return Object.keys(PROCESSED_GOODS_CONFIG);
+    if (this.spotCategory === 'seeds') return SUPPLIES_CONFIG.seeds.map(s => s.id);
+    return SUPPLIES_CONFIG.tools.map(t => t.id);
+  }
+
+  private _renderArbCardsHtml(prodId: string): string {
+    return MARKETS_CONFIG.map(m => {
+      const q = this.spotArb[m.id] || { bid: null, ask: null, last: null };
+      const active = m.id === this.spotMarketId ? 'active' : '';
+      return `<div class="arb-card ${active}" data-switch-mkt="${m.id}">
+        <div class="row-between"><b>${m.shortName}</b><small class="muted">运费${Math.round(m.transportCostRate * 100)}%</small></div>
+        <div class="mono">买1:${q.bid != null ? q.bid.toFixed(2) : '--'} / 卖1:${q.ask != null ? q.ask.toFixed(2) : '--'}</div>
+        <small class="gold">最新: ${q.last != null ? '¥' + q.last.toFixed(2) : '--'}</small>
+      </div>`;
+    }).join('');
+  }
+
+  private _renderBookHtml(book: OrderBookSnapshot | null, kind: 'spot' | 'fut'): string {
+    if (!book) return '<div class="muted" style="padding:12px;text-align:center">正在加载50档深度...</div>';
+    const asks = [...book.asks].reverse();
+    const imb = Math.round((book.imbalance ?? 0.5) * 100);
+    const band = book.limitUp != null ? `[¥${book.limitDown?.toFixed(2)} ~ ¥${book.limitUp.toFixed(2)}]` : '无涨跌幅限制';
+    return `
+      <div class="row-between" style="font-size:11px;margin-bottom:4px">
+        <span class="muted">${band}</span>
+        <span>价差: <b>${book.spread != null ? book.spread.toFixed(2) : '--'}</b></span>
+      </div>
+      <div class="book-scroll">
+        ${asks.map(r => `<div class="book-row ask ${r.ownerQty > 0 ? 'own' : ''}" data-fill-px="${r.price}" data-fill-kind="${kind}"><span>${r.price.toFixed(2)}${r.ownerQty > 0 ? '·我' : ''}</span><span>${r.qty}</span><span>${r.cumQty}</span></div>`).join('')}
+      </div>
+      <div class="row-between" style="padding:4px 6px;background:#0a1812;margin:3px 0;border-radius:6px">
+        <strong class="gold mono">最新 ¥${book.last != null ? book.last.toFixed(2) : '--'}</strong>
+        <span class="muted">${book.bidLevels}/${book.askLevels}档</span>
+      </div>
+      <div class="imbalance-bar"><div class="imbalance-fill" style="width:${imb}%"></div></div>
+      <div class="book-scroll">
+        ${book.bids.map(r => `<div class="book-row bid ${r.ownerQty > 0 ? 'own' : ''}" data-fill-px="${r.price}" data-fill-kind="${kind}"><span>${r.price.toFixed(2)}${r.ownerQty > 0 ? '·我' : ''}</span><span>${r.qty}</span><span>${r.cumQty}</span></div>`).join('')}
+      </div>
+      <div style="margin-top:6px;border-top:1px solid var(--border);padding-top:4px;font-size:10px" class="mono">
+        ${(book.trades || []).slice(0, 6).map(t => `<div class="row-between"><span class="${t.side === 'buy' ? 'red' : 'green'}">${t.price.toFixed(2)}</span><span>${t.qty}</span><span class="muted">${esc(t.positionActionTag || t.makerName || '')}</span></div>`).join('')}
+      </div>
+    `;
+  }
+
+  private _renderMarketTab(st: Record<string, any>): void {
+    const prods = this._getSpotProdList();
+    if (!prods.includes(this.spotProductId)) this.spotProductId = prods[0];
+    const stock = (st.warehouse.items || []).filter((x: WarehouseItem) => x.cropId === this.spotProductId).reduce((s: number, x: WarehouseItem) => s + Math.max(0, x.quantity - (x.reservedForContract || 0)), 0);
+    const unit = getMarketUnit(this.spotProductId);
+    const myPrice = this.spotBook?.last ?? st.marketPrices?.[this.spotMarketId]?.[this.spotProductId] ?? 10;
+
+    this.bodyEl.innerHTML = `
+      <div class="row-between" style="margin-bottom:8px">
+        <div class="row">
+          ${(['agri', 'processed', 'seeds', 'tools'] as const).map(c => `<button class="btn sm ${this.spotCategory === c ? 'active' : ''}" data-spot-cat="${c}">${{ agri: '原粮', processed: '加工品', seeds: '良种', tools: '农资' }[c]}</button>`).join('')}
+          <select id="spot-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.spotProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)}</option>`).join('')}</select>
+          <button class="btn sm" id="btn-spot-preview-3d">🔍 3D模型</button>
+        </div>
+        <div class="row">
+          <span class="badge">可用库存: <b>${stock}${unit}</b></span>
+          <span class="badge">档位: <select id="spot-lv-sel">${[10, 20, 30, 50].map(l => `<option value="${l}" ${l === this.spotLevels ? 'selected' : ''}>${l}档</option>`).join('')}</select></span>
+        </div>
+      </div>
+      <div id="spot-arb-grid" class="arb-grid">${this._renderArbCardsHtml(this.spotProductId)}</div>
+      <div class="trade-layout">
+        <div class="panel">
+          <div class="row-between" style="margin-bottom:6px">
+            <strong>K线行情 · ${getProductName(this.spotProductId)}</strong>
+            <div class="row">${(['1s', '5s', '10s', 'day'] as const).map(iv => `<button class="btn sm ${this.spotKlineInterval === iv ? 'active' : ''}" data-spot-iv="${iv}">${iv}</button>`).join('')}</div>
+          </div>
+          <canvas id="spot-kline-canvas" class="kline-canvas"></canvas>
+          <div style="margin-top:8px">
+            <div class="muted" style="font-size:11px;margin-bottom:3px">区域快讯：${this.regionEvent ? `<b class="gold">${esc(this.regionEvent.title)}</b> — ${esc(this.regionEvent.desc)}` : '行情平稳'}</div>
+            <div id="spot-factors-box" class="row">${this._renderFactorsHtml()}</div>
+          </div>
+        </div>
+        <div class="panel" id="spot-ob-body">${this._renderBookHtml(this.spotBook, 'spot')}</div>
+        <div class="panel">
+          <div class="row" style="margin-bottom:8px">
+            ${(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] as const).map(t => `<button class="btn sm ${this.spotOrderType === t ? 'active' : ''}" data-spot-ot="${t}">${{ MARKET: '市价', LIMIT: '限价', STOP_MARKET: '条件市', STOP_LIMIT: '条件限' }[t]}</button>`).join('')}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:7px">
+            ${this.spotOrderType === 'LIMIT' ? `<label class="row-between"><span>限价</span><input id="spot-price" type="number" step="0.01" value="${myPrice.toFixed(2)}"/></label>
+            <label class="row-between"><span>TIF</span><select id="spot-tif"><option value="GTC">GTC</option><option value="IOC">IOC</option><option value="FOK">FOK</option><option value="POST_ONLY">POST_ONLY</option></select></label>` : ''}
+            ${this.spotOrderType.startsWith('STOP') ? `<label class="row-between"><span>触发价</span><input id="spot-trigger" type="number" step="0.01" value="${myPrice.toFixed(2)}"/></label>
+            <label class="row-between"><span>方向</span><select id="spot-trig-dir"><option value="gte">≥ 上穿</option><option value="lte">≤ 下破</option></select></label>` : ''}
+            ${this.spotOrderType === 'STOP_LIMIT' ? `<label class="row-between"><span>委托限价</span><input id="spot-price" type="number" step="0.01" value="${myPrice.toFixed(2)}"/></label>` : ''}
+            <label class="row-between"><span>数量 (${unit})</span><input id="spot-qty" type="number" min="1" value="10"/></label>
+            <div class="row">
+              <button class="btn sm" data-sq="10">10</button><button class="btn sm" data-sq="50">50</button><button class="btn sm" data-sq="100">100</button>
+              <button class="btn sm" data-sq="half">半仓买</button><button class="btn sm" data-sq="full">满仓买</button><button class="btn sm" data-sq="all">全仓卖</button>
+            </div>
+            <div class="row" style="margin-top:4px">
+              <button class="btn up" style="flex:1" id="btn-spot-buy">买入 ${getProductName(this.spotProductId)}</button>
+              <button class="btn down" style="flex:1" id="btn-spot-sell">卖出</button>
+            </div>
+            <div class="muted" style="font-size:10px">Maker 0.05% · Taker 0.10% + 区域运费 · 现货保留每日 ±10% 涨跌停</div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="row-between" style="margin-bottom:6px">
+          <div class="row">
+            ${(['orders', 'stops', 'fills'] as const).map(t => `<button class="btn sm ${this.spotLedgerTab === t ? 'active' : ''}" data-sl="${t}">${{ orders: `当前挂单 (${st.spotLimitOrders.length})`, stops: `条件单 (${st.spotStopOrders.length})`, fills: '成交记录' }[t]}</button>`).join('')}
+          </div>
+          <button class="btn sm danger" id="btn-spot-cancel-all">全部撤单</button>
+        </div>
+        ${this._renderSpotLedger(st)}
+      </div>
+    `;
+
+    this._bindMarketTabEvents(st, stock, myPrice);
+    this._loadFactors(this.spotProductId);
+    this.refreshLiveMarket();
+  }
+
+  private _renderSpotLedger(st: Record<string, any>): string {
+    if (this.spotLedgerTab === 'orders') {
+      const rows = st.spotLimitOrders || [];
+      if (!rows.length) return '<div class="muted">暂无挂单</div>';
+      return `<div class="table-wrap"><table><tr><th>单号</th><th>市场</th><th>品种</th><th>方向</th><th>价格</th><th>余/总</th><th>操作</th></tr>${rows.map((o: any) => `<tr><td>${esc(o.orderId)}</td><td>${o.marketId}</td><td>${getProductName(o.productId)}</td><td class="${o.side === 'buy' ? 'red' : 'green'}">${o.side === 'buy' ? '买' : '卖'}</td><td>¥${Number(o.price).toFixed(2)}</td><td>${o.remaining}/${o.quantity}</td><td><button class="btn sm danger" data-cancel-spot="${esc(o.orderId)}">撤单</button></td></tr>`).join('')}</table></div>`;
+    }
+    if (this.spotLedgerTab === 'stops') {
+      const rows = st.spotStopOrders || [];
+      if (!rows.length) return '<div class="muted">暂无条件单</div>';
+      return `<div class="table-wrap"><table><tr><th>单号</th><th>品种</th><th>类型</th><th>触发价</th><th>数量</th><th>操作</th></tr>${rows.map((o: any) => `<tr><td>${esc(o.orderId)}</td><td>${getProductName(o.productId)}</td><td>${o.type}</td><td>${o.triggerDirection} ¥${o.triggerPrice}</td><td>${o.quantity}</td><td><button class="btn sm danger" data-cancel-spot-stop="${esc(o.orderId)}">撤单</button></td></tr>`).join('')}</table></div>`;
+    }
+    const fills = st.spotFills || [];
+    if (!fills.length) return '<div class="muted">暂无成交记录</div>';
+    return `<div class="table-wrap"><table><tr><th>时间</th><th>品种</th><th>方向</th><th>价</th><th>量</th><th>费用</th><th>对手方</th></tr>${fills.slice(0, 20).map((f: any) => `<tr><td>${esc(f.time)}</td><td>${getProductName(f.productId)}</td><td class="${f.side === 'buy' ? 'red' : 'green'}">${f.side === 'buy' ? '买' : '卖'}</td><td>¥${f.price.toFixed(2)}</td><td>${f.qty}</td><td>¥${f.fee.toFixed(2)}</td><td>${esc(f.counterparty)}</td></tr>`).join('')}</table></div>`;
+  }
+
+  private _bindMarketTabEvents(st: Record<string, any>, stock: number, myPrice: number): void {
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-cat]').forEach(b => b.onclick = () => {
+      this.spotCategory = b.dataset.spotCat as any;
+      this.spotProductId = this._getSpotProdList()[0];
+      this._pushSubscription(); this.render();
+    });
+    (document.getElementById('spot-prod-sel') as HTMLSelectElement).onchange = e => {
+      this.spotProductId = (e.target as HTMLSelectElement).value;
+      this._pushSubscription(); this.render();
+    };
+    (document.getElementById('spot-lv-sel') as HTMLSelectElement).onchange = e => {
+      this.spotLevels = Number((e.target as HTMLSelectElement).value);
+      this._pushSubscription();
+    };
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-iv]').forEach(b => b.onclick = () => {
+      this.spotKlineInterval = b.dataset.spotIv as any;
+      this._pushSubscription(); this.render();
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-ot]').forEach(b => b.onclick = () => {
+      this.spotOrderType = b.dataset.spotOt as any; this.render();
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-sl]').forEach(b => b.onclick = () => {
+      this.spotLedgerTab = b.dataset.sl as any; this.render();
+    });
+    this.bodyEl.addEventListener('click', ev => {
+      const t = ev.target as HTMLElement;
+      const mktCard = t.closest('[data-switch-mkt]') as HTMLElement | null;
+      if (mktCard) {
+        this.spotMarketId = mktCard.dataset.switchMkt!;
+        this._pushSubscription(); this.render(); return;
+      }
+      const fill = t.closest('[data-fill-px]') as HTMLElement | null;
+      if (fill) {
+        const inp = document.getElementById(fill.dataset.fillKind === 'fut' ? 'fut-price' : 'spot-price') as HTMLInputElement | null;
+        if (inp) inp.value = Number(fill.dataset.fillPx).toFixed(2);
+      }
+    });
+    document.getElementById('btn-spot-preview-3d')!.onclick = () => this.openModelInspector(this.spotProductId);
+    const qtyEl = document.getElementById('spot-qty') as HTMLInputElement;
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-sq]').forEach(b => b.onclick = () => {
+      const v = b.dataset.sq!;
+      if (v === 'half') qtyEl.value = String(Math.max(1, Math.floor((st.cash * 0.5) / Math.max(0.1, myPrice * 1.16))));
+      else if (v === 'full') qtyEl.value = String(Math.max(1, Math.floor((st.cash * 0.95) / Math.max(0.1, myPrice * 1.16))));
+      else if (v === 'all') qtyEl.value = String(Math.max(1, stock));
+      else qtyEl.value = v;
+    });
+    const submit = (side: 'buy' | 'sell') => {
+      const payload: Record<string, any> = {
+        marketId: this.spotMarketId, productId: this.spotProductId, side,
+        type: this.spotOrderType, qty: Number(qtyEl.value || 1)
+      };
+      const pEl = document.getElementById('spot-price') as HTMLInputElement | null;
+      if (pEl) payload.price = Number(pEl.value);
+      const tifEl = document.getElementById('spot-tif') as HTMLSelectElement | null;
+      if (tifEl) payload.tif = tifEl.value;
+      const trEl = document.getElementById('spot-trigger') as HTMLInputElement | null;
+      if (trEl) {
+        payload.triggerPrice = Number(trEl.value);
+        payload.triggerDirection = (document.getElementById('spot-trig-dir') as HTMLSelectElement)?.value || 'gte';
+        payload.limitPrice = pEl ? Number(pEl.value) : undefined;
+      }
+      this.net.action('spot_order', payload).catch(() => {});
+    };
+    document.getElementById('btn-spot-buy')!.onclick = () => submit('buy');
+    document.getElementById('btn-spot-sell')!.onclick = () => submit('sell');
+    document.getElementById('btn-spot-cancel-all')!.onclick = () => this.net.action('spot_cancel_all').catch(() => {});
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-cancel-spot]').forEach(b => b.onclick = () => this.net.action('spot_cancel', { orderId: b.dataset.cancelSpot }).catch(() => {}));
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-cancel-spot-stop]').forEach(b => b.onclick = () => this.net.action('spot_cancel', { orderId: b.dataset.cancelSpotStop, isStop: true }).catch(() => {}));
+  }
+
+  // ==================== TAB 3: FUTURES 50-LEVEL CLOB ====================
+  private _renderFutKpis(st: Record<string, any>): string {
+    const q = st.futures?.quotes?.[this.futProductId] || {};
+    const last = this.futBook?.last ?? q.price ?? 0;
+    const mark = this.futBook?.markPrice ?? q.markPrice ?? last;
+    const idx = this.futBook?.indexPrice ?? q.indexPrice ?? last;
+    const oi = this.futBook?.oi ?? q.openInterest ?? 0;
+    const basis = this.futBook?.basis ?? q.basis ?? 0;
+    return `
+      <div class="kpi-card"><small>最新成交 (无涨跌幅限制)</small><strong class="gold mono">¥${Number(last).toFixed(2)}</strong></div>
+      <div class="kpi-card"><small>标记价 / 现货指数</small><strong class="mono">¥${Number(mark).toFixed(2)} / ¥${Number(idx).toFixed(2)}</strong></div>
+      <div class="kpi-card"><small>基差 / 未平仓(OI)</small><strong class="mono">${basis >= 0 ? '+' : ''}${Number(basis).toFixed(2)} / ${Math.round(oi)}kg</strong></div>
+      <div class="kpi-card"><small>交易所风险准备金</small><strong class="green mono">${fmtMoney(st.futures?.insuranceFund || 500000)}</strong></div>
+    `;
+  }
+
+  private _renderFuturesTab(st: Record<string, any>): void {
+    const prods = getAllFuturesProductIds();
+    const myPrice = this.futBook?.last ?? st.futures?.quotes?.[this.futProductId]?.price ?? 15;
+    this.bodyEl.innerHTML = `
+      <div class="row-between" style="margin-bottom:8px">
+        <div class="row">
+          <select id="fut-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.futProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)} 期货 (100kg/手)</option>`).join('')}</select>
+          <span class="badge">档位: <select id="fut-lv-sel">${[10, 20, 30, 50].map(l => `<option value="${l}" ${l === this.futLevels ? 'selected' : ''}>${l}档</option>`).join('')}</select></span>
+        </div>
+        <span class="muted">日内爆仓费 0.50% · 交割违约强平费 <b class="red">5.00%</b> · 取消单日涨跌幅限制</span>
+      </div>
+      <div id="fut-kpi-strip" class="kpi-row">${this._renderFutKpis(st)}</div>
+      <div class="trade-layout">
+        <div class="panel">
+          <div class="row-between" style="margin-bottom:6px">
+            <strong>期货 K线 · ${getProductName(this.futProductId)}</strong>
+            <div class="row">${(['1s', '5s', '10s', 'day'] as const).map(iv => `<button class="btn sm ${this.futKlineInterval === iv ? 'active' : ''}" data-fut-iv="${iv}">${iv}</button>`).join('')}</div>
+          </div>
+          <canvas id="fut-kline-canvas" class="kline-canvas"></canvas>
+        </div>
+        <div class="panel" id="fut-ob-body">${this._renderBookHtml(this.futBook, 'fut')}</div>
+        <div class="panel">
+          <div class="row" style="margin-bottom:8px">
+            ${(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] as const).map(t => `<button class="btn sm ${this.futOrderType === t ? 'active' : ''}" data-fut-ot="${t}">${{ MARKET: '市价', LIMIT: '限价', STOP_MARKET: '条件市', STOP_LIMIT: '条件限' }[t]}</button>`).join('')}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <label class="row-between"><span>杠杆保证金</span><select id="fut-margin"><option value="0.5">50% (2x)</option><option value="0.2">20% (5x)</option><option value="0.1" selected>10% (10x)</option><option value="0.05">5% (20x)</option><option value="0.03">3% (33x)</option></select></label>
+            <label class="row-between"><span>交割周期</span><select id="fut-days"><option value="7">7 天</option><option value="14" selected>14 天</option><option value="30">30 天</option></select></label>
+            ${this.futOrderType === 'LIMIT' || this.futOrderType === 'STOP_LIMIT' ? `<label class="row-between"><span>限价</span><input id="fut-price" type="number" step="0.01" value="${myPrice.toFixed(2)}"/></label>` : ''}
+            ${this.futOrderType.startsWith('STOP') ? `<label class="row-between"><span>触发价</span><input id="fut-trigger" type="number" step="0.01" value="${myPrice.toFixed(2)}"/></label>
+            <label class="row-between"><span>触发源</span><select id="fut-trig-src"><option value="mark">标记价</option><option value="last">最新价</option></select></label>` : ''}
+            <label class="row-between"><span>数量 (手=100kg)</span><input id="fut-lots" type="number" min="1" value="1"/></label>
+            <div class="row">
+              <button class="btn sm" data-fl="1">1手</button><button class="btn sm" data-fl="5">5手</button><button class="btn sm" data-fl="10">10手</button><button class="btn sm" data-fl="50">50手</button>
+            </div>
+            <div class="row">
+              <button class="btn up" style="flex:1" id="btn-fut-long">开多 / 做多</button>
+              <button class="btn down" style="flex:1" id="btn-fut-short">开空 / 做空</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="row-between" style="margin-bottom:6px">
+          <div class="row">
+            ${(['positions', 'orders', 'stops', 'fills'] as const).map(t => `<button class="btn sm ${this.futLedgerTab === t ? 'active' : ''}" data-fl-tab="${t}">${{ positions: `持仓 (${st.futures.positions.length})`, orders: `挂单 (${st.futures.openOrders.length})`, stops: `条件单 (${st.futures.stopOrders.length})`, fills: '成交' }[t]}</button>`).join('')}
+          </div>
+          <div class="row">
+            <button class="btn sm danger" id="btn-fut-close-all">一键全平</button>
+            <button class="btn sm danger" id="btn-fut-cancel-all">全部撤单</button>
+          </div>
+        </div>
+        ${this._renderFutLedger(st)}
+      </div>
+    `;
+    this._bindFuturesEvents();
+    this.refreshLiveMarket();
+  }
+
+  private _renderFutLedger(st: Record<string, any>): string {
+    const f = st.futures;
+    if (this.futLedgerTab === 'positions') {
+      const list = f.positions || [];
+      if (!list.length) return '<div class="muted">暂无持仓</div>';
+      return `<div class="table-wrap"><table><tr><th>品种</th><th>方向</th><th>数量</th><th>开仓价</th><th>保证金</th><th>强平价</th><th>交割日</th><th>操作</th></tr>${list.map((p: any) => {
+        const left = p.deliveryDay - st.time.totalDaysPassed;
+        return `<tr><td>${getProductName(p.productId)}</td><td class="${p.side === 'long' ? 'red' : 'green'}">${p.side === 'long' ? '多' : '空'}</td><td>${p.contracts}kg</td><td>¥${p.entryPrice.toFixed(2)}</td><td>${fmtMoney(p.margin)}</td><td class="gold">¥${p.liqPrice.toFixed(2)}</td><td>剩 ${left} 天</td><td><button class="btn sm danger" data-close-pos="${p.id}" data-pos-prod="${p.productId}" data-pos-side="${p.side}" data-pos-qty="${p.contracts - (p.lockedContracts || 0)}">市价平仓</button></td></tr>`;
+      }).join('')}</table></div>`;
+    }
+    if (this.futLedgerTab === 'orders') {
+      const rows = f.openOrders || [];
+      if (!rows.length) return '<div class="muted">暂无挂单</div>';
+      return `<div class="table-wrap"><table><tr><th>单号</th><th>品种</th><th>方向</th><th>价</th><th>余/总</th><th>操作</th></tr>${rows.map((o: any) => `<tr><td>${esc(o.orderId)}</td><td>${getProductName(o.productId)}</td><td>${o.side}/${o.positionAction}</td><td>¥${Number(o.price).toFixed(2)}</td><td>${o.remaining}/${o.quantity}</td><td><button class="btn sm danger" data-cancel-fut="${esc(o.orderId)}">撤单</button></td></tr>`).join('')}</table></div>`;
+    }
+    if (this.futLedgerTab === 'stops') {
+      const rows = f.stopOrders || [];
+      if (!rows.length) return '<div class="muted">暂无条件单</div>';
+      return `<div class="table-wrap"><table><tr><th>单号</th><th>品种</th><th>类型</th><th>触发价</th><th>操作</th></tr>${rows.map((o: any) => `<tr><td>${esc(o.orderId)}</td><td>${getProductName(o.productId)}</td><td>${o.type}</td><td>${o.triggerSource} ¥${o.triggerPrice}</td><td><button class="btn sm danger" data-cancel-fut-stop="${esc(o.orderId)}">撤单</button></td></tr>`).join('')}</table></div>`;
+    }
+    const fills = f.fills || [];
+    if (!fills.length) return '<div class="muted">暂无成交</div>';
+    return `<div class="table-wrap"><table><tr><th>时间</th><th>品种</th><th>动作</th><th>价</th><th>量</th><th>费</th><th>OI标签</th></tr>${fills.slice(0, 20).map((x: any) => `<tr><td>${esc(x.time)}</td><td>${getProductName(x.productId)}</td><td>${x.side}/${x.action}</td><td>¥${x.price.toFixed(2)}</td><td>${x.qty}</td><td>¥${x.fee.toFixed(2)}</td><td>${esc(x.tag || '')}</td></tr>`).join('')}</table></div>`;
+  }
+
+  private _bindFuturesEvents(): void {
+    (document.getElementById('fut-prod-sel') as HTMLSelectElement).onchange = e => {
+      this.futProductId = (e.target as HTMLSelectElement).value; this._pushSubscription(); this.render();
+    };
+    (document.getElementById('fut-lv-sel') as HTMLSelectElement).onchange = e => {
+      this.futLevels = Number((e.target as HTMLSelectElement).value); this._pushSubscription();
+    };
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-iv]').forEach(b => b.onclick = () => { this.futKlineInterval = b.dataset.futIv as any; this._pushSubscription(); this.render(); });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-ot]').forEach(b => b.onclick = () => { this.futOrderType = b.dataset.futOt as any; this.render(); });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-fl-tab]').forEach(b => b.onclick = () => { this.futLedgerTab = b.dataset.flTab as any; this.render(); });
+    const lotsEl = document.getElementById('fut-lots') as HTMLInputElement;
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-fl]').forEach(b => b.onclick = () => { lotsEl.value = b.dataset.fl!; });
+    const send = (side: 'buy' | 'sell') => {
+      const payload: Record<string, any> = {
+        productId: this.futProductId, side, type: this.futOrderType, positionAction: 'open',
+        qty: Math.max(1, Number(lotsEl.value || 1)) * 100,
+        marginRate: Number((document.getElementById('fut-margin') as HTMLSelectElement).value),
+        deliveryDays: Number((document.getElementById('fut-days') as HTMLSelectElement).value)
+      };
+      const pEl = document.getElementById('fut-price') as HTMLInputElement | null;
+      if (pEl) payload.price = Number(pEl.value);
+      const tEl = document.getElementById('fut-trigger') as HTMLInputElement | null;
+      if (tEl) {
+        payload.triggerPrice = Number(tEl.value);
+        payload.triggerSource = (document.getElementById('fut-trig-src') as HTMLSelectElement)?.value || 'mark';
+        payload.triggerDirection = side === 'buy' ? 'gte' : 'lte';
+        payload.limitPrice = pEl ? Number(pEl.value) : undefined;
+      }
+      this.net.action('fut_order', payload).catch(() => {});
+    };
+    document.getElementById('btn-fut-long')!.onclick = () => send('buy');
+    document.getElementById('btn-fut-short')!.onclick = () => send('sell');
+    document.getElementById('btn-fut-close-all')!.onclick = () => this.net.action('fut_close_all').catch(() => {});
+    document.getElementById('btn-fut-cancel-all')!.onclick = () => this.net.action('fut_cancel_all').catch(() => {});
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-close-pos]').forEach(b => b.onclick = () => {
+      this.net.action('fut_order', {
+        productId: b.dataset.posProd, side: b.dataset.posSide === 'long' ? 'sell' : 'buy',
+        type: 'MARKET', positionAction: 'close', targetPositionId: b.dataset.closePos,
+        qty: Number(b.dataset.posQty || 0)
+      }).catch(() => {});
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-cancel-fut]').forEach(b => b.onclick = () => this.net.action('fut_cancel', { orderId: b.dataset.cancelFut }).catch(() => {}));
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-cancel-fut-stop]').forEach(b => b.onclick = () => this.net.action('fut_cancel', { orderId: b.dataset.cancelFutStop, isStop: true }).catch(() => {}));
+  }
+
+  // ==================== TAB 4: DIRECT ORDERS ====================
+  private _renderOrdersTab(st: Record<string, any>): void {
+    const today = st.time.totalDaysPassed;
+    this.bodyEl.innerHTML = `
+      <div class="card-grid">${(st.orders || []).map((o: any) => {
+        const stock = (st.warehouse.items || []).filter((x: WarehouseItem) => x.cropId === o.productId).reduce((s: number, x: WarehouseItem) => s + Math.max(0, x.quantity - (x.reservedForContract || 0)), 0);
+        return `<div class="card">
+          <div class="card-title"><span>${getProductIcon(o.productId)} ${getProductName(o.productId)}</span><span class="gold">${fmtMoney(o.rewardCash)}</span></div>
+          <div class="card-sub">客户：${esc(o.client)}</div>
+          <div>数量：<b>${o.quantity}kg</b> · 最低品质：<b class="blue">${esc(o.minQuality)}</b></div>
+          <div class="card-sub">当前库存：${stock}kg · 剩余期限：<b>${Math.max(0, o.deadlineDay - today)} 天</b></div>
+          <button class="btn primary sm" data-deliver="${esc(o.id)}">立即交付 (+180 XP)</button>
+        </div>`;
+      }).join('')}</div>
+    `;
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-deliver]').forEach(b => b.onclick = () => this.net.action('deliver_order', { orderId: b.dataset.deliver }).catch(() => {}));
+  }
+
+  // ==================== TAB 5: WAREHOUSE ====================
+  private _renderWarehouseTab(st: Record<string, any>): void {
+    const w = st.warehouse;
+    const totalW = (w.items || []).reduce((s: number, it: WarehouseItem) => s + it.quantity * getItemUnitWeight(it.cropId), 0);
+    const hasCold = st.upgrades.some((u: any) => u.id === 'cold_storage' && u.unlocked);
+    const fee = Math.ceil((totalW / 100) * 3);
+    this.bodyEl.innerHTML = `
+      <div class="kpi-row">
+        <div class="kpi-card"><small>总载重</small><strong>${totalW.toFixed(1)} / ${w.maxWeight.toLocaleString()} kg</strong></div>
+        <div class="kpi-card"><small>槽位占用</small><strong>${w.items.length} / ${w.maxSlots} 格</strong></div>
+        <div class="kpi-card"><small>每日仓储费</small><strong class="gold">¥${fee}/天</strong></div>
+        <div class="kpi-card"><small>保鲜冷库</small><strong class="${hasCold ? 'green' : 'muted'}">${hasCold ? '❄️ 已启用 (-75%衰变)' : '未建造'}</strong></div>
+      </div>
+      <div class="card-grid">
+        ${(w.items || []).map((it: WarehouseItem) => `<div class="card">
+          <div class="card-title"><span>${getProductIcon(it.cropId)} ${getProductName(it.cropId)}</span><b>${it.quantity}${getMarketUnit(it.cropId)}</b></div>
+          <div class="card-sub">品质：<b>${esc(it.qualityGrade)}</b> (${it.qualityScore}) · 预留 ${it.reservedForContract || 0}</div>
+          <div class="row">
+            <button class="btn sm" data-wh-3d="${it.cropId}">🔍 3D模型</button>
+            <button class="btn sm primary" data-wh-trade="${it.cropId}">去交易</button>
+          </div>
+        </div>`).join('')}
+      </div>
+    `;
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-wh-3d]').forEach(b => b.onclick = () => this.openModelInspector(b.dataset.wh3d!));
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-wh-trade]').forEach(b => b.onclick = () => {
+      const id = b.dataset.whTrade!;
+      this.spotCategory = CROPS_CONFIG[id] ? 'agri' : PROCESSED_GOODS_CONFIG[id] ? 'processed' : isSeedItem(id) ? 'seeds' : isToolItem(id) ? 'tools' : 'agri';
+      this.spotProductId = id;
+      this.switchTab('tab-market');
+    });
+  }
+
+  // ==================== TAB 6: WORKSHOP ====================
+  private _renderWorkshopTab(st: Record<string, any>): void {
+    const ws = st.workshop;
+    this.bodyEl.innerHTML = `
+      <div class="kpi-row">
+        <div class="kpi-card"><small>加工厂等级</small><strong class="gold">Lv.${ws.level}</strong></div>
+        <div class="kpi-card"><small>运行产线</small><strong>${ws.runningLines.length} / ${ws.maxSlots}</strong></div>
+        <div class="kpi-card"><small>单批上限</small><strong>×${ws.batchSize}</strong></div>
+        <div class="kpi-card"><small>速度 / 产率</small><strong>${ws.speedMultiplier}x / ${Math.round(ws.efficiency * 100)}%</strong></div>
+      </div>
+      ${ws.runningLines.length ? `<div class="panel"><strong>运行中产线</strong>${ws.runningLines.map((l: any) => `<div class="row-between" style="margin-top:4px"><span>${getProductIcon(l.targetItemId)} ${getProductName(l.targetItemId)} ×${l.batchCount} (产出 ${l.outputYield}kg)</span><b class="gold">${l.remainingDays === 0 ? '⚠️ 仓库满等待入库' : `剩 ${l.remainingDays} 天`}</b></div>`).join('')}</div>` : ''}
+      <div class="card-grid">
+        ${Object.values(PROCESSED_GOODS_CONFIG).map(r => {
+          const inputs = Object.entries(r.input).map(([k, q]) => {
+            const have = (st.warehouse.items || []).filter((x: WarehouseItem) => x.cropId === k).reduce((s: number, x: WarehouseItem) => s + Math.max(0, x.quantity - (x.reservedForContract || 0)), 0);
+            return `${getProductName(k)} ${q}kg (<b class="${have >= q ? 'green' : 'red'}">${have}</b>)`;
+          }).join(' + ');
+          return `<div class="card">
+            <div class="card-title"><span>${r.icon} ${r.name}</span><span class="gold">¥${r.basePrice}/kg</span></div>
+            <div class="card-sub">配方：${inputs}</div>
+            <div class="card-sub">周期 ${r.processDays}天 · 产出 ${r.outputYield}kg/批</div>
+            <div class="row">
+              <input type="number" min="1" max="${ws.batchSize}" value="1" id="ws-q-${r.id}" style="width:62px"/>
+              <button class="btn sm primary" data-proc="${r.id}">开工</button>
+              <button class="btn sm" data-proc-3d="${r.id}">🔍 3D</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    `;
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-proc]').forEach(b => b.onclick = () => {
+      const id = b.dataset.proc!;
+      const q = Number((document.getElementById(`ws-q-${id}`) as HTMLInputElement)?.value || 1);
+      this.net.action('process_start', { recipeId: id, batchCount: q }).catch(() => {});
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-proc-3d]').forEach(b => b.onclick = () => this.openModelInspector(b.dataset.proc3d!));
+  }
+
+  // ==================== TAB 7: EXPANSION & WORKERS ====================
+  private _renderExpansionTab(st: Record<string, any>): void {
+    const items = (st.upgrades || []).filter((u: any) => u.category === this.expansionSubTab);
+    this.bodyEl.innerHTML = `
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn sm ${this.expansionSubTab === 'land' ? 'active' : ''}" data-ex="land">🌾 农田扩建 (14)</button>
+        <button class="btn sm ${this.expansionSubTab === 'warehouse' ? 'active' : ''}" data-ex="warehouse">🏚 仓储与冷库 (11)</button>
+        <button class="btn sm ${this.expansionSubTab === 'automation' ? 'active' : ''}" data-ex="automation">🤖 自动化与设施 (23)</button>
+      </div>
+      <div class="card-grid">
+        ${items.map((u: any) => {
+          const wKey = u.workerType === 'planter' ? `planter_${u.planterIndex}` : u.workerType === 'harvester' ? `harvester_${u.harvesterIndex}` : u.workerType || null;
+          const wCfg = wKey ? st.workerUpgrades?.[wKey] : null;
+          return `<div class="card">
+            <div class="card-title"><span>${esc(u.name)}</span><span class="${u.unlocked ? 'green' : 'gold'}">${u.unlocked ? '已解锁' : fmtMoney(u.cost)}</span></div>
+            ${!u.unlocked
+              ? `<button class="btn sm primary" data-buy-up="${esc(u.id)}">购买解锁</button>`
+              : wKey && wCfg
+                ? `<div class="row"><span class="badge">Lv.${wCfg.level}/5</span>${wCfg.level < 5 ? `<button class="btn sm accent" data-up-w="${wKey}">升级 (${fmtMoney(wCfg.level * 2500)})</button>` : ''}${u.workerType === 'planter' || u.workerType === 'harvester' ? `<button class="btn sm" data-cfg-w="${wKey}">配置策略</button>` : ''}</div>`
+                : '<span class="muted">已生效</span>'}
+          </div>`;
+        }).join('')}
+      </div>
+    `;
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-ex]').forEach(b => b.onclick = () => { this.expansionSubTab = b.dataset.ex as any; this.render(); });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-buy-up]').forEach(b => b.onclick = () => this.net.action('buy_upgrade', { upgradeId: b.dataset.buyUp }).catch(() => {}));
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-up-w]').forEach(b => b.onclick = () => this.net.action('upgrade_worker', { workerKey: b.dataset.upW }).catch(() => {}));
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-cfg-w]').forEach(b => b.onclick = () => this.openWorkerConfigModal(b.dataset.cfgW!));
+  }
+
+  // ==================== TAB 8: FINANCE, CLOUD SAVE & ADMIN ====================
+  private _renderFinanceTab(st: Record<string, any>): void {
+    const fin = st.finance;
+    this.bodyEl.innerHTML = `
+      <div class="kpi-row">
+        <div class="kpi-card"><small>累计营收</small><strong class="green">${fmtMoney(fin.totalRevenue)}</strong></div>
+        <div class="kpi-card"><small>累计支出</small><strong class="red">${fmtMoney(fin.totalExpense)}</strong></div>
+        <div class="kpi-card"><small>净利润</small><strong class="gold">${fmtMoney(fin.totalRevenue - fin.totalExpense)}</strong></div>
+        <div class="kpi-card"><small>昨日仓储费</small><strong>${fmtMoney(fin.yesterdayStorageCost)}</strong></div>
+      </div>
+      <div class="panel">
+        <div class="row-between">
+          <div><strong>☁️ 云端存档 (Cloudflare Durable Object SQLite)</strong><div class="card-sub">当前 Farm ID: <code class="gold">${esc(this.net.farmId)}</code> · 流量节省估算 ~92%+</div></div>
+          <div class="row">
+            <input id="inp-farm-id" value="${esc(this.net.farmId)}" style="width:160px"/>
+            <button class="btn sm" id="btn-switch-farm">切换云农场</button>
+            <button class="btn sm primary" id="btn-export-save">导出 JSON</button>
+            <label class="btn sm" style="cursor:pointer">导入 JSON<input id="inp-import-save" type="file" accept=".json" style="display:none"/></label>
+            <button class="btn sm danger" id="btn-reset-save">重置存档</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <strong>🔐 管理员调试台</strong>
+        ${!this.adminUnlocked
+          ? `<div class="row" style="margin-top:6px"><input id="inp-admin-pw" type="password" placeholder="输入管理密码"/><button class="btn sm accent" id="btn-admin-unlock">解锁</button></div>`
+          : `<div class="row" style="margin-top:6px">
+              <button class="btn sm accent" data-adm="cash">+¥100,000</button>
+              <button class="btn sm primary" data-adm="items">全农资+50</button>
+              <button class="btn sm" data-adm="mature">一键催熟</button>
+              <button class="btn sm danger" data-adm="spoil">灾情测试</button>
+              <button class="btn sm" id="btn-admin-lock">锁定</button>
+            </div>`}
+      </div>
+      <div class="panel"><strong>📜 最近操作日志</strong><div style="max-height:200px;overflow-y:auto;margin-top:6px;font-size:11px">${(st.logs || []).slice(0, 30).map((l: any) => `<div><span class="muted">[${esc(l.time)}]</span> ${esc(l.text)}</div>`).join('')}</div></div>
+    `;
+    document.getElementById('btn-switch-farm')!.onclick = () => {
+      try {
+        this.net.switchFarm((document.getElementById('inp-farm-id') as HTMLInputElement).value);
+      } catch (e: any) { alert(e.message); }
+    };
+    document.getElementById('btn-export-save')!.onclick = async () => {
+      const data = await this.net.query('export_save');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `nymy-3d-save-${Date.now()}.json`;
+      a.click();
+    };
+    (document.getElementById('inp-import-save') as HTMLInputElement).onchange = async e => {
+      const f = (e.target as HTMLInputElement).files?.[0];
+      if (!f) return;
+      const obj = JSON.parse(await f.text());
+      await this.net.action('import_save', { state: obj });
+    };
+    document.getElementById('btn-reset-save')!.onclick = () => {
+      if (confirm('确定重置当前云端存档吗？')) this.net.action('reset_game').catch(() => {});
+    };
+    document.getElementById('btn-admin-unlock')?.addEventListener('click', async () => {
+      const pw = (document.getElementById('inp-admin-pw') as HTMLInputElement).value;
+      try {
+        await this.net.action('admin', { password: pw, op: 'unlock' });
+        this.adminUnlocked = true; this.adminPass = pw; this.render();
+      } catch {}
+    });
+    document.getElementById('btn-admin-lock')?.addEventListener('click', () => { this.adminUnlocked = false; this.adminPass = ''; this.render(); });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm]').forEach(b => b.onclick = () => this.net.action('admin', { password: this.adminPass, op: b.dataset.adm }).catch(() => {}));
+  }
+
+  // ==================== MODALS ====================
+  closeModal(): void {
+    this.modalRoot.classList.add('hidden');
+    this.modalRoot.innerHTML = '';
+    this.modelInspector.dispose();
+  }
+
+  private _showModal(html: string, narrow = false): void {
+    this.modalRoot.innerHTML = `<div class="modal-box ${narrow ? 'narrow' : ''}">${html}</div>`;
+    this.modalRoot.classList.remove('hidden');
+    this.modalRoot.querySelector('[data-close-modal]')?.addEventListener('click', () => this.closeModal());
+  }
+
+  openModelInspector(itemId: string): void {
+    const url = modelLoader.resolveItemUrl(itemId);
+    if (!url) return;
+    const name = getProductName(itemId);
+    this._showModal(`
+      <div class="row-between" style="margin-bottom:8px">
+        <strong>🔍 3D GLB 模型检视：${getProductIcon(itemId)} ${esc(name)}</strong>
+        <button class="btn sm" data-close-modal>关闭</button>
+      </div>
+      <canvas id="modal-3d-canvas" class="model-preview-canvas"></canvas>
+      <div class="card-sub" style="margin-top:6px">拖拽旋转模型 · 文件：<code>${esc(url)}</code></div>
+    `, true);
+    const canvas = document.getElementById('modal-3d-canvas') as HTMLCanvasElement;
+    this.modelInspector.showOnCanvas(canvas, url);
+  }
+
+  openPlotModal(plotId: number): void {
+    const st = this.getState();
+    const p: PlotState | undefined = st?.plots?.[plotId];
+    if (!p) return;
+    const crop = p.crop ? CROPS_CONFIG[p.crop.cropId] : null;
+    this._showModal(`
+      <div class="row-between" style="margin-bottom:8px">
+        <strong>地块 #${plotId + 1} ${p.unlocked ? (crop ? `· ${crop.icon} ${crop.name}` : '· 空置良田') : '· 未解锁'}</strong>
+        <button class="btn sm" data-close-modal>关闭</button>
+      </div>
+      ${!p.unlocked
+        ? `<div class="muted" style="margin-bottom:10px">请在「扩建 → 农田扩建」解锁更多良田。</div><button class="btn primary" id="pm-expand">打开扩建</button>`
+        : `<div class="kpi-row">
+            <div class="kpi-card"><small>土壤水分</small><strong>${p.soilWater}%</strong></div>
+            <div class="kpi-card"><small>土壤肥力</small><strong>${p.soilFertility}%</strong></div>
+            <div class="kpi-card"><small>杂草 / 虫害</small><strong>${p.weeds} / ${p.pests}</strong></div>
+            <div class="kpi-card"><small>生长 / 护理分</small><strong>${p.crop ? `${Math.round(p.crop.growth)}% / ${p.crop.careScore}` : '空地'}</strong></div>
+          </div>
+          <div class="row">
+            ${!p.crop ? `<button class="btn primary" id="pm-plant">🌱 选择播种</button>` : ''}
+            ${p.crop?.stage === 'mature' ? `<button class="btn accent" id="pm-harvest">🧺 立即收获</button>` : ''}
+            <button class="btn" id="pm-water">💧 灌溉 (+40%)</button>
+            <button class="btn" id="pm-fert">🧪 追肥 (+35)</button>
+            <button class="btn" id="pm-weed">🌿 除草</button>
+            <button class="btn" id="pm-pest">🧴 除虫</button>
+            ${crop ? `<button class="btn" id="pm-3d">🔍 3D查看</button>` : ''}
+          </div>`
+      }
+    `);
+    document.getElementById('pm-expand')?.addEventListener('click', () => { this.closeModal(); this.expansionSubTab = 'land'; this.open('tab-expansion'); });
+    document.getElementById('pm-plant')?.addEventListener('click', () => this.openSeedPicker('plot', plotId));
+    document.getElementById('pm-harvest')?.addEventListener('click', () => { this.net.action('harvest', { plotId }); this.closeModal(); });
+    document.getElementById('pm-water')?.addEventListener('click', () => { this.net.action('water', { plotId }); this.closeModal(); });
+    document.getElementById('pm-fert')?.addEventListener('click', () => { this.net.action('fertilize', { plotId }); this.closeModal(); });
+    document.getElementById('pm-weed')?.addEventListener('click', () => { this.net.action('weed', { plotId }); this.closeModal(); });
+    document.getElementById('pm-pest')?.addEventListener('click', () => { this.net.action('pest', { plotId }); this.closeModal(); });
+    document.getElementById('pm-3d')?.addEventListener('click', () => crop && this.openModelInspector(crop.id));
+  }
+
+  openSeedPicker(mode: 'plot' | 'batch' | 'hotbar', target = 0): void {
+    const st = this.getState();
+    const season = st ? SEASONS[st.time.seasonIndex] : '春';
+    this._showModal(`
+      <div class="row-between" style="margin-bottom:8px">
+        <strong>🌱 ${mode === 'batch' ? '当前分区批量播种' : mode === 'hotbar' ? `分配快捷栏 #${target + 1}` : `地块 #${target + 1} 选择种子`}</strong>
+        <button class="btn sm" data-close-modal>关闭</button>
+      </div>
+      <div class="card-grid">${Object.values(CROPS_CONFIG).map(c => {
+        const cnt = (st?.warehouse?.items || []).filter((x: WarehouseItem) => x.cropId === `seed_${c.id}`).reduce((s: number, x: WarehouseItem) => s + x.quantity, 0);
+        const inSeason = c.suitableSeasons.includes(season as any);
+        return `<div class="card"><div class="card-title"><span>${c.icon} ${c.name}</span><span class="${cnt > 0 ? 'green' : 'muted'}">×${cnt}</span></div><div class="card-sub">${inSeason ? '✅ 当季适宜' : '⚠️ 反季节'} · 周期${Math.round(100 / c.baseGrowthRate)}天</div><button class="btn sm primary" data-pick-seed="${c.id}">选择</button></div>`;
+      }).join('')}</div>
+    `);
+    this.modalRoot.querySelectorAll<HTMLElement>('[data-pick-seed]').forEach(b => b.onclick = () => {
+      const cid = b.dataset.pickSeed!;
+      if (mode === 'plot') this.net.action('plant', { plotId: target, cropId: cid });
+      else if (mode === 'batch') this.net.action('batch_plant', { page: this.getZone(), cropId: cid });
+      else this.onHotbarAssign?.(target, cid);
+      this.closeModal();
+    });
+  }
+
+  openWorkerConfigModal(workerKey: string): void {
+    const st = this.getState();
+    const cfg = st?.workerUpgrades?.[workerKey] || {};
+    const isPlanter = workerKey.startsWith('planter');
+    this._showModal(`
+      <div class="row-between" style="margin-bottom:8px"><strong>⚙️ 配置工人：${esc(workerKey)}</strong><button class="btn sm" data-close-modal>关闭</button></div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        ${isPlanter ? `<label class="row-between"><span>负责作物</span><select id="wc-crop">${Object.values(CROPS_CONFIG).map(c => `<option value="${c.id}" ${cfg.assignedCrop === c.id ? 'selected' : ''}>${c.icon} ${c.name}</option>`).join('')}</select></label>` : ''}
+        <label class="row-between"><span>负责行区 (48格/页)</span><select id="wc-rows">
+          <option value="all" ${cfg.assignedRows === 'all' ? 'selected' : ''}>全部行 (1-12)</option>
+          <option value="row_1_3" ${cfg.assignedRows === 'row_1_3' ? 'selected' : ''}>1-3 行</option>
+          <option value="row_4_6" ${cfg.assignedRows === 'row_4_6' ? 'selected' : ''}>4-6 行</option>
+          <option value="row_7_9" ${cfg.assignedRows === 'row_7_9' ? 'selected' : ''}>7-9 行</option>
+          <option value="row_10_12" ${cfg.assignedRows === 'row_10_12' ? 'selected' : ''}>10-12 行</option>
+        </select></label>
+        <button class="btn primary" id="wc-save">保存配置</button>
+      </div>
+    `, true);
+    document.getElementById('wc-save')!.onclick = () => {
+      const assignedCrop = isPlanter ? (document.getElementById('wc-crop') as HTMLSelectElement).value : undefined;
+      const assignedRows = (document.getElementById('wc-rows') as HTMLSelectElement).value;
+      this.net.action('config_worker', { workerKey, assignedCrop, assignedRows }).catch(() => {});
+      this.closeModal();
+    };
+  }
+
+  openPendingContractsModal(): void {
+    const st = this.getState();
+    const list = st?.futures?.positions || [];
+    this._showModal(`
+      <div class="row-between" style="margin-bottom:8px"><strong>📑 待交割期货持仓 (${list.length})</strong><button class="btn sm" data-close-modal>关闭</button></div>
+      ${list.length ? `<div class="table-wrap"><table><tr><th>品种</th><th>方向</th><th>数量</th><th>开仓价</th><th>强平价</th><th>交割倒计时</th></tr>${list.map((p: any) => `<tr><td>${getProductName(p.productId)}</td><td>${p.side === 'long' ? '多' : '空'}</td><td>${p.contracts}kg</td><td>¥${p.entryPrice.toFixed(2)}</td><td>¥${p.liqPrice.toFixed(2)}</td><td>${p.deliveryDay - (st?.time?.totalDaysPassed ?? 1)} 天</td></tr>`).join('')}</table></div>` : '<div class="muted">当前无待交割持仓</div>'}
+    `);
+  }
+
+  async openNewsModal(): Promise<void> {
+    this._showModal('<div class="muted">加载全部日报与日志...</div>');
+    const data = await this.net.query('logs_news').catch(() => ({ logs: [], news: [] }));
+    this._showModal(`
+      <div class="row-between" style="margin-bottom:8px"><strong>📰 市场快讯与经营日志</strong><button class="btn sm" data-close-modal>关闭</button></div>
+      <div class="trade-layout" style="grid-template-columns:1fr 1fr">
+        <div class="panel" style="max-height:55vh;overflow-y:auto"><strong>市场快讯 (${data.news.length})</strong>${data.news.map((n: any) => `<div style="margin-top:6px"><small class="muted">[${esc(n.time)}]</small> <b class="gold">${esc(n.title)}</b><div class="card-sub">${esc(n.text)}</div></div>`).join('')}</div>
+        <div class="panel" style="max-height:55vh;overflow-y:auto"><strong>经营日志 (${data.logs.length})</strong>${data.logs.map((l: any) => `<div style="margin-top:4px;font-size:11px"><span class="muted">[${esc(l.time)}]</span> ${esc(l.text)}</div>`).join('')}</div>
+      </div>
+    `);
+  }
+
+  async openEcologyModal(): Promise<void> {
+    const load = async () => {
+      const data = await this.net.query('ecology', { filter: this.ecoFilter, search: this.ecoSearch, sort: this.ecoSort, page: this.ecoPage, pageSize: 24 });
+      const totalPages = Math.max(1, Math.ceil(data.total / 24));
+      this._showModal(`
+        <div class="row-between" style="margin-bottom:8px"><strong>👥 160 位实时市场生态（按需查询，零后台推流负担）</strong><button class="btn sm" data-close-modal>关闭</button></div>
+        <div class="kpi-row">
+          <div class="kpi-card"><small>活跃交易者</small><strong class="green">${data.summary.active}</strong></div>
+          <div class="kpi-card"><small>破产淘汰</small><strong class="red">${data.summary.bankrupt}</strong></div>
+          <div class="kpi-card"><small>累计爆仓</small><strong class="gold">${data.summary.liquidations}</strong></div>
+          <div class="kpi-card"><small>累计交割</small><strong>${data.summary.deliveries}</strong></div>
+          <div class="kpi-card"><small>生态总现金</small><strong>${fmtMoney(data.summary.totalCash)}</strong></div>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <input id="eco-search" placeholder="搜索姓名/区域..." value="${esc(this.ecoSearch)}"/>
+          <select id="eco-sort">
+            <option value="equity" ${this.ecoSort === 'equity' ? 'selected' : ''}>净资产</option>
+            <option value="pnl" ${this.ecoSort === 'pnl' ? 'selected' : ''}>盈亏</option>
+            <option value="liq" ${this.ecoSort === 'liq' ? 'selected' : ''}>爆仓次数</option>
+            <option value="delivery" ${this.ecoSort === 'delivery' ? 'selected' : ''}>交割次数</option>
+          </select>
+          ${['all', 'arbitrageur', 'farmer', 'merchant', 'fund', 'retail', 'bankrupt'].map(f => `<button class="btn sm ${this.ecoFilter === f ? 'active' : ''}" data-eco-f="${f}">${{ all: '全部', arbitrageur: '⚖️套利(40)', farmer: '农户', merchant: '粮商', fund: '基金', retail: '散户', bankrupt: '破产' }[f]}</button>`).join('')}
+        </div>
+        <div class="table-wrap"><table><tr><th>名称</th><th>角色</th><th>市场</th><th>现金</th><th>净权益</th><th>盈亏</th><th>爆仓/交割</th><th>动态</th></tr>
+          ${data.items.map((a: any) => `<tr><td>${esc(a.name)}</td><td>${a.type}</td><td>${a.homeMarket}</td><td>${fmtMoney(a.cash)}</td><td>${fmtMoney(a.equity)}</td><td class="${a.pnl >= 0 ? 'red' : 'green'}">${fmtMoney(a.pnl)}</td><td>${a.liquidationCount}/${a.deliveryCount}</td><td class="muted">${esc(a.lastAction)}</td></tr>`).join('')}
+        </table></div>
+        <div class="row-between" style="margin-top:8px"><span class="muted">共 ${data.total} 位 · 第 ${this.ecoPage + 1}/${totalPages} 页</span><div class="row"><button class="btn sm" id="eco-prev">上一页</button><button class="btn sm" id="eco-next">下一页</button></div></div>
+      `);
+      document.getElementById('eco-search')!.addEventListener('change', e => { this.ecoSearch = (e.target as HTMLInputElement).value; this.ecoPage = 0; load(); });
+      document.getElementById('eco-sort')!.addEventListener('change', e => { this.ecoSort = (e.target as HTMLSelectElement).value; load(); });
+      this.modalRoot.querySelectorAll<HTMLElement>('[data-eco-f]').forEach(b => b.onclick = () => { this.ecoFilter = b.dataset.ecoF!; this.ecoPage = 0; load(); });
+      document.getElementById('eco-prev')!.onclick = () => { if (this.ecoPage > 0) { this.ecoPage--; load(); } };
+      document.getElementById('eco-next')!.onclick = () => { if (this.ecoPage < totalPages - 1) { this.ecoPage++; load(); } };
+    };
+    load();
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "nymy-3d-cloud",
+  "version": "6.0.0",
+  "private": true,
+  "type": "module",
+  "description": "农业模拟 PRO 3D 云端版 — First-Person 3D Farming & CLOB Trading Simulator on Cloudflare Workers + Durable Objects",
+  "scripts": {
+    "generate:glbs": "node scripts/generate-glbs.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "build:worker": "node scripts/build-worker.mjs",
+    "build:all": "npm run build && npm run build:worker",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
+    "test": "node tests/matching-engine.test.js && node tests/game-core-sync.test.mjs",
+    "validate:glbs": "node scripts/validate-glbs.mjs"
+  },
+  "dependencies": {
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/node": "^22.10.0",
+    "@types/three": "^0.188.0",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.6"
+  }
+}
