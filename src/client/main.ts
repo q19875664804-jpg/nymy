@@ -327,7 +327,8 @@ class GameApp {
     }
     const saved = this.lastTelemetry?.savedEstPct ?? 95;
     const bps = this.net.avgBytesPerSec;
-    el.textContent = `☁️ Δ-Sync r${this.lastTelemetry?.rev ?? 1} · ${bps}B/s · 省${saved}%`;
+    const rate = bps >= 1024 ? `${(bps / 1024).toFixed(1)}KB/s` : `${bps}B/s`;
+    el.textContent = `☁️ Δ-Sync r${this.lastTelemetry?.rev ?? 1} · ${rate} · 省${saved}%`;
   }
 
   private _showToast(n: ToastNotice): void {
