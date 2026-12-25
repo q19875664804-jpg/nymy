@@ -219,12 +219,20 @@
                         <div id="market-reject-reason-box" class="alert-box">📊 定价因子诊断：供需均衡波动。</div>
                     </div>
 
-                    <!-- 右栏：深度盘口 + 市价/限价下单台 -->
+                    <!-- 右栏：深度盘口 + 真实交易所下单台 -->
                     <div class="terminal-col-right">
                         <div class="orderbook-panel">
                             <div class="orderbook-header-row">
-                                <span class="orderbook-title">📊 实时买卖十档盘口（点击卖/买价填入限价）</span>
+                                <span class="orderbook-title">📊 实时十档 CLOB 盘口（点击价格填入委托）</span>
                                 <span class="badge mono-num">总卖 <span id="spot-ask-qty">0</span> / 总买 <span id="spot-bid-qty">0</span></span>
+                            </div>
+                            <div class="exchange-meta-strip mono-num">
+                                <span id="spot-limit-band">涨跌停 ¥0.00 ~ ¥0.00</span>
+                                <span>费率 M 0.05% / T 0.10%</span>
+                            </div>
+                            <div id="spot-ob-imbalance" class="ob-imbalance-bar" title="买卖五档失衡比率（红买 / 绿卖）">
+                                <div class="ob-imb-buy" style="width:50%"></div>
+                                <div class="ob-imb-sell" style="width:50%"></div>
                             </div>
                             <div class="orderbook-cols">
                                 <div class="orderbook-side asks">
@@ -249,11 +257,17 @@
 
                         <div class="trade-box">
                             <div class="trade-box-header">
-                                <h3>⚡ 现货市价 / 限价交易台</h3>
+                                <h3>⚡ 现货真实撮合交易台</h3>
                                 <div class="trade-stock-pills mono-num">
                                     <span>可售库存 <b id="trade-warehouse-avail">0 kg</b></span>
                                     <span>剩余仓容 <b id="trade-warehouse-free-cap">0 kg</b></span>
                                 </div>
+                            </div>
+
+                            <div class="order-type-tabs" role="tablist">
+                                <button type="button" class="order-type-btn active" data-spot-otype="market">市价单 (IOC)</button>
+                                <button type="button" class="order-type-btn" data-spot-otype="limit">限价单 (CLOB)</button>
+                                <button type="button" class="order-type-btn" data-spot-otype="stop">条件止盈止损</button>
                             </div>
 
                             <div id="spot-quick-qty-bar" class="quick-qty-bar">
@@ -266,33 +280,93 @@
                                 <button type="button" class="qty-chip" data-mode="max-sell">全仓卖</button>
                             </div>
 
-                            <div class="market-order-dual">
-                                <div class="order-action-group">
-                                    <input id="trade-buy-amount" type="number" min="1" step="1" class="form-control" placeholder="买入数量">
-                                    <button id="btn-trade-buy" type="button" class="btn btn-buy-red">市价买入</button>
+                            <!-- 市价单面板 -->
+                            <div id="spot-panel-market">
+                                <div class="market-order-dual">
+                                    <div class="order-action-group">
+                                        <input id="trade-buy-amount" type="number" min="1" step="1" class="form-control" placeholder="买入数量">
+                                        <button id="btn-trade-buy" type="button" class="btn btn-buy-red">市价买入</button>
+                                    </div>
+                                    <div class="order-action-group">
+                                        <input id="trade-sell-amount" type="number" min="1" step="1" class="form-control" placeholder="卖出数量">
+                                        <button id="btn-trade-sell" type="button" class="btn btn-sell-green">市价卖出</button>
+                                    </div>
                                 </div>
-                                <div class="order-action-group">
-                                    <input id="trade-sell-amount" type="number" min="1" step="1" class="form-control" placeholder="卖出数量">
-                                    <button id="btn-trade-sell" type="button" class="btn btn-sell-green">市价卖出</button>
+                            </div>
+
+                            <!-- 限价单面板 (支持 GTC / IOC / FOK / POST_ONLY) -->
+                            <div id="spot-panel-limit" class="hidden">
+                                <div class="limit-grid-3">
+                                    <label class="future-field">
+                                        <span>委托单价 (¥)</span>
+                                        <input id="limit-order-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="委托单价">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>委托数量</span>
+                                        <input id="limit-order-qty" type="number" min="1" step="1" class="form-control" placeholder="委托数量">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>有效期 (TIF)</span>
+                                        <select id="spot-tif-select" class="form-control">
+                                            <option value="GTC" selected>GTC 永久有效</option>
+                                            <option value="IOC">IOC 即成剩撤</option>
+                                            <option value="FOK">FOK 全成或撤</option>
+                                            <option value="POST_ONLY">只做 Maker</option>
+                                        </select>
+                                    </label>
+                                </div>
+                                <div class="future-action-dual" style="margin-top:6px;">
+                                    <button id="btn-limit-buy" type="button" class="btn btn-buy-red">限价买入</button>
+                                    <button id="btn-limit-sell" type="button" class="btn btn-sell-green">限价卖出</button>
+                                </div>
+                            </div>
+
+                            <!-- 条件止盈止损单面板 -->
+                            <div id="spot-panel-stop" class="hidden">
+                                <div class="limit-grid-2">
+                                    <label class="future-field">
+                                        <span>触发条件</span>
+                                        <select id="spot-stop-dir" class="form-control">
+                                            <option value="lte" selected>最新价 ≤ 触发价</option>
+                                            <option value="gte">最新价 ≥ 触发价</option>
+                                        </select>
+                                    </label>
+                                    <label class="future-field">
+                                        <span>触发价 (¥)</span>
+                                        <input id="spot-stop-trigger" type="number" min="0.01" step="0.01" class="form-control" placeholder="触发价">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>委托限价 (留空为市价)</span>
+                                        <input id="spot-stop-limit-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="可选限价">
+                                    </label>
+                                    <label class="future-field">
+                                        <span>委托数量</span>
+                                        <input id="spot-stop-qty" type="number" min="1" step="1" class="form-control" placeholder="数量">
+                                    </label>
+                                </div>
+                                <div class="future-action-dual" style="margin-top:6px;">
+                                    <button id="btn-stop-buy" type="button" class="btn btn-buy-red">挂条件买单</button>
+                                    <button id="btn-stop-sell" type="button" class="btn btn-sell-green">挂条件卖单</button>
                                 </div>
                             </div>
 
                             <div id="spot-trade-estimate" class="trade-estimate-bar">
-                                💡 输入买入/卖出数量或点击上方快捷仓位按钮，即可实时测算盘口吃单均价、滑点与运费
+                                💡 输入数量测算真实订单簿吃单均价、档位滑点、交易费(M 0.05% / T 0.10%)与运费
                             </div>
 
+                            <!-- 现货账本页签 -->
                             <div class="limit-order-panel">
-                                <div class="limit-order-head">
-                                    <span class="limit-order-title">📌 限价委托挂单</span>
+                                <div class="limit-order-head" style="flex-wrap:wrap;gap:6px;">
+                                    <div class="ledger-tabs">
+                                        <button type="button" class="ledger-tab-btn active" data-spot-ledger="orders">当前委托 (<span id="spot-ledger-cnt-orders">0</span>)</button>
+                                        <button type="button" class="ledger-tab-btn" data-spot-ledger="stops">条件单 (<span id="spot-ledger-cnt-stops">0</span>)</button>
+                                        <button type="button" class="ledger-tab-btn" data-spot-ledger="fills">成交明细 (<span id="spot-ledger-cnt-fills">0</span>)</button>
+                                    </div>
                                     <button id="btn-cancel-all-orders" type="button" class="btn btn-secondary btn-tiny">全部撤单</button>
                                 </div>
-                                <div class="limit-order-row">
-                                    <input id="limit-order-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="委托单价">
-                                    <input id="limit-order-qty" type="number" min="1" step="1" class="form-control" placeholder="委托数量">
-                                    <button id="btn-limit-buy" type="button" class="btn btn-buy-red btn-sm">限价买</button>
-                                    <button id="btn-limit-sell" type="button" class="btn btn-sell-green btn-sm">限价卖</button>
-                                </div>
                                 <div id="player-orders-list" class="player-orders-list"></div>
+                                <div id="spot-stop-orders-list" class="player-orders-list hidden"></div>
+                                <div id="spot-fills-list" class="player-orders-list hidden"></div>
                             </div>
                         </div>
                     </div>
@@ -307,14 +381,18 @@
                             <select id="future-product-select" class="form-control" aria-label="选择期货品种"></select>
                             <span id="future-product-name" class="future-product-name">🌾 小麦 主力期货合约</span>
                         </div>
-                        <span id="future-region-anchor" class="sub-hint mono-num" style="font-size:11px;color:var(--blue);">⚓ 期货锚定：等待各区域市场报价</span>
+                        <span id="future-region-anchor" class="sub-hint mono-num" style="font-size:11px;color:var(--blue);">⚓ 现货指数计算中...</span>
                     </div>
                     <div class="future-quote-row">
                         <span id="future-price-val" class="future-price mono-num">¥0.00 / kg</span>
                         <span>日涨跌 <b id="future-change-val" class="mono-num">0.00%</b></span>
-                        <span>期现基差 <b id="future-basis-val" class="mono-num">0.00%</b></span>
+                        <span>标记价 <b id="future-mark-val" class="mono-num" style="color:var(--gold)">¥0.00</b></span>
+                        <span>现货指数 <b id="future-index-val" class="mono-num">¥0.00</b></span>
+                        <span>基差 <b id="future-basis-val" class="mono-num">0.00%</b></span>
                         <span>成交量 <b id="future-volume-val" class="mono-num">0</b></span>
-                        <span>持仓量 <b id="future-oi-val" class="mono-num">0</b></span>
+                        <span>持仓量(OI) <b id="future-oi-val" class="mono-num">0</b></span>
+                        <span>涨跌停 <b id="future-limit-band" class="mono-num">—</b></span>
+                        <span>风险准备金 <b id="future-insurance-val" class="mono-num" style="color:var(--green)">¥500,000</b></span>
                     </div>
                 </div>
 
@@ -340,30 +418,34 @@
                         <div id="available-futures-list" class="contract-list"></div>
                     </div>
 
-                    <!-- 右栏：期货盘口与开仓控制台 -->
+                    <!-- 右栏：期货盘口与真实合约下单台 -->
                     <div class="terminal-col-right">
                         <div class="orderbook-panel">
                             <div class="orderbook-header-row">
-                                <span class="orderbook-title">📉 期货主力深度盘口</span>
+                                <span class="orderbook-title">📉 期货十档 CLOB 盘口（点击价格填入）</span>
                                 <span class="badge mono-num">总卖 <span id="fut-ask-qty">0</span> / 总买 <span id="fut-bid-qty">0</span></span>
+                            </div>
+                            <div id="fut-ob-imbalance" class="ob-imbalance-bar" title="期货五档买卖失衡比率（红买 / 绿卖）">
+                                <div class="ob-imb-buy" style="width:50%"></div>
+                                <div class="ob-imb-sell" style="width:50%"></div>
                             </div>
                             <div class="orderbook-cols">
                                 <div class="orderbook-side asks">
                                     <div class="ob-head"><span>卖价</span><span>数量</span></div>
                                     <div id="fut-asks-list" class="ob-list"></div>
-                                    <div class="ob-total">空单深度</div>
+                                    <div class="ob-total">卖盘深度</div>
                                 </div>
                                 <div class="orderbook-mid">
                                     <span class="ob-last">最新价</span>
                                     <span id="fut-last-trade" class="ob-last-val mono-num">—</span>
-                                    <span id="fut-spread" class="ob-spread mono-num">期现基差 —</span>
-                                    <div class="ob-tape-mini-head" style="margin-top:8px;">实时成交流</div>
+                                    <span id="fut-spread" class="ob-spread mono-num">基差 —</span>
+                                    <div class="ob-tape-mini-head" style="margin-top:8px;">实时成交 / 开平</div>
                                     <div id="fut-trade-tape" class="trade-tape"></div>
                                 </div>
                                 <div class="orderbook-side bids">
                                     <div class="ob-head"><span>买价</span><span>数量</span></div>
                                     <div id="fut-bids-list" class="ob-list"></div>
-                                    <div class="ob-total">多单深度</div>
+                                    <div class="ob-total">买盘深度</div>
                                 </div>
                             </div>
                         </div>
@@ -373,6 +455,13 @@
                                 <span>⚖️ 杠杆保证金开仓控制台</span>
                                 <span id="future-leverage-badge" class="badge badge-unlocked mono-num">10x 杠杆</span>
                             </div>
+
+                            <div class="order-type-tabs" role="tablist">
+                                <button type="button" class="order-type-btn active" data-fut-otype="market">市价 (IOC)</button>
+                                <button type="button" class="order-type-btn" data-fut-otype="limit">限价 (CLOB)</button>
+                                <button type="button" class="order-type-btn" data-fut-otype="stop">条件触发单</button>
+                            </div>
+
                             <div class="future-custom-row">
                                 <label class="future-field">
                                     <span>保证金比例</span>
@@ -398,6 +487,47 @@
                                 </label>
                             </div>
 
+                            <div id="fut-limit-row" class="limit-grid-2 hidden" style="margin-bottom:8px;">
+                                <label class="future-field">
+                                    <span>委托限价 (¥)</span>
+                                    <input id="fut-limit-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="委托限价">
+                                </label>
+                                <label class="future-field">
+                                    <span>有效期 (TIF)</span>
+                                    <select id="fut-tif-select" class="form-control">
+                                        <option value="GTC" selected>GTC 永久有效</option>
+                                        <option value="IOC">IOC 即成剩撤</option>
+                                        <option value="FOK">FOK 全成或撤</option>
+                                        <option value="POST_ONLY">只做 Maker</option>
+                                    </select>
+                                </label>
+                            </div>
+
+                            <div id="fut-stop-row" class="limit-grid-2 hidden" style="margin-bottom:8px;">
+                                <label class="future-field">
+                                    <span>触发价格源</span>
+                                    <select id="fut-stop-source" class="form-control">
+                                        <option value="mark" selected>标记价 (防插针)</option>
+                                        <option value="last">最新成交价</option>
+                                    </select>
+                                </label>
+                                <label class="future-field">
+                                    <span>触发方向</span>
+                                    <select id="fut-stop-dir" class="form-control">
+                                        <option value="lte" selected>≤ 触发价</option>
+                                        <option value="gte">≥ 触发价</option>
+                                    </select>
+                                </label>
+                                <label class="future-field">
+                                    <span>触发价 (¥)</span>
+                                    <input id="fut-stop-trigger" type="number" min="0.01" step="0.01" class="form-control" placeholder="触发价">
+                                </label>
+                                <label class="future-field">
+                                    <span>委托限价 (留空市价)</span>
+                                    <input id="fut-stop-limit-price" type="number" min="0.01" step="0.01" class="form-control" placeholder="可选限价">
+                                </label>
+                            </div>
+
                             <div id="fut-quick-qty-bar" class="quick-qty-bar">
                                 <button type="button" class="qty-chip" data-lots="1">1手</button>
                                 <button type="button" class="qty-chip" data-lots="5">5手</button>
@@ -412,6 +542,10 @@
                                 <span>多强平 <b id="future-est-liq-long" class="text-down">¥0.00</b> · 空强平 <b id="future-est-liq-short" class="text-up">¥0.00</b></span>
                             </div>
 
+                            <div id="fut-trade-estimate" class="trade-estimate-bar" style="margin:0 0 8px;">
+                                Maker 0.02% / Taker 0.05% · 强平按标记价格触发并进入真实盘口清算
+                            </div>
+
                             <div class="future-action-dual">
                                 <button id="btn-fut-open-long" type="button" class="btn btn-buy-red">📈 买入开多</button>
                                 <button id="btn-fut-open-short" type="button" class="btn btn-sell-green">📉 卖出开空</button>
@@ -420,20 +554,30 @@
                     </div>
                 </div>
 
-                <!-- 持仓管理 -->
+                <!-- 期货全账本（持仓 / 委托 / 条件单 / 成交明细） -->
                 <div class="finance-card" style="margin-top:12px;">
                     <div class="futures-pos-header">
                         <div>
-                            <h4 style="margin:0;">💼 当前期货持仓 <span id="future-current-label" style="color:var(--blue);font-size:12px;"></span></h4>
+                            <h4 style="margin:0;">💼 期货账户账本 <span id="future-current-label" style="color:var(--blue);font-size:12px;"></span></h4>
                             <span id="future-positions-summary" class="sub-hint mono-num" style="font-size:11px;color:var(--text-soft);">当前无持仓</span>
                         </div>
-                        <div class="futures-pos-actions">
+                        <div class="futures-pos-actions" style="flex-wrap:wrap;">
                             <button id="btn-fut-filter-all" type="button" class="btn btn-secondary btn-sm active">全部持仓</button>
-                            <button id="btn-fut-filter-cur" type="button" class="btn btn-secondary btn-sm">仅看当前品种</button>
+                            <button id="btn-fut-filter-cur" type="button" class="btn btn-secondary btn-sm">仅看当前</button>
+                            <button id="btn-fut-cancel-all-orders" type="button" class="btn btn-secondary btn-sm">撤全部挂单</button>
                             <button id="btn-fut-close-all" type="button" class="btn btn-danger btn-sm">一键全平</button>
                         </div>
                     </div>
+                    <div class="ledger-tabs" style="margin-bottom:10px;">
+                        <button type="button" class="ledger-tab-btn active" data-fut-ledger="positions">当前持仓 (<span id="fut-ledger-cnt-pos">0</span>)</button>
+                        <button type="button" class="ledger-tab-btn" data-fut-ledger="orders">期货委托 (<span id="fut-ledger-cnt-orders">0</span>)</button>
+                        <button type="button" class="ledger-tab-btn" data-fut-ledger="stops">条件单 (<span id="fut-ledger-cnt-stops">0</span>)</button>
+                        <button type="button" class="ledger-tab-btn" data-fut-ledger="fills">成交明细 (<span id="fut-ledger-cnt-fills">0</span>)</button>
+                    </div>
                     <div id="holding-futures-list" class="contract-list"></div>
+                    <div id="fut-open-orders-list" class="player-orders-list hidden" style="max-height:240px;"></div>
+                    <div id="fut-stop-orders-list" class="player-orders-list hidden" style="max-height:240px;"></div>
+                    <div id="fut-fills-list" class="player-orders-list hidden" style="max-height:240px;"></div>
                 </div>
             </section>
 
@@ -718,6 +862,7 @@
     </div>
 
     <script src="js/audio.js"></script>
+    <script src="js/matching-engine.js"></script>
     <script src="js/game.js"></script>
 </body>
 </html>

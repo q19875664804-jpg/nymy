@@ -216,6 +216,10 @@ class GameEngine {
         this.multiAgentMarket = null;
         this.currentSpotKlineInterval = '1s';
         this.currentFutKlineInterval = '1s';
+        this.currentSpotOrderType = 'market'; // market | limit | stop
+        this.currentFutOrderType = 'market';  // market | limit | stop
+        this.currentSpotLedgerTab = 'orders'; // orders | stops | fills
+        this.currentFutLedgerTab = 'positions'; // positions | orders | stops | fills
         this._lastChartDrawKey = '';
         this._lastFutChartDrawKey = '';
         this.timerInterval = null;
@@ -313,11 +317,17 @@ class GameEngine {
             },
             markets: this.createInitialMarkets(),
             spotLimitOrders: [],
+            spotStopOrders: [],
+            spotFills: [],
             futures: {
                 available: [],
                 holdings: [],
                 quotes: {},
                 positions: [],
+                openOrders: [],
+                stopOrders: [],
+                fills: [],
+                insuranceFund: 500000,
                 cashSettlement: 0
             },
             orders: [],
@@ -629,12 +639,18 @@ class GameEngine {
             const px = this.getRawMarketPrice(it.cropId, 'local');
             net += it.quantity * px;
         });
-        // 加上期货持仓权益 (保证金 + 浮动盈亏)
+        // 加上期货挂单冻结保证金
+        (this.state.futures?.openOrders || []).forEach(o => {
+            if (o.positionAction === 'open' && o.remaining > 0 && o.frozenMargin > 0) {
+                net += o.frozenMargin;
+            }
+        });
+        // 加上期货持仓权益 (保证金 + 按标记价格 Mark Price 计算的浮动盈亏)
         (this.state.futures?.positions || []).forEach(p => {
             const q = this.state.futures?.quotes?.[p.productId];
-            const curPx = q ? q.price : p.entryPrice;
+            const markPx = q ? (q.markPrice || q.price) : p.entryPrice;
             const size = ((q && q.contractSize) || 100) * p.contracts;
-            const pnl = (curPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
+            const pnl = (markPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
             net += Math.max(0, p.margin + pnl);
         });
         return Math.round(net);
@@ -1826,245 +1842,364 @@ class GameEngine {
         return parseFloat((current * (side === 'buy' ? 1 + impact : 1 - impact)).toFixed(2));
     }
 
-    // 非破坏性预估盘口吃单成本/回款与滑点
-    estimateSpotOrder(marketId, prodId, side, qty) {
+    // 非破坏性预估盘口撮合成本/回款、Maker/Taker 手续费、滑点与涨跌停校验
+    estimateSpotOrder(marketId, prodId, side, qty, opts = {}) {
         const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId) || MARKETS_CONFIG[0];
+        const transportRate = marketCfg.transportCostRate || 0;
+        const orderType = String(opts.type || 'MARKET').toUpperCase();
+        const tif = orderType === 'MARKET' ? 'IOC' : String(opts.tif || 'GTC').toUpperCase();
+        const feeRate = (orderType === 'LIMIT' && tif === 'POST_ONLY') ? EXCHANGE_FEES.spot.maker : EXCHANGE_FEES.spot.taker;
+
         if (!qty || qty <= 0) return null;
         if (this.multiAgentMarket) {
-            const est = this.multiAgentMarket.simulateMarketOrder(marketId, prodId, side, qty);
+            const est = this.multiAgentMarket.simulateSpotOrder(marketId, prodId, side, qty, {
+                type: orderType,
+                limitPrice: opts.limitPrice,
+                tif
+            });
+            if (!est) return null;
             const gross = Math.round(est.cost);
-            const fee = Math.round(gross * marketCfg.transportCostRate);
-            const net = side === 'buy' ? gross + fee : Math.max(0, gross - fee);
+            const exchFee = Math.round(gross * feeRate);
+            const transportFee = Math.round(gross * transportRate);
+            const totalFee = exchFee + transportFee;
+            const net = side === 'buy' ? gross + totalFee : Math.max(0, gross - totalFee);
             return {
                 filled: est.filled,
+                unfilled: est.unfilled,
                 avgPrice: est.avgPrice,
                 slippagePct: est.slippagePct,
+                levelsUsed: est.levelsUsed || 0,
+                skippedSelf: est.skippedSelf || 0,
+                wouldRejectLimit: !!est.wouldRejectLimit,
+                wouldRejectFOK: !!est.wouldRejectFOK,
+                wouldRejectPostOnly: !!est.wouldRejectPostOnly,
+                reason: est.reason || '',
                 gross,
-                fee,
+                exchFee,
+                transportFee,
+                fee: totalFee,
                 net
             };
         }
         const px = this.getSpotExecutionPrice(marketId, prodId, qty, side);
         const gross = Math.round(px * qty);
-        const fee = Math.round(gross * marketCfg.transportCostRate);
+        const exchFee = Math.round(gross * feeRate);
+        const transportFee = Math.round(gross * transportRate);
+        const fee = exchFee + transportFee;
         return {
-            filled: qty,
-            avgPrice: px,
-            slippagePct: 0,
-            gross,
-            fee,
+            filled: qty, unfilled: 0, avgPrice: px, slippagePct: 0, levelsUsed: 1,
+            gross, exchFee, transportFee, fee,
             net: side === 'buy' ? gross + fee : Math.max(0, gross - fee)
         };
     }
 
-    // 修复 Bug #2 & #10：先校验库存/资金/仓容，再真实吃单并计入财务总收支
+    _reserveSpotInventory(cropId, qty) {
+        let left = qty;
+        for (const item of this.state.warehouse.items.filter(it => it.cropId === cropId)) {
+            const free = Math.max(0, item.quantity - (item.reservedForContract || 0));
+            const take = Math.min(free, left);
+            item.reservedForContract = (item.reservedForContract || 0) + take;
+            left -= take;
+            if (left <= 0) break;
+        }
+    }
+
+    _releaseSpotInventory(cropId, qty) {
+        let left = qty;
+        for (const item of this.state.warehouse.items.filter(it => it.cropId === cropId && (it.reservedForContract || 0) > 0)) {
+            const unfreeze = Math.min(item.reservedForContract, left);
+            item.reservedForContract -= unfreeze;
+            left -= unfreeze;
+            if (left <= 0) break;
+        }
+    }
+
+    // 真实市价卖出（走 CLOB IOC 吃单，无虚假流动性兜底）
     sellSpotGoods(marketId, cropId, quantity) {
         const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId);
         const marketState = this.state.markets[marketId];
         quantity = Math.floor(Number(quantity) || 0);
-        if (!marketCfg || !marketState || quantity <= 0) return;
+        if (!marketCfg || !marketState || quantity <= 0 || !this.multiAgentMarket) return;
 
-        const eligibleItems = this.state.warehouse.items.filter(it => it.cropId === cropId);
-        const availableTotal = eligibleItems.reduce((sum, it) => sum + Math.max(0, it.quantity - (it.reservedForContract || 0)), 0);
-        if (quantity > availableTotal) {
+        const avail = this.getWarehouseItemCount(cropId);
+        if (quantity > avail) {
             window.soundEngine.playError();
-            this.showToast(`可用库存不足！当前可售 ${availableTotal} ${this.getMarketUnit(cropId)}`, 'error');
+            this.showToast(`可用库存不足！当前可售 ${avail} ${this.getMarketUnit(cropId)}`, 'error');
             return;
         }
 
-        let unitPrice, filled = quantity, reason = '';
-        if (this.multiAgentMarket) {
-            const res = this.multiAgentMarket.executePlayerMarketOrder(marketId, cropId, 'sell', quantity);
-            if (!res.ok || res.filled <= 0) {
-                window.soundEngine.playError();
-                this.showToast(`卖出失败：${res.reason || '当前盘口暂无买单'}`, 'error');
-                return;
-            }
-            filled = res.filled;
-            unitPrice = res.avgPrice;
-            reason = res.reason;
+        // 先预留库存，成交回调中按实际成交扣减，IOC 未成交余量自动解冻
+        this._reserveSpotInventory(cropId, quantity);
+        const res = this.multiAgentMarket.submitPlayerSpotOrder(marketId, cropId, {
+            side: 'sell',
+            type: 'MARKET',
+            tif: 'IOC',
+            qty: quantity
+        });
+
+        if (res.filled <= 0) {
+            window.soundEngine.playError();
+            this.showToast(`卖出失败：${res.reason || '当前盘口暂无买单'}`, 'error');
         } else {
-            unitPrice = this.getSpotExecutionPrice(marketId, cropId, quantity, 'sell');
+            window.soundEngine.playCoin();
+            const unit = this.getMarketUnit(cropId);
+            this.showToast(
+                res.remaining > 0
+                    ? `市价卖出部分成交 ${res.filled}/${quantity}${unit} @ ¥${res.avgPrice.toFixed(2)}（余 ${res.remaining} 已按 IOC 撤回）`
+                    : `市价卖出成交 ${res.filled}${unit} @ ¥${res.avgPrice.toFixed(2)}`,
+                res.remaining > 0 ? 'warn' : 'success'
+            );
         }
-
-        let remaining = filled;
-        for (const item of eligibleItems) {
-            const free = Math.max(0, item.quantity - (item.reservedForContract || 0));
-            const take = Math.min(free, remaining);
-            item.quantity -= take;
-            remaining -= take;
-            if (remaining <= 0) break;
-        }
-        this.state.warehouse.items = this.state.warehouse.items.filter(it => it.quantity > 0);
-
-        const grossValue = Math.round(unitPrice * filled);
-        const transportFee = Math.round(grossValue * marketCfg.transportCostRate);
-        const netCash = Math.max(0, grossValue - transportFee);
-
-        marketState.dailySellVolume[cropId] = (marketState.dailySellVolume[cropId] || 0) + filled;
-        marketState.supplyPressure[cropId] = Math.min(0.35, (marketState.supplyPressure[cropId] || 0) + (filled / Math.max(200, unitPrice * 40)) * 0.05);
-
-        this.state.cash += netCash;
-        this.state.finance.totalRevenue += netCash;
-        window.soundEngine.playCoin();
-        this.gainXP(Math.max(10, Math.round(filled * 0.25)), 'sold', filled);
-
-        const unit = this.getMarketUnit(cropId);
-        this.addLog(`现货卖出：【${marketCfg.shortName || marketCfg.name}】卖出 ${this.getItemIcon(cropId)} ${this.getItemName(cropId)} ${filled}${unit}，均价 ¥${unitPrice.toFixed(2)}，运费 ¥${transportFee}，净回款 ¥${netCash.toLocaleString()}。`);
-        this.showToast(`卖出成交 ${filled}${unit} ${this.getItemName(cropId)}，净收 +¥${netCash.toLocaleString()}`, 'success');
+        this._syncSpotLimitOrdersState();
         this.saveGame();
         this.updateUI();
-        try { this.refreshMarketQuotesOnly(); } catch (e) {}
+        try { this.refreshMarketQuotesOnly(); this._renderSpotLedger(); } catch (e) {}
     }
 
+    // 真实市价买入（走 CLOB IOC 吃单，先冻结预估上限现金，成交后精确退还多冻结部分）
     buySpotGoods(marketId, cropId, quantity) {
         const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId);
         const marketState = this.state.markets[marketId];
         quantity = Math.floor(Number(quantity) || 0);
-        if (!marketCfg || !marketState || quantity <= 0) return;
+        if (!marketCfg || !marketState || quantity <= 0 || !this.multiAgentMarket) return;
 
-        // 1. 前置校验仓库容量与货架格位（防止先吃空订单簿再报错！）
         if (!this.canAddWarehouseItem(cropId, quantity, '标准')) {
             window.soundEngine.playError();
             const freeW = Math.max(0, this.state.warehouse.maxWeight - this.getWarehouseTotalWeight()).toFixed(1);
-            this.showToast(`仓库剩余空间或货架不足（剩余载重 ${freeW}kg）！请先扩容或清理库存。`, 'error');
+            this.showToast(`仓库剩余空间或货架不足（剩余载重 ${freeW}kg）！`, 'error');
             return;
         }
 
-        // 2. 前置模拟订单簿成交成本，确保玩家现金充足后再真实撮合
-        const est = this.estimateSpotOrder(marketId, cropId, 'buy', quantity);
+        const est = this.estimateSpotOrder(marketId, cropId, 'buy', quantity, { type: 'MARKET' });
         if (!est || est.filled <= 0) {
             window.soundEngine.playError();
-            this.showToast('当前盘口暂无足够卖单可供买入', 'error');
+            this.showToast(`买入失败：${est?.reason || '当前盘口暂无卖单'}`, 'error');
             return;
         }
-        if (this.state.cash < est.net) {
+
+        // 以预估成交金额含费作为冻结上限；若现金足够则精确冻结并入簿撮合
+        const freezeCash = Math.ceil(est.net);
+        if (this.state.cash < freezeCash) {
             window.soundEngine.playError();
-            this.showToast(`资金不足！买盘吃单含运费需 ¥${est.net.toLocaleString()}，当前可用 ¥${Math.floor(this.state.cash).toLocaleString()}`, 'error');
+            this.showToast(`资金不足！买盘吃单含手续费与运费需 ¥${freezeCash.toLocaleString()}，可用 ¥${Math.floor(this.state.cash).toLocaleString()}`, 'error');
             return;
         }
 
-        // 3. 正式执行订单簿吃单
-        let unitPrice = est.avgPrice, filled = est.filled, reason = '';
-        if (this.multiAgentMarket) {
-            const res = this.multiAgentMarket.executePlayerMarketOrder(marketId, cropId, 'buy', filled);
-            if (!res.ok || res.filled <= 0) {
-                window.soundEngine.playError();
-                this.showToast(`买入失败：${res.reason || '暂无卖盘'}`, 'error');
-                return;
-            }
-            filled = res.filled;
-            unitPrice = res.avgPrice;
-            reason = res.reason;
+        this.state.cash -= freezeCash;
+        const res = this.multiAgentMarket.submitPlayerSpotOrder(marketId, cropId, {
+            side: 'buy',
+            type: 'MARKET',
+            tif: 'IOC',
+            qty: est.filled,
+            frozenCash: freezeCash
+        });
+
+        if (res.filled <= 0) {
+            window.soundEngine.playError();
+            this.showToast(`买入未成交：${res.reason || '盘口变化'}`, 'error');
+        } else {
+            window.soundEngine.playCoin();
+            const unit = this.getMarketUnit(cropId);
+            this.showToast(
+                res.remaining > 0
+                    ? `市价买入部分成交 ${res.filled}/${est.filled}${unit} @ ¥${res.avgPrice.toFixed(2)}`
+                    : `市价买入成交 ${res.filled}${unit} @ ¥${res.avgPrice.toFixed(2)}`,
+                res.remaining > 0 ? 'warn' : 'success'
+            );
         }
-
-        const gross = Math.round(unitPrice * filled);
-        const fee = Math.round(gross * marketCfg.transportCostRate);
-        const totalCost = gross + fee;
-
-        this.state.cash -= totalCost;
-        // 修复 Bug #10：现货买入计入经营总支出
-        this.state.finance.totalExpense += totalCost;
-        this.addWarehouseItem(cropId, filled, 80, '标准', true);
-
-        marketState.dailyBuyVolume[cropId] = (marketState.dailyBuyVolume[cropId] || 0) + filled;
-        marketState.demandPressure[cropId] = Math.min(0.35, (marketState.demandPressure[cropId] || 0) + (filled / Math.max(200, unitPrice * 40)) * 0.05);
-
-        window.soundEngine.playCoin();
-        const unit = this.getMarketUnit(cropId);
-        this.addLog(`现货买入：【${marketCfg.shortName || marketCfg.name}】买入 ${this.getItemIcon(cropId)} ${this.getItemName(cropId)} ${filled}${unit}，均价 ¥${unitPrice.toFixed(2)}，含运费总支出 ¥${totalCost.toLocaleString()}。`);
-        this.showToast(`买入成交 ${filled}${unit} ${this.getItemName(cropId)}，支出 ¥${totalCost.toLocaleString()}`, 'success');
+        this._syncSpotLimitOrdersState();
         this.saveGame();
         this.updateUI();
-        try { this.refreshMarketQuotesOnly(); } catch (e) {}
+        try { this.refreshMarketQuotesOnly(); this._renderSpotLedger(); } catch (e) {}
     }
 
-    // 修复 Bug #3：限价单完整冻结、成交结算、多退少补与撤单退回机制
+    // 现货限价单（支持 GTC / IOC / FOK / POST_ONLY）
     placeSpotLimitOrder(side) {
         const marketId = document.getElementById('market-select')?.value || MARKETS_CONFIG[0].id;
         const cropId = document.getElementById('crop-market-select')?.value || Object.keys(CROPS_CONFIG)[0];
-        const price = parseFloat(document.getElementById('limit-order-price')?.value);
-        const qty = parseInt(document.getElementById('limit-order-qty')?.value, 10);
+        const price = +(parseFloat(document.getElementById('limit-order-price')?.value) || 0).toFixed(2);
+        const qty = Math.floor(parseFloat(document.getElementById('limit-order-qty')?.value) || 0);
+        const tif = (document.getElementById('spot-tif-select')?.value || 'GTC').toUpperCase();
+        const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId) || MARKETS_CONFIG[0];
 
         if (!this.multiAgentMarket) {
-            this.showToast('市场引擎未就绪', 'error');
+            this.showToast('撮合引擎尚未就绪', 'error');
             return;
         }
-        if (!(price > 0) || !(qty > 0)) {
+        if (price <= 0 || qty <= 0) {
             window.soundEngine.playError();
-            this.showToast('请输入有效的委托限价与数量！', 'error');
+            this.showToast('请输入有效的委托单价与数量！', 'error');
             return;
         }
 
-        const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId) || MARKETS_CONFIG[0];
+        const feeRate = tif === 'POST_ONLY' ? EXCHANGE_FEES.spot.maker : EXCHANGE_FEES.spot.taker;
+        const maxRate = (marketCfg.transportCostRate || 0) + feeRate;
         let frozenCash = 0;
 
         if (side === 'sell') {
-            const availableTotal = this.getWarehouseItemCount(cropId);
-            if (qty > availableTotal) {
+            const avail = this.getWarehouseItemCount(cropId);
+            if (qty > avail) {
                 window.soundEngine.playError();
-                this.showToast(`可售库存不足！当前可用 ${availableTotal} ${this.getMarketUnit(cropId)}`, 'error');
+                this.showToast(`可售库存不足！当前可用 ${avail} ${this.getMarketUnit(cropId)}`, 'error');
                 return;
             }
-            let left = qty;
-            for (const item of this.state.warehouse.items.filter(it => it.cropId === cropId)) {
-                const free = Math.max(0, item.quantity - (item.reservedForContract || 0));
-                const take = Math.min(free, left);
-                item.reservedForContract = (item.reservedForContract || 0) + take;
-                left -= take;
-                if (left <= 0) break;
-            }
+            this._reserveSpotInventory(cropId, qty);
         } else {
             if (!this.canAddWarehouseItem(cropId, qty, '标准')) {
                 window.soundEngine.playError();
                 this.showToast('仓库空间或货架不足以容纳该笔限价买单！', 'error');
                 return;
             }
-            frozenCash = Math.ceil(price * qty * (1 + (marketCfg.transportCostRate || 0)));
+            frozenCash = Math.ceil(price * qty * (1 + maxRate));
             if (this.state.cash < frozenCash) {
                 window.soundEngine.playError();
-                this.showToast(`资金不足！限价买入含预估运费需冻结 ¥${frozenCash.toLocaleString()}`, 'error');
+                this.showToast(`资金不足！含预估手续费与运费需冻结 ¥${frozenCash.toLocaleString()}`, 'error');
                 return;
             }
             this.state.cash -= frozenCash;
         }
 
-        const res = this.multiAgentMarket.placePlayerLimitOrder(marketId, cropId, side, price, qty, frozenCash);
+        const res = this.multiAgentMarket.submitPlayerSpotOrder(marketId, cropId, {
+            side,
+            type: 'LIMIT',
+            tif,
+            price,
+            qty,
+            frozenCash
+        });
+
+        // 原子拒单（如 POST_ONLY、FOK、涨跌停越界）立即退回预冻结资金或库存
+        if (!res.ok && res.filled === 0) {
+            if (side === 'buy' && frozenCash > 0) this.state.cash += frozenCash;
+            if (side === 'sell') this._releaseSpotInventory(cropId, qty);
+            window.soundEngine.playError();
+            this.showToast(res.reason || '限价委托被拒', 'error', 3600);
+            this._syncSpotLimitOrdersState();
+            this.updateUI();
+            return;
+        }
+
         window.soundEngine.playClick();
-        this.addLog(`限价委托：挂出【${marketCfg.shortName || marketCfg.name}】${this.getItemName(cropId)} 限价${side === 'buy' ? '买' : '卖'}单 ${qty}${this.getMarketUnit(cropId)} @ ¥${price.toFixed(2)}（${res.remaining <= 0 ? '即时全部成交' : '已入簿等待撮合'}）。`);
-        this.showToast(`限价${side === 'buy' ? '买' : '卖'}单已提交：${qty} @ ¥${price.toFixed(2)}`, 'success');
+        const unit = this.getMarketUnit(cropId);
+        this.addLog(`现货委托[${tif}]：【${marketCfg.shortName || marketCfg.name}】${this.getItemName(cropId)} ${side === 'buy' ? '买' : '卖'} ${qty}${unit} @ ¥${price.toFixed(2)} — ${res.reason}`);
+        this.showToast(`委托[${tif}]：${res.reason}`, res.status === 'OPEN' || res.status === 'FILLED' ? 'success' : 'warn');
+        this._syncSpotLimitOrdersState();
         this.saveGame();
         this.updateUI();
-        try {
-            this.refreshMarketQuotesOnly();
-            this._renderPlayerOrders();
-        } catch (e) {}
+        try { this.refreshMarketQuotesOnly(); this._renderSpotLedger(); } catch (e) {}
     }
 
-    onPlayerLimitFill(t, marketId, prodId, playerOrder) {
+    // 现货条件止损/止盈单（STOP_MARKET / STOP_LIMIT）
+    placeSpotStopOrder(side) {
+        if (!this.multiAgentMarket) return;
+        const marketId = document.getElementById('market-select')?.value || MARKETS_CONFIG[0].id;
+        const cropId = document.getElementById('crop-market-select')?.value || Object.keys(CROPS_CONFIG)[0];
+        const triggerDir = document.getElementById('spot-stop-dir')?.value || 'lte';
+        const triggerPrice = +(parseFloat(document.getElementById('spot-stop-trigger')?.value) || 0).toFixed(2);
+        const limitPriceRaw = parseFloat(document.getElementById('spot-stop-limit-price')?.value);
+        const qty = Math.floor(parseFloat(document.getElementById('spot-stop-qty')?.value) || 0);
         const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId) || MARKETS_CONFIG[0];
-        const feeRate = marketCfg.transportCostRate || 0;
+
+        if (triggerPrice <= 0 || qty <= 0) {
+            window.soundEngine.playError();
+            this.showToast('请输入有效的条件触发价与委托数量！', 'error');
+            return;
+        }
+        const isStopLimit = Number.isFinite(limitPriceRaw) && limitPriceRaw > 0;
+        const refPrice = isStopLimit ? limitPriceRaw : triggerPrice;
+        let frozenCash = 0;
+
+        if (side === 'sell') {
+            const avail = this.getWarehouseItemCount(cropId);
+            if (qty > avail) {
+                window.soundEngine.playError();
+                this.showToast(`可售库存不足！当前可用 ${avail}`, 'error');
+                return;
+            }
+            this._reserveSpotInventory(cropId, qty);
+        } else {
+            if (!this.canAddWarehouseItem(cropId, qty, '标准')) {
+                window.soundEngine.playError();
+                this.showToast('仓库空间不足以容纳该条件买单！', 'error');
+                return;
+            }
+            frozenCash = Math.ceil(refPrice * qty * (1 + (marketCfg.transportCostRate || 0) + EXCHANGE_FEES.spot.taker));
+            if (this.state.cash < frozenCash) {
+                window.soundEngine.playError();
+                this.showToast(`资金不足！条件买单需预冻结 ¥${frozenCash.toLocaleString()}`, 'error');
+                return;
+            }
+            this.state.cash -= frozenCash;
+        }
+
+        const res = this.multiAgentMarket.submitPlayerSpotStopOrder(marketId, cropId, {
+            side,
+            type: isStopLimit ? 'STOP_LIMIT' : 'STOP_MARKET',
+            triggerSource: 'last',
+            triggerDirection: triggerDir,
+            triggerPrice,
+            limitPrice: isStopLimit ? limitPriceRaw : null,
+            qty,
+            frozenCash
+        });
+        if (!res.ok) {
+            if (side === 'buy' && frozenCash > 0) this.state.cash += frozenCash;
+            if (side === 'sell') this._releaseSpotInventory(cropId, qty);
+            window.soundEngine.playError();
+            this.showToast(res.reason || '条件单创建失败', 'error');
+            return;
+        }
+        window.soundEngine.playClick();
+        const dirTxt = triggerDir === 'gte' ? '≥' : '≤';
+        this.addLog(`现货条件单已挂出：最新价 ${dirTxt} ¥${triggerPrice.toFixed(2)} 时${side === 'buy' ? '买入' : '卖出'} ${qty} ${this.getItemName(cropId)} (${isStopLimit ? '限价¥' + limitPriceRaw.toFixed(2) : '市价'})。`);
+        this.showToast(`条件单已生效（${dirTxt} ¥${triggerPrice.toFixed(2)}）`, 'success');
+        this.currentSpotLedgerTab = 'stops';
+        this._syncSpotLimitOrdersState();
+        this.saveGame();
+        this.updateUI();
+        this._renderSpotLedger();
+    }
+
+    onPlayerStopTriggered(kind, stopOrder, triggerPx) {
+        const name = this.getItemName(stopOrder.productId);
+        this.addLog(`⚡ ${kind === 'futures' ? '期货' : '现货'}条件单触发：${name} 触发价 ¥${Number(triggerPx).toFixed(2)}，已送入订单簿执行！`);
+        this.showToast(`⚡ 条件单已触发：${name} @ ¥${Number(triggerPx).toFixed(2)}`, 'warn', 3200);
+    }
+
+    onPlayerSpotFill(t, marketId, prodId, playerOrder, role = 'taker') {
+        const marketCfg = MARKETS_CONFIG.find(m => m.id === marketId) || MARKETS_CONFIG[0];
+        const transportRate = marketCfg.transportCostRate || 0;
+        const exchRate = role === 'maker' ? EXCHANGE_FEES.spot.maker : EXCHANGE_FEES.spot.taker;
+        const grossExact = t.price * t.qty;
+        const exchFee = Math.round(grossExact * exchRate);
+        const transportFee = Math.round(grossExact * transportRate);
+        const totalFee = exchFee + transportFee;
+        const ms = this.state.markets?.[marketId];
 
         if (t.buyAgent === 'PLAYER') {
-            const actualGross = t.price * t.qty;
-            const actualFee = actualGross * feeRate;
-            const actualTotalCost = Math.round(actualGross + actualFee);
-
-            // 按比例释放该部分冻结资金，并退还差价（如限价高于实际成交价）
+            const actualTotalCost = Math.round(grossExact) + totalFee;
             if (playerOrder && playerOrder.frozenCash > 0) {
-                const origTotalQty = Math.max(1, playerOrder.remaining + t.qty);
-                const allocatedFreeze = Math.min(playerOrder.frozenCash, Math.round(playerOrder.frozenCash * (t.qty / origTotalQty)));
-                playerOrder.frozenCash = Math.max(0, playerOrder.frozenCash - allocatedFreeze);
-                const refund = Math.max(0, allocatedFreeze - actualTotalCost);
-                if (refund > 0) this.state.cash += refund;
+                let alloc = 0;
+                if (playerOrder.remaining <= 0) {
+                    alloc = playerOrder.frozenCash;
+                } else {
+                    const prevRem = Math.max(1, playerOrder.remaining + t.qty);
+                    alloc = Math.min(playerOrder.frozenCash, Math.round(playerOrder.frozenCash * (t.qty / prevRem)));
+                }
+                playerOrder.frozenCash = Math.max(0, playerOrder.frozenCash - alloc);
+                const diff = alloc - actualTotalCost;
+                if (diff > 0) this.state.cash += diff;
+                else if (diff < 0) this.state.cash = Math.max(0, this.state.cash + diff);
             }
-
             this.state.finance.totalExpense += actualTotalCost;
             this.addWarehouseItem(prodId, t.qty, 80, '标准', true);
-            this.addLog(`限价买单成交：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}，实付含运费 ¥${actualTotalCost}。`);
+            if (ms) {
+                ms.dailyBuyVolume[prodId] = (ms.dailyBuyVolume[prodId] || 0) + t.qty;
+                ms.demandPressure[prodId] = Math.min(0.35, (ms.demandPressure[prodId] || 0) + (t.qty / Math.max(200, t.price * 40)) * 0.04);
+            }
+            this.addLog(`现货买成[${role.toUpperCase()}]：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}（交易费¥${exchFee}+运费¥${transportFee}，实支¥${actualTotalCost.toLocaleString()}）`);
         } else if (t.sellAgent === 'PLAYER') {
             let left = t.qty;
-            // 优先扣减有预留冻结标记的库存槽位
             const itemsWithRes = this.state.warehouse.items.filter(it => it.cropId === prodId && (it.reservedForContract || 0) > 0);
             for (const item of itemsWithRes) {
                 const take = Math.min(item.reservedForContract, item.quantity, left);
@@ -2083,56 +2218,96 @@ class GameEngine {
             }
             this.state.warehouse.items = this.state.warehouse.items.filter(it => it.quantity > 0);
 
-            const gross = Math.round(t.price * t.qty);
-            const fee = Math.round(gross * feeRate);
-            const netRevenue = Math.max(0, gross - fee);
+            const netRevenue = Math.max(0, Math.round(grossExact) - totalFee);
             this.state.cash += netRevenue;
             this.state.finance.totalRevenue += netRevenue;
-            this.gainXP(Math.max(5, Math.round(t.qty * 0.25)), 'sold', t.qty);
-            this.addLog(`限价卖单成交：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}，净回款 ¥${netRevenue}。`);
+            if (ms) {
+                ms.dailySellVolume[prodId] = (ms.dailySellVolume[prodId] || 0) + t.qty;
+                ms.supplyPressure[prodId] = Math.min(0.35, (ms.supplyPressure[prodId] || 0) + (t.qty / Math.max(200, t.price * 40)) * 0.04);
+            }
+            this.gainXP(Math.max(4, Math.round(t.qty * 0.25)), 'sold', t.qty);
+            this.addLog(`现货卖成[${role.toUpperCase()}]：${this.getItemName(prodId)} ${t.qty}${this.getMarketUnit(prodId)} @ ¥${t.price.toFixed(2)}（交易费¥${exchFee}+运费¥${transportFee}，净回款¥${netRevenue.toLocaleString()}）`);
+        }
+
+        if (!this.state.spotFills) this.state.spotFills = [];
+        this.state.spotFills.unshift({
+            tradeId: t.tradeId,
+            marketId,
+            prodId,
+            side: t.buyAgent === 'PLAYER' ? 'buy' : 'sell',
+            role,
+            price: t.price,
+            qty: t.qty,
+            exchFee,
+            transportFee,
+            ts: t.ts
+        });
+        if (this.state.spotFills.length > 80) this.state.spotFills.pop();
+
+        this._syncSpotLimitOrdersState();
+        try { this._renderSpotLedger(); } catch (e) {}
+    }
+
+    onPlayerSpotOrderDone(order, reason, canceledQty) {
+        if (!order || canceledQty <= 0) return;
+        if (order.side === 'buy' && order.frozenCash > 0) {
+            const refund = Math.max(0, Math.round(order.frozenCash));
+            order.frozenCash = 0;
+            this.state.cash += refund;
+            if (reason === 'STP') {
+                this.addLog(`🛡️ 自成交防范(STP)：已自动撤销买单 #${order.orderId}，退回冻结资金 ¥${refund.toLocaleString()}。`);
+                this.showToast(`STP 防自成交撤单：退回 ¥${refund.toLocaleString()}`, 'warn');
+            }
+        } else if (order.side === 'sell') {
+            this._releaseSpotInventory(order.productId, canceledQty);
+            if (reason === 'STP') {
+                this.addLog(`🛡️ 自成交防范(STP)：已自动撤销卖单 #${order.orderId}，解冻库存 ${canceledQty}。`);
+                this.showToast(`STP 防自成交撤单：解冻 ${canceledQty}`, 'warn');
+            }
         }
         this._syncSpotLimitOrdersState();
-        try { this._renderPlayerOrders(); } catch (e) {}
+        try { this._renderSpotLedger(); } catch (e) {}
     }
 
     cancelPlayerLimitOrder(orderId) {
         if (!this.multiAgentMarket) return;
-        const cancelled = this.multiAgentMarket.cancelPlayerOrder(orderId);
+        const cancelled = this.multiAgentMarket.cancelPlayerSpotOrder(orderId);
         if (!cancelled) return;
-
-        if (cancelled.side === 'buy' && cancelled.remaining > 0) {
-            const refund = Math.max(0, Math.round(cancelled.frozenCash || 0));
-            this.state.cash += refund;
-            this.addLog(`限价撤单：已撤销买单 #${orderId}（未成交 ${cancelled.remaining}），退回冻结资金 ¥${refund.toLocaleString()}。`);
-            this.showToast(`撤单成功，退回冻结资金 ¥${refund.toLocaleString()}`, 'info');
-        } else if (cancelled.side === 'sell' && cancelled.remaining > 0) {
-            let left = cancelled.remaining;
-            for (const item of this.state.warehouse.items.filter(it => it.cropId === cancelled.productId && (it.reservedForContract || 0) > 0)) {
-                const unfreeze = Math.min(item.reservedForContract, left);
-                item.reservedForContract -= unfreeze;
-                left -= unfreeze;
-                if (left <= 0) break;
-            }
-            this.addLog(`限价撤单：已撤销卖单 #${orderId}，解冻仓库库存 ${cancelled.remaining}${this.getMarketUnit(cancelled.productId)}。`);
-            this.showToast(`撤单成功，解冻库存 ${cancelled.remaining}${this.getMarketUnit(cancelled.productId)}`, 'info');
-        }
-
         window.soundEngine.playClick();
-        this._syncSpotLimitOrdersState();
+        this.showToast(`已撤单 #${orderId}，冻结资产已退回`, 'info');
         this.saveGame();
         this.updateUI();
-        this._renderPlayerOrders();
+        this._renderSpotLedger();
         this.refreshMarketQuotesOnly();
+    }
+
+    cancelPlayerSpotStopOrder(orderId) {
+        if (!this.multiAgentMarket) return;
+        const cancelled = this.multiAgentMarket.cancelPlayerSpotStopOrder(orderId);
+        if (!cancelled) return;
+        window.soundEngine.playClick();
+        this.showToast(`已撤销条件单 #${orderId}`, 'info');
+        this.saveGame();
+        this.updateUI();
+        this._renderSpotLedger();
     }
 
     cancelAllPlayerLimitOrders() {
         if (!this.multiAgentMarket) return;
-        const openOrders = (this.multiAgentMarket.playerOrders || []).filter(o => o.remaining > 0);
-        if (!openOrders.length) {
-            this.showToast('当前没有待成交的限价挂单', 'warn');
+        const openOrders = (this.multiAgentMarket.playerOrders || []).filter(o => o.remaining > 0).slice();
+        const stopOrders = this.multiAgentMarket.getAllSpotStopOrders('PLAYER').slice();
+        if (!openOrders.length && !stopOrders.length) {
+            this.showToast('当前没有待成交的现货委托或条件单', 'warn');
             return;
         }
-        openOrders.forEach(o => this.cancelPlayerLimitOrder(o.orderId));
+        openOrders.forEach(o => this.multiAgentMarket.cancelPlayerSpotOrder(o.orderId));
+        stopOrders.forEach(s => this.multiAgentMarket.cancelPlayerSpotStopOrder(s.orderId));
+        window.soundEngine.playClick();
+        this.showToast(`已撤销 ${openOrders.length} 笔委托与 ${stopOrders.length} 笔条件单`, 'info');
+        this.saveGame();
+        this.updateUI();
+        this._renderSpotLedger();
+        this.refreshMarketQuotesOnly();
     }
 
     _syncSpotLimitOrdersState() {
@@ -2144,36 +2319,87 @@ class GameEngine {
                 marketId: o.marketId,
                 productId: o.productId,
                 side: o.side,
+                tif: o.tif || 'GTC',
                 price: o.price,
                 quantity: o.quantity,
                 remaining: o.remaining,
                 frozenCash: o.frozenCash || 0
             }));
+        this.state.spotStopOrders = this.multiAgentMarket.getAllSpotStopOrders('PLAYER')
+            .filter(s => s.status === 'WATCHING')
+            .map(s => ({ ...s }));
     }
 
     _renderPlayerOrders() {
-        const el = document.getElementById('player-orders-list');
-        if (!el || !this.multiAgentMarket) return;
-        const orders = (this.multiAgentMarket.playerOrders || []).filter(o => o.remaining > 0);
-        if (!orders.length) {
-            el.innerHTML = '<div class="player-order-row" style="opacity:.6">当前无挂单委托</div>';
-            return;
-        }
-        el.innerHTML = orders
-            .map(o => {
-                const mName = (MARKETS_CONFIG.find(m => m.id === o.marketId) || {}).shortName || o.marketId;
-                const tagCls = o.side === 'buy' ? 'text-up' : 'text-down';
-                return `<div class="player-order-row">
-                    <span>[${mName}] <b class="${tagCls}">${o.side === 'buy' ? '买入' : '卖出'}</b> ${this.getItemName(o.productId)} ${o.remaining}/${o.quantity} @ <b>¥${o.price.toFixed(2)}</b></span>
-                    <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.cancelPlayerLimitOrder('${o.orderId}')">撤单</button>
-                </div>`;
-            })
-            .join('');
+        this._renderSpotLedger();
     }
 
-    // ==========================================
-    // 8. 专业级 K 线图表引擎（含 MA5/MA15 均线、成交量副图、最高最低标注与十字光标）
-    // ==========================================
+    _renderSpotLedger() {
+        if (!this.multiAgentMarket) return;
+        const ordersEl = document.getElementById('player-orders-list');
+        const stopsEl = document.getElementById('spot-stop-orders-list');
+        const fillsEl = document.getElementById('spot-fills-list');
+        const tab = this.currentSpotLedgerTab || 'orders';
+
+        document.querySelectorAll('[data-spot-ledger]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.spotLedger === tab);
+        });
+        if (ordersEl) ordersEl.classList.toggle('hidden', tab !== 'orders');
+        if (stopsEl) stopsEl.classList.toggle('hidden', tab !== 'stops');
+        if (fillsEl) fillsEl.classList.toggle('hidden', tab !== 'fills');
+
+        const openOrders = (this.multiAgentMarket.playerOrders || []).filter(o => o.remaining > 0);
+        const stopOrders = this.multiAgentMarket.getAllSpotStopOrders('PLAYER').filter(s => s.status === 'WATCHING');
+        const fills = this.state.spotFills || [];
+
+        const oc = document.getElementById('spot-ledger-cnt-orders');
+        const sc = document.getElementById('spot-ledger-cnt-stops');
+        const fc = document.getElementById('spot-ledger-cnt-fills');
+        if (oc) oc.innerText = openOrders.length;
+        if (sc) sc.innerText = stopOrders.length;
+        if (fc) fc.innerText = fills.length;
+
+        if (ordersEl) {
+            ordersEl.innerHTML = openOrders.length
+                ? openOrders.map(o => {
+                    const mName = (MARKETS_CONFIG.find(m => m.id === o.marketId) || {}).shortName || o.marketId;
+                    const tagCls = o.side === 'buy' ? 'text-up' : 'text-down';
+                    return `<div class="player-order-row">
+                        <span>[${mName}] <b class="${tagCls}">${o.side === 'buy' ? '买' : '卖'}</b> ${this.getItemName(o.productId)} ${o.remaining}/${o.quantity} @ <b>¥${o.price.toFixed(2)}</b> <small class="role-tag">${o.tif || 'GTC'}</small></span>
+                        <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.cancelPlayerLimitOrder('${o.orderId}')">撤单</button>
+                    </div>`;
+                }).join('')
+                : '<div class="player-order-row" style="opacity:.6">当前无现货挂单委托</div>';
+        }
+
+        if (stopsEl) {
+            stopsEl.innerHTML = stopOrders.length
+                ? stopOrders.map(s => {
+                    const mName = (MARKETS_CONFIG.find(m => m.id === s.marketId) || {}).shortName || s.marketId;
+                    const dir = s.triggerDirection === 'gte' ? '≥' : '≤';
+                    const pxTxt = s.type === 'STOP_LIMIT' ? `限价¥${s.limitPrice.toFixed(2)}` : '市价';
+                    return `<div class="player-order-row">
+                        <span>[${mName}] <b class="${s.side === 'buy' ? 'text-up' : 'text-down'}">${s.side === 'buy' ? '买' : '卖'}</b> ${this.getItemName(s.productId)} ${s.quantity} · 触发${dir}¥${s.triggerPrice.toFixed(2)} (${pxTxt})</span>
+                        <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.cancelPlayerSpotStopOrder('${s.orderId}')">撤单</button>
+                    </div>`;
+                }).join('')
+                : '<div class="player-order-row" style="opacity:.6">当前无现货条件止盈/止损单</div>';
+        }
+
+        if (fillsEl) {
+            fillsEl.innerHTML = fills.length
+                ? fills.slice(0, 30).map(f => {
+                    const mName = (MARKETS_CONFIG.find(m => m.id === f.marketId) || {}).shortName || f.marketId;
+                    const tStr = typeof formatClock === 'function' ? formatClock(f.ts) : '';
+                    return `<div class="player-order-row mono-num">
+                        <span><small style="opacity:.6">${tStr}</small> [${mName}] <b class="${f.side === 'buy' ? 'text-up' : 'text-down'}">${f.side === 'buy' ? '买' : '卖'}</b> ${this.getItemName(f.prodId)} ${f.qty}@<b>¥${Number(f.price).toFixed(2)}</b> <small class="role-tag ${f.role}">${f.role === 'maker' ? 'M' : 'T'}</small></span>
+                        <span style="opacity:.8">费¥${f.exchFee + f.transportFee}</span>
+                    </div>`;
+                }).join('')
+                : '<div class="player-order-row" style="opacity:.6">暂无成交明细</div>';
+        }
+    }
+
     setupChartCrosshairs() {
         const bindChartPointer = (canvasId, hudId) => {
             const canvas = document.getElementById(canvasId);
@@ -2494,100 +2720,254 @@ class GameEngine {
         }
     }
 
+    // 快捷开仓（走真实市价 IOC 撮合）
     openFuturesPosition(productId, side, contracts = 1) {
-        const q = this.state.futures.quotes[productId];
-        if (!q) return;
-        contracts = Math.max(1, parseInt(contracts, 10) || 1);
+        this._submitFuturesCore(productId, side === 'long' ? 'buy' : 'sell', {
+            type: 'MARKET',
+            tif: 'IOC',
+            contracts: Math.max(1, parseInt(contracts, 10) || 1)
+        });
+    }
+
+    submitFuturesOrder(bookSide) {
+        const prodId = this.currentFutureProductId;
+        const typeMode = this.currentFutOrderType || 'market';
+        const contracts = Math.max(1, parseInt(document.getElementById('future-order-qty')?.value || '1', 10));
+
+        if (typeMode === 'market') {
+            this._submitFuturesCore(prodId, bookSide, { type: 'MARKET', tif: 'IOC', contracts });
+        } else if (typeMode === 'limit') {
+            const price = +(parseFloat(document.getElementById('fut-limit-price')?.value) || 0).toFixed(2);
+            const tif = (document.getElementById('fut-tif-select')?.value || 'GTC').toUpperCase();
+            this._submitFuturesCore(prodId, bookSide, { type: 'LIMIT', tif, price, contracts });
+        } else if (typeMode === 'stop') {
+            this.placeFuturesStopOrder(prodId, bookSide, contracts);
+        }
+    }
+
+    _submitFuturesCore(productId, bookSide, opts) {
+        const q = this.state.futures?.quotes?.[productId];
+        if (!q || !this.multiAgentMarket) return;
+        const contracts = Math.max(1, Math.floor(opts.contracts || 1));
+        const unitSize = q.contractSize || 100;
+        const qtyKg = contracts * unitSize;
         const marginRate = this.getSelectedMarginRate();
         const deliveryDays = this.getSelectedDeliveryDays();
         const maintenanceMarginRate = Math.max(0.03, +(marginRate * 0.65).toFixed(4));
+        const orderType = String(opts.type || 'MARKET').toUpperCase();
+        const tif = orderType === 'MARKET' ? 'IOC' : String(opts.tif || 'GTC').toUpperCase();
 
-        // 前置校验预计保证金，避免资金不足却吃掉期货盘口
-        const estNotional = q.price * (q.contractSize || 100) * contracts * 1.015;
-        const estMargin = Math.ceil(estNotional * marginRate);
-        if (this.state.cash < estMargin) {
+        if (orderType === 'LIMIT' && !(opts.price > 0)) {
             window.soundEngine.playError();
-            this.showToast(`可用资金不足！开仓 ${contracts} 手预计需保证金 ¥${estMargin.toLocaleString()} (${(marginRate * 100).toFixed(0)}%)`, 'error');
+            this.showToast('请输入有效的期货委托限价！', 'error');
             return;
         }
 
-        // 走期货订单簿吃单计算真实成交均价
-        let execPrice = q.price;
-        if (this.multiAgentMarket) {
-            const bookSide = side === 'long' ? 'buy' : 'sell';
-            const execRes = this.multiAgentMarket.executePlayerFuturesOrder(productId, bookSide, contracts * (q.contractSize || 100));
-            if (execRes && execRes.avgPrice > 0) {
-                execPrice = +execRes.avgPrice.toFixed(2);
-            }
+        const sim = this.multiAgentMarket.simulateFuturesOrder(productId, bookSide, qtyKg, {
+            type: orderType,
+            limitPrice: opts.price,
+            tif
+        });
+        if (orderType === 'MARKET' && (!sim || sim.filled <= 0)) {
+            window.soundEngine.playError();
+            this.showToast(`开仓失败：${sim?.reason || '当前盘口无对手深度'}`, 'error');
+            return;
         }
 
-        const notional = execPrice * (q.contractSize || 100) * contracts;
-        const margin = Math.min(this.state.cash, Math.ceil(notional * marginRate));
+        const refPx = orderType === 'LIMIT' ? opts.price : (sim?.avgPrice || q.price);
+        const estNotional = refPx * qtyKg;
+        const feeRate = (orderType === 'LIMIT' && tif === 'POST_ONLY') ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker;
+        const estFee = Math.ceil(estNotional * feeRate);
+        const freezeMargin = Math.ceil(estNotional * marginRate);
+        const totalNeed = freezeMargin + estFee;
 
-        this.state.cash -= margin;
-        const deliveryDay = this.state.time.totalDaysPassed + deliveryDays;
-        const liqPrice = this.calculateLiquidationPrice(execPrice, side, marginRate, maintenanceMarginRate);
+        if (this.state.cash < totalNeed) {
+            window.soundEngine.playError();
+            this.showToast(`可用资金不足！需冻结保证金 ¥${freezeMargin.toLocaleString()} + 预估手续费 ¥${estFee.toLocaleString()}`, 'error');
+            return;
+        }
 
-        this.state.futures.positions.push({
-            id: 'pos_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-            contractId: q.id,
-            productId,
-            side,
-            contracts,
-            entryPrice: execPrice,
-            margin,
+        this.state.cash -= totalNeed;
+        const res = this.multiAgentMarket.submitPlayerFuturesOrder(productId, {
+            side: bookSide,
+            type: orderType,
+            tif,
+            price: opts.price,
+            qty: qtyKg,
+            positionAction: 'open',
+            frozenCash: totalNeed,
+            frozenMargin: freezeMargin,
             marginRate,
-            deliveryDay,
-            deliveryDays,
-            status: 'open',
             maintenanceMarginRate,
-            liqPrice
+            deliveryDays,
+            contractSize: unitSize
         });
-        this.state.futures.holdings = this.state.futures.positions;
-        window.soundEngine.playCoin();
 
-        this.addLog(`期货${side === 'long' ? '买入开多' : '卖出开空'}：${this.getItemName(productId)} ${contracts}手 (${contracts * 100}kg)，成交均价 ¥${execPrice.toFixed(2)}，冻结保证金 ¥${margin.toLocaleString()}，强平线 ¥${liqPrice.toFixed(2)}，${deliveryDays}天后交割。`);
-        this.showToast(`期货${side === 'long' ? '开多' : '开空'} ${contracts}手 ${this.getItemName(productId)} @ ¥${execPrice.toFixed(2)}`, 'success');
+        if (!res.ok && res.filled === 0) {
+            this.state.cash += totalNeed;
+            window.soundEngine.playError();
+            this.showToast(res.reason || '期货委托被拒绝', 'error', 3600);
+            this._syncFuturesOrdersState();
+            this.updateUI();
+            return;
+        }
+
+        window.soundEngine.playCoin();
+        const dirName = bookSide === 'buy' ? '开多' : '开空';
+        this.addLog(`期货${dirName}[${orderType === 'MARKET' ? '市价' : tif}]：${this.getItemName(productId)} ${contracts}手 (${qtyKg}kg) — ${res.reason}`);
+        this.showToast(`期货${dirName}：${res.reason}`, res.status === 'OPEN' || res.status === 'FILLED' ? 'success' : 'warn');
+        this._syncFuturesOrdersState();
         this.saveGame();
         this.updateUI();
+        try { this.refreshMarketQuotesOnly(); this._renderFuturesLedger(); } catch (e) {}
     }
 
-    closeFuturesPosition(positionId) {
-        const idx = this.state.futures.positions.findIndex(p => p.id === positionId);
-        if (idx < 0) return;
-        const p = this.state.futures.positions[idx];
-        const q = this.state.futures.quotes[p.productId];
-        if (!q) return;
-
-        const size = (q.contractSize || 100) * p.contracts;
-        let exitPrice = q.price;
-        if (this.multiAgentMarket) {
-            const closeSide = p.side === 'long' ? 'sell' : 'buy';
-            const execRes = this.multiAgentMarket.executePlayerFuturesOrder(p.productId, closeSide, size);
-            if (execRes && execRes.avgPrice > 0) {
-                exitPrice = +execRes.avgPrice.toFixed(2);
-            }
+    placeFuturesStopOrder(productId, bookSide, contracts) {
+        const q = this.state.futures?.quotes?.[productId];
+        if (!q || !this.multiAgentMarket) return;
+        const triggerSource = document.getElementById('fut-stop-source')?.value || 'mark';
+        const triggerDir = document.getElementById('fut-stop-dir')?.value || 'lte';
+        const triggerPrice = +(parseFloat(document.getElementById('fut-stop-trigger')?.value) || 0).toFixed(2);
+        const limitPriceRaw = parseFloat(document.getElementById('fut-stop-limit-price')?.value);
+        const unitSize = q.contractSize || 100;
+        const qtyKg = contracts * unitSize;
+        if (triggerPrice <= 0 || qtyKg <= 0) {
+            window.soundEngine.playError();
+            this.showToast('请输入有效的条件触发价与手数！', 'error');
+            return;
         }
 
-        const totalPnl = Math.round((exitPrice - p.entryPrice) * size * (p.side === 'long' ? 1 : -1));
-        const returnedEquity = Math.max(0, p.margin + totalPnl);
+        const isStopLimit = Number.isFinite(limitPriceRaw) && limitPriceRaw > 0;
+        const refPx = isStopLimit ? limitPriceRaw : triggerPrice;
+        const marginRate = this.getSelectedMarginRate();
+        const maintenanceMarginRate = Math.max(0.03, +(marginRate * 0.65).toFixed(4));
+        const deliveryDays = this.getSelectedDeliveryDays();
+        const freezeMargin = Math.ceil(refPx * qtyKg * marginRate);
+        const estFee = Math.ceil(refPx * qtyKg * EXCHANGE_FEES.futures.taker);
+        const totalNeed = freezeMargin + estFee;
 
-        this.state.cash += returnedEquity;
-        this.state.futures.cashSettlement = (this.state.futures.cashSettlement || 0) + totalPnl;
-        if (totalPnl >= 0) {
-            this.state.finance.totalRevenue += totalPnl;
-        } else {
-            this.state.finance.totalExpense += Math.abs(totalPnl);
+        if (this.state.cash < totalNeed) {
+            window.soundEngine.playError();
+            this.showToast(`资金不足！条件开仓需预冻结 ¥${totalNeed.toLocaleString()}`, 'error');
+            return;
         }
+        this.state.cash -= totalNeed;
 
-        window.soundEngine.playCoin();
-        this.addLog(`期货平仓：${this.getItemName(p.productId)} ${p.side === 'long' ? '多头' : '空头'} ${p.contracts}手 @ ¥${exitPrice.toFixed(2)}，实现盈亏 ${totalPnl >= 0 ? '+' : ''}¥${totalPnl.toLocaleString()}，退回净权益 ¥${returnedEquity.toLocaleString()}。`);
-        this.showToast(`平仓成功：盈亏 ${totalPnl >= 0 ? '+' : ''}¥${totalPnl.toLocaleString()}`, totalPnl >= 0 ? 'success' : 'warn');
-
-        this.state.futures.positions.splice(idx, 1);
-        this.state.futures.holdings = this.state.futures.positions;
+        const res = this.multiAgentMarket.submitPlayerFuturesStopOrder(productId, {
+            side: bookSide,
+            type: isStopLimit ? 'STOP_LIMIT' : 'STOP_MARKET',
+            triggerSource,
+            triggerDirection: triggerDir,
+            triggerPrice,
+            limitPrice: isStopLimit ? limitPriceRaw : null,
+            qty: qtyKg,
+            positionAction: 'open',
+            frozenCash: totalNeed,
+            frozenMargin: freezeMargin,
+            marginRate,
+            maintenanceMarginRate,
+            deliveryDays,
+            contractSize: unitSize
+        });
+        if (!res.ok) {
+            this.state.cash += totalNeed;
+            window.soundEngine.playError();
+            this.showToast(res.reason || '期货条件单创建失败', 'error');
+            return;
+        }
+        window.soundEngine.playClick();
+        const dirTxt = triggerDir === 'gte' ? '≥' : '≤';
+        this.showToast(`期货条件单已生效（${triggerSource === 'mark' ? '标记价' : '最新价'} ${dirTxt} ¥${triggerPrice.toFixed(2)}）`, 'success');
+        this.currentFutLedgerTab = 'stops';
+        this._syncFuturesOrdersState();
         this.saveGame();
         this.updateUI();
+        this._renderFuturesLedger();
+    }
+
+    // 真实限价平仓（挂入订单簿做 Maker，冻结持仓手数防重复平仓）
+    placeFuturesLimitClose(positionId, limitPrice) {
+        const p = (this.state.futures.positions || []).find(x => x.id === positionId);
+        const q = p && this.state.futures.quotes[p.productId];
+        if (!p || !q || !this.multiAgentMarket) return;
+        const px = +(parseFloat(limitPrice) || 0).toFixed(2);
+        if (px <= 0) {
+            window.soundEngine.playError();
+            this.showToast('请输入有效的限价平仓价格！', 'error');
+            return;
+        }
+        const availContracts = p.contracts - (p.lockedContracts || 0);
+        if (availContracts <= 0) {
+            window.soundEngine.playError();
+            this.showToast('该持仓已全部挂出平仓委托，请先撤单后再操作！', 'warn');
+            return;
+        }
+        const unitSize = q.contractSize || 100;
+        const closeSide = p.side === 'long' ? 'sell' : 'buy';
+        p.lockedContracts = (p.lockedContracts || 0) + availContracts;
+
+        const res = this.multiAgentMarket.submitPlayerFuturesOrder(p.productId, {
+            side: closeSide,
+            type: 'LIMIT',
+            tif: 'GTC',
+            price: px,
+            qty: availContracts * unitSize,
+            positionAction: 'close',
+            targetPositionId: p.id,
+            contractSize: unitSize
+        });
+        if (!res.ok && res.filled === 0) {
+            p.lockedContracts = Math.max(0, p.lockedContracts - availContracts);
+            window.soundEngine.playError();
+            this.showToast(res.reason || '限价平仓挂单被拒', 'error');
+            return;
+        }
+        window.soundEngine.playClick();
+        this.showToast(`限价平仓委托：${res.reason}`, 'success');
+        this._syncFuturesOrdersState();
+        this.saveGame();
+        this.updateUI();
+        this._renderFuturesLedger();
+    }
+
+    // 真实市价平仓（走 CLOB IOC，无虚假成交兜底）
+    closeFuturesPosition(positionId) {
+        const p = (this.state.futures.positions || []).find(x => x.id === positionId);
+        if (!p) return;
+        const q = this.state.futures.quotes[p.productId];
+        if (!q || !this.multiAgentMarket) return;
+
+        const availContracts = p.contracts - (p.lockedContracts || 0);
+        if (availContracts <= 0) {
+            window.soundEngine.playError();
+            this.showToast('该持仓已挂有限价平仓单，请先撤销平仓挂单！', 'warn');
+            return;
+        }
+        const unitSize = q.contractSize || 100;
+        const closeSide = p.side === 'long' ? 'sell' : 'buy';
+        p.lockedContracts = (p.lockedContracts || 0) + availContracts;
+
+        const res = this.multiAgentMarket.submitPlayerFuturesOrder(p.productId, {
+            side: closeSide,
+            type: 'MARKET',
+            tif: 'IOC',
+            qty: availContracts * unitSize,
+            positionAction: 'close',
+            targetPositionId: p.id,
+            contractSize: unitSize
+        });
+
+        if (res.filled <= 0) {
+            window.soundEngine.playError();
+            this.showToast(`市价平仓未成交：${res.reason || '当前盘口暂无深度'}`, 'error');
+        } else {
+            window.soundEngine.playCoin();
+            this.showToast(`市价平仓成交 ${Math.round(res.filled / unitSize)}手 @ ¥${res.avgPrice.toFixed(2)}`, 'success');
+        }
+        this._syncFuturesOrdersState();
+        this.saveGame();
+        this.updateUI();
+        try { this.refreshMarketQuotesOnly(); this._renderFuturesLedger(); } catch (e) {}
     }
 
     closeAllFuturesPositions() {
@@ -2596,10 +2976,195 @@ class GameEngine {
             this.showToast('当前没有任何期货持仓', 'warn');
             return;
         }
-        positions.forEach(p => this.closeFuturesPosition(p.id));
+        positions.forEach(p => {
+            if (p.contracts - (p.lockedContracts || 0) > 0) this.closeFuturesPosition(p.id);
+        });
     }
 
-    // 盘中实时强平风控检查
+    onPlayerFuturesFill(t, prodId, playerOrder, role = 'taker') {
+        const unitSize = playerOrder?.contractSize || this.state.futures.quotes?.[prodId]?.contractSize || 100;
+        const feeRate = role === 'maker' ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker;
+        const fee = Math.round(t.price * t.qty * feeRate);
+        const fillContracts = t.qty / unitSize;
+
+        if (!this.state.futures.fills) this.state.futures.fills = [];
+
+        if (playerOrder?.positionAction === 'close' && playerOrder.targetPositionId) {
+            const idx = (this.state.futures.positions || []).findIndex(x => x.id === playerOrder.targetPositionId);
+            if (idx >= 0) {
+                const p = this.state.futures.positions[idx];
+                const ratio = Math.min(1, fillContracts / Math.max(0.0001, p.contracts));
+                const releasedMargin = fillContracts >= p.contracts - 1e-6 ? p.margin : Math.round(p.margin * ratio);
+                const pnl = Math.round((t.price - p.entryPrice) * t.qty * (p.side === 'long' ? 1 : -1));
+                const returned = Math.max(0, releasedMargin + pnl - fee);
+
+                p.margin = Math.max(0, p.margin - releasedMargin);
+                p.contracts = Math.max(0, +(p.contracts - fillContracts).toFixed(4));
+                p.lockedContracts = Math.max(0, +((p.lockedContracts || 0) - fillContracts).toFixed(4));
+
+                this.state.cash += returned;
+                this.state.futures.cashSettlement = (this.state.futures.cashSettlement || 0) + (pnl - fee);
+                if (pnl - fee >= 0) this.state.finance.totalRevenue += (pnl - fee);
+                else this.state.finance.totalExpense += Math.abs(pnl - fee);
+
+                if (p.contracts <= 1e-6) {
+                    this.state.futures.positions.splice(idx, 1);
+                }
+                this.state.futures.holdings = this.state.futures.positions;
+                this.addLog(`期货平仓[${role.toUpperCase()}·${t.positionActionTag}]：${this.getItemName(prodId)} ${fillContracts.toFixed(0)}手 @ ¥${t.price.toFixed(2)}，盈亏 ${pnl >= 0 ? '+' : ''}¥${pnl}，手续费 ¥${fee}。`);
+                this.state.futures.fills.unshift({
+                    tradeId: t.tradeId, prodId, side: playerOrder.side, action: '平仓', role, tag: t.positionActionTag,
+                    price: t.price, qty: t.qty, fee, pnl, ts: t.ts
+                });
+            }
+        } else {
+            // 开仓成交（按实际 Maker 成交价扣减保证金与手续费，价格改善部分立即退回现金）
+            const marginRate = playerOrder?.marginRate || 0.10;
+            const maintRate = playerOrder?.maintenanceMarginRate || Math.max(0.03, +(marginRate * 0.65).toFixed(4));
+            const deliveryDays = playerOrder?.deliveryDays || 14;
+            const actualMargin = Math.ceil(t.price * t.qty * marginRate);
+            const actualTotal = actualMargin + fee;
+
+            if (playerOrder && playerOrder.frozenCash > 0) {
+                let alloc = 0;
+                if (playerOrder.remaining <= 0) alloc = playerOrder.frozenCash;
+                else {
+                    const prevRem = Math.max(1, playerOrder.remaining + t.qty);
+                    alloc = Math.min(playerOrder.frozenCash, Math.round(playerOrder.frozenCash * (t.qty / prevRem)));
+                }
+                playerOrder.frozenCash = Math.max(0, playerOrder.frozenCash - alloc);
+                if (playerOrder.frozenMargin > 0) {
+                    const mAlloc = playerOrder.remaining <= 0 ? playerOrder.frozenMargin : Math.min(playerOrder.frozenMargin, Math.round(playerOrder.frozenMargin * (t.qty / Math.max(1, playerOrder.remaining + t.qty))));
+                    playerOrder.frozenMargin = Math.max(0, playerOrder.frozenMargin - mAlloc);
+                }
+                const diff = alloc - actualTotal;
+                if (diff > 0) this.state.cash += diff;
+                else if (diff < 0) this.state.cash = Math.max(0, this.state.cash + diff);
+            }
+            this.state.finance.totalExpense += fee;
+
+            const side = playerOrder?.side === 'buy' ? 'long' : 'short';
+            const deliveryDay = this.state.time.totalDaysPassed + deliveryDays;
+            // 同品种同方向同交割日合并持仓（计算加权平均开仓价）
+            const existing = (this.state.futures.positions || []).find(
+                p => p.productId === prodId && p.side === side && p.deliveryDay === deliveryDay && Math.abs((p.marginRate || 0.1) - marginRate) < 0.001
+            );
+            if (existing) {
+                const oldQty = existing.contracts * unitSize;
+                const newQty = oldQty + t.qty;
+                existing.entryPrice = +((existing.entryPrice * oldQty + t.price * t.qty) / newQty).toFixed(2);
+                existing.contracts = +(newQty / unitSize).toFixed(4);
+                existing.margin += actualMargin;
+                existing.liqPrice = this.calculateLiquidationPrice(existing.entryPrice, side, marginRate, maintRate);
+            } else {
+                this.state.futures.positions.push({
+                    id: 'pos_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                    contractId: this.state.futures.quotes?.[prodId]?.id || prodId,
+                    productId: prodId,
+                    side,
+                    contracts: fillContracts,
+                    lockedContracts: 0,
+                    entryPrice: t.price,
+                    margin: actualMargin,
+                    marginRate,
+                    deliveryDay,
+                    deliveryDays,
+                    status: 'open',
+                    maintenanceMarginRate: maintRate,
+                    liqPrice: this.calculateLiquidationPrice(t.price, side, marginRate, maintRate)
+                });
+            }
+            this.state.futures.holdings = this.state.futures.positions;
+            this.addLog(`期货开仓[${role.toUpperCase()}·${t.positionActionTag}]：${this.getItemName(prodId)} ${side === 'long' ? '多' : '空'} ${fillContracts.toFixed(0)}手 @ ¥${t.price.toFixed(2)}，保证金¥${actualMargin}，费¥${fee}。`);
+            this.state.futures.fills.unshift({
+                tradeId: t.tradeId, prodId, side: playerOrder?.side || 'buy', action: '开仓', role, tag: t.positionActionTag,
+                price: t.price, qty: t.qty, fee, pnl: 0, ts: t.ts
+            });
+        }
+
+        if (this.state.futures.fills.length > 80) this.state.futures.fills.pop();
+        this._syncFuturesOrdersState();
+        try { this._renderFuturesLedger(); } catch (e) {}
+    }
+
+    onPlayerFuturesOrderDone(order, reason, canceledQty) {
+        if (!order || canceledQty <= 0) return;
+        const unitSize = order.contractSize || this.state.futures.quotes?.[order.productId]?.contractSize || 100;
+        if (order.positionAction === 'close' && order.targetPositionId) {
+            const p = (this.state.futures.positions || []).find(x => x.id === order.targetPositionId);
+            if (p) {
+                p.lockedContracts = Math.max(0, +((p.lockedContracts || 0) - canceledQty / unitSize).toFixed(4));
+            }
+            if (reason === 'STP') this.showToast(`STP 防自成交：平仓挂单已撤回并解锁持仓`, 'warn');
+        } else if (order.frozenCash > 0) {
+            const refund = Math.max(0, Math.round(order.frozenCash));
+            order.frozenCash = 0;
+            order.frozenMargin = 0;
+            this.state.cash += refund;
+            if (reason === 'STP') this.showToast(`STP 防自成交：期货挂单已撤回，退回 ¥${refund.toLocaleString()}`, 'warn');
+        }
+        this._syncFuturesOrdersState();
+        try { this._renderFuturesLedger(); } catch (e) {}
+    }
+
+    cancelPlayerFuturesOrder(orderId) {
+        if (!this.multiAgentMarket) return;
+        const c = this.multiAgentMarket.cancelPlayerFuturesOrder(orderId);
+        if (!c) return;
+        window.soundEngine.playClick();
+        this.showToast(`已撤销期货委托 #${orderId}`, 'info');
+        this.saveGame();
+        this.updateUI();
+        this._renderFuturesLedger();
+        this.refreshMarketQuotesOnly();
+    }
+
+    cancelPlayerFuturesStopOrder(orderId) {
+        if (!this.multiAgentMarket) return;
+        const c = this.multiAgentMarket.cancelPlayerFuturesStopOrder(orderId);
+        if (!c) return;
+        window.soundEngine.playClick();
+        this.showToast(`已撤销期货条件单 #${orderId}`, 'info');
+        this.saveGame();
+        this.updateUI();
+        this._renderFuturesLedger();
+    }
+
+    cancelAllPlayerFuturesOrders() {
+        if (!this.multiAgentMarket) return;
+        const openOrders = (this.multiAgentMarket.playerFutOrders || []).filter(o => o.remaining > 0).slice();
+        const stopOrders = this.multiAgentMarket.getAllFutStopOrders('PLAYER').slice();
+        if (!openOrders.length && !stopOrders.length) {
+            this.showToast('当前没有待成交的期货委托或条件单', 'warn');
+            return;
+        }
+        openOrders.forEach(o => this.multiAgentMarket.cancelPlayerFuturesOrder(o.orderId));
+        stopOrders.forEach(s => this.multiAgentMarket.cancelPlayerFuturesStopOrder(s.orderId));
+        window.soundEngine.playClick();
+        this.showToast(`已撤销 ${openOrders.length} 笔期货委托与 ${stopOrders.length} 笔条件单`, 'info');
+        this.saveGame();
+        this.updateUI();
+        this._renderFuturesLedger();
+    }
+
+    _syncFuturesOrdersState() {
+        if (!this.multiAgentMarket) return;
+        this.state.futures.openOrders = (this.multiAgentMarket.playerFutOrders || [])
+            .filter(o => o.remaining > 0)
+            .map(o => ({
+                orderId: o.orderId, productId: o.productId, side: o.side, tif: o.tif || 'GTC',
+                price: o.price, quantity: o.quantity, remaining: o.remaining,
+                positionAction: o.positionAction, targetPositionId: o.targetPositionId || null,
+                frozenCash: o.frozenCash || 0, frozenMargin: o.frozenMargin || 0,
+                marginRate: o.marginRate, maintenanceMarginRate: o.maintenanceMarginRate,
+                deliveryDays: o.deliveryDays, contractSize: o.contractSize || 100
+            }));
+        this.state.futures.stopOrders = this.multiAgentMarket.getAllFutStopOrders('PLAYER')
+            .filter(s => s.status === 'WATCHING')
+            .map(s => ({ ...s }));
+    }
+
+    // 真实盘中风控强平：按标记价格 (Mark Price) 评估维持保证金，触发后向真实订单簿发送强平单
     checkIntradayFuturesRisk() {
         const positions = this.state.futures?.positions;
         if (!Array.isArray(positions) || !positions.length) return;
@@ -2608,25 +3173,52 @@ class GameEngine {
         let changed = false;
         positions.forEach(p => {
             const q = this.state.futures?.quotes?.[p.productId];
-            if (!q) {
-                remaining.push(p);
-                return;
-            }
+            if (!q) { remaining.push(p); return; }
+            const markPx = q.markPrice || q.price;
             const size = (q.contractSize || 100) * p.contracts;
-            const pnl = (q.price - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
-            const equity = p.margin + pnl;
+            const unrealized = (markPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
+            const equity = p.margin + unrealized;
             const maintRate = p.maintenanceMarginRate || Math.max(0.03, (p.marginRate || 0.1) * 0.65);
-            const maintenance = q.price * size * maintRate;
+            const maintenance = markPx * size * maintRate;
 
             if (equity <= maintenance) {
                 changed = true;
-                const returnCash = Math.max(0, Math.round(equity));
-                const realizedLoss = Math.round(p.margin - returnCash);
+                // 先撤销该持仓关联的挂单，防止重复成交
+                if (this.multiAgentMarket) {
+                    (this.multiAgentMarket.playerFutOrders || [])
+                        .filter(o => o.targetPositionId === p.id)
+                        .slice()
+                        .forEach(o => this.multiAgentMarket.cancelPlayerFuturesOrder(o.orderId));
+                }
+                const closeSide = p.side === 'long' ? 'sell' : 'buy';
+                let execPx = markPx;
+                if (this.multiAgentMarket) {
+                    const liqRes = this.multiAgentMarket.executeLiquidationOrder(p.productId, closeSide, size);
+                    if (liqRes && liqRes.filled > 0) execPx = liqRes.avgPrice;
+                }
+                const realPnl = Math.round((execPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1));
+                const liqFee = Math.round(execPx * size * EXCHANGE_FEES.futures.liquidation);
+                const rawEquity = Math.round(p.margin + realPnl - liqFee);
+                let returnCash = 0;
+                let shortfall = 0;
+                if (rawEquity < 0) {
+                    shortfall = Math.abs(rawEquity);
+                    this.state.futures.insuranceFund = Math.max(0, (this.state.futures.insuranceFund || 500000) - shortfall);
+                } else {
+                    returnCash = rawEquity;
+                    this.state.futures.insuranceFund = (this.state.futures.insuranceFund || 500000) + liqFee;
+                }
                 this.state.cash += returnCash;
+                const realizedLoss = Math.round(p.margin - returnCash);
                 this.state.finance.totalExpense += Math.max(0, realizedLoss);
+                this.state.futures.fills.unshift({
+                    tradeId: 'LIQ_' + Date.now(), prodId: p.productId, side: closeSide, action: '强平', role: 'taker', tag: '强平',
+                    price: execPx, qty: size, fee: liqFee, pnl: realPnl, ts: Date.now()
+                });
+                if (this.state.futures.fills.length > 80) this.state.futures.fills.pop();
                 window.soundEngine.playError();
-                this.addLog(`🔴 触发强平线：${this.getItemName(p.productId)} ${p.side === 'long' ? '多头' : '空头'} ${p.contracts}手在 ¥${q.price.toFixed(2)} 被强制平仓，亏损 -¥${realizedLoss.toLocaleString()}，退回剩余保证金 ¥${returnCash.toLocaleString()}。`);
-                this.showToast(`🔴 强平预警：${this.getItemName(p.productId)} 触发维持保证金强平！`, 'error', 3600);
+                this.addLog(`🔴 触发强平（标记价 ¥${markPx.toFixed(2)}）：${this.getItemName(p.productId)} ${p.side === 'long' ? '多头' : '空头'} ${p.contracts}手强平于真实盘口均价 ¥${execPx.toFixed(2)}，清算费 ¥${liqFee}${shortfall > 0 ? `，穿仓 ¥${shortfall} 由风险准备金赔付` : ''}，退回 ¥${returnCash.toLocaleString()}。`);
+                this.showToast(`🔴 强平清算：${this.getItemName(p.productId)} @ ¥${execPx.toFixed(2)}`, 'error', 4000);
             } else {
                 remaining.push(p);
             }
@@ -2635,6 +3227,7 @@ class GameEngine {
         if (changed) {
             this.state.futures.positions = remaining;
             this.state.futures.holdings = remaining;
+            this._syncFuturesOrdersState();
             this.saveGame();
             this.updateUI();
         }
@@ -2735,6 +3328,7 @@ class GameEngine {
 
         this.state.futures.positions = remaining;
         this.state.futures.holdings = remaining;
+        this.multiAgentMarket?.onDailyReset?.();
     }
 
     generateDailyOrders() {
@@ -3191,12 +3785,18 @@ class GameEngine {
 
         if (!this.state.orders) this.state.orders = [];
         if (!this.state.spotLimitOrders) this.state.spotLimitOrders = [];
+        if (!this.state.spotStopOrders) this.state.spotStopOrders = [];
+        if (!this.state.spotFills) this.state.spotFills = [];
         if (!this.state.futures) {
-            this.state.futures = { available: [], holdings: [], quotes: {}, positions: [], cashSettlement: 0 };
+            this.state.futures = { available: [], holdings: [], quotes: {}, positions: [], openOrders: [], stopOrders: [], fills: [], insuranceFund: 500000, cashSettlement: 0 };
         }
         this.state.futures.quotes = this.state.futures.quotes || {};
         this.state.futures.positions = this.state.futures.positions || this.state.futures.holdings || [];
         this.state.futures.holdings = this.state.futures.positions;
+        this.state.futures.openOrders = this.state.futures.openOrders || [];
+        this.state.futures.stopOrders = this.state.futures.stopOrders || [];
+        this.state.futures.fills = this.state.futures.fills || [];
+        if (this.state.futures.insuranceFund == null) this.state.futures.insuranceFund = 500000;
         if (!this.state.news) this.state.news = [];
         if (!this.state.marketFactors) this.state.marketFactors = {};
 
@@ -3807,6 +4407,7 @@ class GameEngine {
             this.renderSpotArbRadar(prodId, marketId);
             this._renderSpotOrderBook(marketId, prodId);
             this.updateSpotTradeEstimate();
+            this._renderSpotLedger();
 
             const regionEl = document.getElementById('market-region-news');
             if (regionEl && this.multiAgentMarket) {
@@ -3814,7 +4415,7 @@ class GameEngine {
                 const mname = (MARKETS_CONFIG.find(m => m.id === marketId) || {}).name || marketId;
                 regionEl.innerText = ev
                     ? `🏛 ${mname} · ${ev.title}：${ev.desc}`
-                    : `🏛 ${mname} · 做市商与产业资金持续双边挂单撮合中`;
+                    : `🏛 ${mname} · CLOB 中央限价订单簿连续竞价中（做市商/CTA/套利机构参与）`;
             }
             this._drawLiveSpotChart(marketId, prodId, curPrice);
         }
@@ -3834,32 +4435,88 @@ class GameEngine {
                     chEl.innerText = `${ch >= 0 ? '+' : ''}${ch.toFixed(2)}%`;
                     chEl.className = ch >= 0 ? 'text-up' : 'text-down';
                 }
-                let basisRef = this.getRawMarketPrice(prodId, 'local');
-                const a = this.multiAgentMarket._multiMarketSpotAnchor(prodId);
-                if (a) basisRef = a;
-                const basis = ((q.price - basisRef) / Math.max(basisRef, 0.01)) * 100;
+                const markEl = document.getElementById('future-mark-val');
+                if (markEl) markEl.innerText = `¥${Number(q.markPrice || q.price).toFixed(2)}`;
+                const idxEl = document.getElementById('future-index-val');
+                if (idxEl) idxEl.innerText = `¥${Number(q.indexPrice || q.price).toFixed(2)}`;
+                const basis = ((q.price - (q.indexPrice || q.price)) / Math.max(q.indexPrice || q.price, 0.01)) * 100;
                 const metric = document.getElementById('future-basis-val');
                 if (metric) metric.innerText = `${basis >= 0 ? '+' : ''}${basis.toFixed(2)}%`;
                 const vol = document.getElementById('future-volume-val');
                 if (vol) vol.innerText = (q.volume || 0).toLocaleString();
                 const oi = document.getElementById('future-oi-val');
                 if (oi) oi.innerText = (q.openInterest || 0).toLocaleString();
+                const insEl = document.getElementById('future-insurance-val');
+                if (insEl) insEl.innerText = `¥${Math.round(this.state.futures.insuranceFund || 500000).toLocaleString()}`;
             }
             this._renderFutOrderBook(prodId);
             this._refreshFuturesOrderPreview(prodId);
-            this._renderFuturesPositionsList();
+            this._renderFuturesLedger();
             if (q) this._drawLiveFutChart(prodId, q.price);
         }
     }
 
-    // 点击盘口行快速填入限价单价格
+    // 点击现货盘口价格快捷填入（限价或条件触发价）
     fillSpotLimitPrice(price) {
-        const el = document.getElementById('limit-order-price');
+        const px = Number(price).toFixed(2);
+        const targetId = this.currentSpotOrderType === 'stop' ? 'spot-stop-trigger' : 'limit-order-price';
+        const el = document.getElementById(targetId);
         if (el) {
-            el.value = Number(price).toFixed(2);
+            el.value = px;
+            if (this.currentSpotOrderType === 'market') {
+                this.setSpotOrderType('limit');
+            }
             window.soundEngine.playClick();
-            this.showToast(`已带入盘口限价 ¥${Number(price).toFixed(2)}`, 'info', 1200);
+            this.updateSpotTradeEstimate();
+            this.showToast(`已填入盘口价 ¥${px}`, 'info', 1100);
         }
+    }
+
+    // 点击期货盘口价格快捷填入
+    fillFutLimitPrice(price) {
+        const px = Number(price).toFixed(2);
+        const targetId = this.currentFutOrderType === 'stop' ? 'fut-stop-trigger' : 'fut-limit-price';
+        const el = document.getElementById(targetId);
+        if (el) {
+            el.value = px;
+            if (this.currentFutOrderType === 'market') {
+                this.setFutOrderType('limit');
+            }
+            window.soundEngine.playClick();
+            this._refreshFuturesOrderPreview(this.currentFutureProductId);
+            this.showToast(`已填入期货盘口价 ¥${px}`, 'info', 1100);
+        }
+    }
+
+    setSpotOrderType(type) {
+        this.currentSpotOrderType = type;
+        document.querySelectorAll('[data-spot-otype]').forEach(b => b.classList.toggle('active', b.dataset.spotOtype === type));
+        document.getElementById('spot-panel-market')?.classList.toggle('hidden', type !== 'market');
+        document.getElementById('spot-panel-limit')?.classList.toggle('hidden', type !== 'limit');
+        document.getElementById('spot-panel-stop')?.classList.toggle('hidden', type !== 'stop');
+        if (type === 'limit') {
+            const p = document.getElementById('limit-order-price');
+            if (p && !p.value) {
+                const m = document.getElementById('market-select')?.value || 'local';
+                const c = document.getElementById('crop-market-select')?.value || 'wheat';
+                const cur = this.state.markets?.[m]?.currentPrices?.[c];
+                if (cur) p.value = Number(cur).toFixed(2);
+            }
+        }
+        this.updateSpotTradeEstimate();
+    }
+
+    setFutOrderType(type) {
+        this.currentFutOrderType = type;
+        document.querySelectorAll('[data-fut-otype]').forEach(b => b.classList.toggle('active', b.dataset.futOtype === type));
+        document.getElementById('fut-limit-row')?.classList.toggle('hidden', type !== 'limit');
+        document.getElementById('fut-stop-row')?.classList.toggle('hidden', type !== 'stop');
+        if (type === 'limit') {
+            const p = document.getElementById('fut-limit-price');
+            const cur = this.state.futures?.quotes?.[this.currentFutureProductId]?.price;
+            if (p && !p.value && cur) p.value = Number(cur).toFixed(2);
+        }
+        this._refreshFuturesOrderPreview(this.currentFutureProductId);
     }
 
     _renderSpotOrderBook(marketId, prodId) {
@@ -3872,51 +4529,61 @@ class GameEngine {
         const bidQtyEl = document.getElementById('spot-bid-qty');
         const askQtyEl = document.getElementById('spot-ask-qty');
         const tapeEl = document.getElementById('spot-trade-tape');
+        const bandEl = document.getElementById('spot-limit-band');
+        const imbEl = document.getElementById('spot-ob-imbalance');
+        const badgeEl = document.getElementById('market-status-badge');
         if (!asksEl || !bidsEl) return;
 
         const asks = (snap.asks || []).slice(0, 8).reverse();
         const bids = (snap.bids || []).slice(0, 8);
-        const maxSideQty = Math.max(
-            1,
-            ...asks.map(r => r.qty),
-            ...bids.map(r => r.qty)
-        );
+        const maxSideQty = Math.max(1, ...asks.map(r => r.qty), ...bids.map(r => r.qty));
 
         asksEl.innerHTML = asks.map(r => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
-            return `<div class="ob-row ask" onclick="gameEngine.fillSpotLimitPrice(${r.price})">
+            const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
+            return `<div class="ob-row ask ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillSpotLimitPrice(${r.price})">
                 <div class="ob-depth-bar" style="width:${wPct}%"></div>
-                <span>${r.price.toFixed(2)}</span>
+                <span>${r.price.toFixed(2)}${mine}</span>
                 <span>${Math.round(r.qty)}</span>
             </div>`;
-        }).join('') || '<div class="ob-row ask">暂无卖单</div>';
+        }).join('') || '<div class="ob-row ask">封板/无卖盘</div>';
 
         bidsEl.innerHTML = bids.map(r => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
-            return `<div class="ob-row bid" onclick="gameEngine.fillSpotLimitPrice(${r.price})">
+            const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
+            return `<div class="ob-row bid ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillSpotLimitPrice(${r.price})">
                 <div class="ob-depth-bar" style="width:${wPct}%"></div>
-                <span>${r.price.toFixed(2)}</span>
+                <span>${r.price.toFixed(2)}${mine}</span>
                 <span>${Math.round(r.qty)}</span>
             </div>`;
-        }).join('') || '<div class="ob-row bid">暂无买单</div>';
+        }).join('') || '<div class="ob-row bid">封板/无买盘</div>';
 
         if (lastEl) lastEl.innerText = snap.last != null ? `¥${Number(snap.last).toFixed(2)}` : '—';
-        const bestBid = snap.bids && snap.bids[0] ? snap.bids[0].price : null;
-        const bestAsk = snap.asks && snap.asks[0] ? snap.asks[0].price : null;
         if (spreadEl) {
-            if (bestBid != null && bestAsk != null) {
-                const sp = Math.max(0, bestAsk - bestBid);
-                spreadEl.innerText = `价差 ¥${sp.toFixed(2)} (${((sp / Math.max(0.01, bestBid)) * 100).toFixed(2)}%)`;
+            if (snap.spread != null && snap.bestBid > 0) {
+                spreadEl.innerText = `价差 ¥${snap.spread.toFixed(2)} (${((snap.spread / snap.bestBid) * 100).toFixed(2)}%)`;
             } else {
-                spreadEl.innerText = '价差 —';
+                spreadEl.innerText = snap.isLimitUpLocked ? '🔴 涨停封板' : snap.isLimitDownLocked ? '🟢 跌停封板' : '价差 —';
             }
+        }
+        if (bandEl && snap.limitDown != null && snap.limitUp != null) {
+            bandEl.innerText = `涨跌停 ¥${snap.limitDown.toFixed(2)} ~ ¥${snap.limitUp.toFixed(2)}`;
+        }
+        if (imbEl) {
+            const pct = Math.round((snap.imbalance || 0.5) * 100);
+            imbEl.innerHTML = `<div class="ob-imb-buy" style="width:${pct}%"></div><div class="ob-imb-sell" style="width:${100 - pct}%"></div>`;
+        }
+        if (badgeEl) {
+            if (snap.isLimitUpLocked) { badgeEl.innerText = '🔴 涨停封板'; badgeEl.className = 'badge badge-limit-lock'; }
+            else if (snap.isLimitDownLocked) { badgeEl.innerText = '🟢 跌停封板'; badgeEl.className = 'badge badge-unlocked'; }
         }
         if (bidQtyEl) bidQtyEl.innerText = Math.round(snap.bidQty || 0).toLocaleString();
         if (askQtyEl) askQtyEl.innerText = Math.round(snap.askQty || 0).toLocaleString();
         if (tapeEl) {
             const rows = (snap.trades || []).slice(0, 8).map(t => {
                 const dirCls = t.side === 'sell' ? 'down' : 'up';
-                return `<div class="tape-row ${dirCls}"><span>¥${Number(t.price).toFixed(2)}</span><span>×${t.qty}</span></div>`;
+                const tStr = typeof formatClock === 'function' ? formatClock(t.ts).slice(3) : '';
+                return `<div class="tape-row ${dirCls}"><span>${tStr}</span><span>¥${Number(t.price).toFixed(2)}</span><span>×${t.qty}</span></div>`;
             }).join('');
             tapeEl.innerHTML = rows || '<div class="tape-row">等待成交</div>';
         }
@@ -3935,20 +4602,39 @@ class GameEngine {
 
         asksEl.innerHTML = asks.map(r => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
-            return `<div class="ob-row ask"><div class="ob-depth-bar" style="width:${wPct}%"></div><span>${r.price.toFixed(2)}</span><span>${Math.round(r.qty)}</span></div>`;
-        }).join('') || '<div class="ob-row ask">暂无</div>';
+            const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
+            return `<div class="ob-row ask ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillFutLimitPrice(${r.price})">
+                <div class="ob-depth-bar" style="width:${wPct}%"></div>
+                <span>${r.price.toFixed(2)}${mine}</span>
+                <span>${Math.round(r.qty)}</span>
+            </div>`;
+        }).join('') || '<div class="ob-row ask">封板/无卖盘</div>';
 
         bidsEl.innerHTML = bids.map(r => {
             const wPct = Math.min(100, Math.round((r.qty / maxSideQty) * 100));
-            return `<div class="ob-row bid"><div class="ob-depth-bar" style="width:${wPct}%"></div><span>${r.price.toFixed(2)}</span><span>${Math.round(r.qty)}</span></div>`;
-        }).join('') || '<div class="ob-row bid">暂无</div>';
+            const mine = r.ownerQty > 0 ? `<span class="ob-mine-tag" title="含本人挂单 ${r.ownerQty}">我</span>` : '';
+            return `<div class="ob-row bid ${r.ownerQty > 0 ? 'has-mine' : ''}" onclick="gameEngine.fillFutLimitPrice(${r.price})">
+                <div class="ob-depth-bar" style="width:${wPct}%"></div>
+                <span>${r.price.toFixed(2)}${mine}</span>
+                <span>${Math.round(r.qty)}</span>
+            </div>`;
+        }).join('') || '<div class="ob-row bid">封板/无买盘</div>';
 
         const lastEl = document.getElementById('fut-last-trade');
         if (lastEl) lastEl.innerText = snap.last != null ? `¥${Number(snap.last).toFixed(2)}` : '—';
         const spreadEl = document.getElementById('fut-spread');
         if (spreadEl) {
             const basisPct = (snap.basis || 0) * 100;
-            spreadEl.innerText = `期现基差 ${basisPct >= 0 ? '+' : ''}${basisPct.toFixed(2)}%`;
+            spreadEl.innerText = snap.isLimitUpLocked ? '🔴 涨停封板' : snap.isLimitDownLocked ? '🟢 跌停封板' : `基差 ${basisPct >= 0 ? '+' : ''}${basisPct.toFixed(2)}%`;
+        }
+        const bandEl = document.getElementById('future-limit-band');
+        if (bandEl && snap.limitDown != null && snap.limitUp != null) {
+            bandEl.innerText = `¥${snap.limitDown.toFixed(2)} ~ ¥${snap.limitUp.toFixed(2)}`;
+        }
+        const imbEl = document.getElementById('fut-ob-imbalance');
+        if (imbEl) {
+            const pct = Math.round((snap.imbalance || 0.5) * 100);
+            imbEl.innerHTML = `<div class="ob-imb-buy" style="width:${pct}%"></div><div class="ob-imb-sell" style="width:${100 - pct}%"></div>`;
         }
         const bidQtyEl = document.getElementById('fut-bid-qty');
         const askQtyEl = document.getElementById('fut-ask-qty');
@@ -3958,19 +4644,18 @@ class GameEngine {
         if (tapeEl) {
             tapeEl.innerHTML = (snap.trades || []).slice(0, 8).map(t => {
                 const dirCls = t.side === 'sell' ? 'down' : 'up';
-                return `<div class="tape-row ${dirCls}"><span>¥${Number(t.price).toFixed(2)}</span><span>×${t.qty}</span></div>`;
+                return `<div class="tape-row ${dirCls}"><span>¥${Number(t.price).toFixed(2)}</span><span>${t.qty}</span><span style="opacity:.75">${t.positionActionTag || ''}</span></div>`;
             }).join('') || '<div class="tape-row">暂无成交</div>';
         }
         const anchorEl = document.getElementById('future-region-anchor');
         if (anchorEl && this.multiAgentMarket) {
-            const anchor = this.multiAgentMarket._multiMarketSpotAnchor(prodId);
             const parts = MARKETS_CONFIG.map(m => {
                 const p = this.state.markets?.[m.id]?.currentPrices?.[prodId];
                 return p != null ? `${m.shortName || m.name.slice(0, 4)} ¥${Number(p).toFixed(2)}` : null;
             }).filter(Boolean);
-            anchorEl.innerText = anchor != null
-                ? `⚓ 期货锚定多市场加权现货均价 ¥${anchor.toFixed(2)} ｜ ${parts.join(' · ')}`
-                : '⚓ 期货锚定：等待各区域市场报价';
+            anchorEl.innerText = snap.indexPrice != null
+                ? `⚓ 现货指数 ¥${snap.indexPrice.toFixed(2)} · 标记价 ¥${(snap.markPrice || snap.indexPrice).toFixed(2)} ｜ ${parts.join(' · ')}`
+                : '⚓ 现货指数计算中...';
         }
     }
 
@@ -3979,25 +4664,55 @@ class GameEngine {
         if (!estEl) return;
         const marketId = document.getElementById('market-select')?.value || MARKETS_CONFIG[0].id;
         const prodId = document.getElementById('crop-market-select')?.value || Object.keys(CROPS_CONFIG)[0];
+        const unit = this.getMarketUnit(prodId);
+        const type = this.currentSpotOrderType || 'market';
+
+        if (type === 'limit') {
+            const px = parseFloat(document.getElementById('limit-order-price')?.value || '0');
+            const qty = parseInt(document.getElementById('limit-order-qty')?.value || '0', 10);
+            const tif = document.getElementById('spot-tif-select')?.value || 'GTC';
+            if (px > 0 && qty > 0) {
+                const sim = this.estimateSpotOrder(marketId, prodId, 'buy', qty, { type: 'LIMIT', limitPrice: px, tif });
+                if (sim?.wouldRejectLimit) {
+                    estEl.innerHTML = `<span class="text-up">⚠️ ${sim.reason}</span>`;
+                } else if (sim?.wouldRejectPostOnly) {
+                    estEl.innerHTML = `<span style="color:var(--gold)">⚠️ 买入提醒：${sim.reason}（卖出可自行挂高）</span>`;
+                } else if (sim?.wouldRejectFOK) {
+                    estEl.innerHTML = `<span style="color:var(--gold)">⚠️ 买入 FOK 提醒：${sim.reason}</span>`;
+                } else {
+                    const estRole = tif === 'POST_ONLY' ? 'Maker 0.05%' : 'Taker 0.10%/Maker 0.05%';
+                    estEl.innerHTML = `📌 <b>限价预估 [${tif}]</b>：${qty}${unit} @ ¥${px.toFixed(2)} · 费率 ${estRole} · 预估冻结 ¥${Math.ceil(px * qty * (1 + (MARKETS_CONFIG.find(m => m.id === marketId)?.transportCostRate || 0) + EXCHANGE_FEES.spot.taker)).toLocaleString()}`;
+                }
+                return;
+            }
+            estEl.innerText = '💡 点击右侧盘口价可快速填入限价；支持 GTC / IOC / FOK / 只做 Maker';
+            return;
+        }
+
+        if (type === 'stop') {
+            estEl.innerText = '⚡ 条件单将在最新成交价达到触发价后自动提交市价/限价单入簿撮合';
+            return;
+        }
+
         const buyQty = parseInt(document.getElementById('trade-buy-amount')?.value, 10);
         const sellQty = parseInt(document.getElementById('trade-sell-amount')?.value, 10);
-        const unit = this.getMarketUnit(prodId);
-
         if (buyQty > 0) {
-            const est = this.estimateSpotOrder(marketId, prodId, 'buy', buyQty);
+            const est = this.estimateSpotOrder(marketId, prodId, 'buy', buyQty, { type: 'MARKET' });
             if (est) {
-                estEl.innerHTML = `📈 <b>买入预估</b> (${est.filled}${unit})：盘口吃单均价 <b>¥${est.avgPrice.toFixed(2)}</b> (冲击滑点 +${est.slippagePct.toFixed(2)}%) · 运费 ¥${est.fee} · 预计总支出 <b class="text-up">¥${est.net.toLocaleString()}</b>`;
+                const warn = est.unfilled > 0 ? ` · <span style="color:var(--gold)">盘口仅余 ${est.filled}${unit}</span>` : '';
+                estEl.innerHTML = `📈 <b>市价买入预估</b> (${est.filled}${unit})：均价 <b>¥${est.avgPrice.toFixed(2)}</b> (滑点 +${est.slippagePct.toFixed(2)}%, 吃${est.levelsUsed}档) · 费 ¥${est.exchFee}+运 ¥${est.transportFee} · 预计 <b class="text-up">¥${est.net.toLocaleString()}</b>${warn}`;
                 return;
             }
         }
         if (sellQty > 0) {
-            const est = this.estimateSpotOrder(marketId, prodId, 'sell', sellQty);
+            const est = this.estimateSpotOrder(marketId, prodId, 'sell', sellQty, { type: 'MARKET' });
             if (est) {
-                estEl.innerHTML = `📉 <b>卖出预估</b> (${est.filled}${unit})：盘口吃单均价 <b>¥${est.avgPrice.toFixed(2)}</b> (冲击滑点 -${est.slippagePct.toFixed(2)}%) · 运费 ¥${est.fee} · 预计净回款 <b class="text-down">¥${est.net.toLocaleString()}</b>`;
+                const warn = est.unfilled > 0 ? ` · <span style="color:var(--gold)">盘口仅余 ${est.filled}${unit}</span>` : '';
+                estEl.innerHTML = `📉 <b>市价卖出预估</b> (${est.filled}${unit})：均价 <b>¥${est.avgPrice.toFixed(2)}</b> (滑点 -${est.slippagePct.toFixed(2)}%, 吃${est.levelsUsed}档) · 费 ¥${est.exchFee}+运 ¥${est.transportFee} · 净收 <b class="text-down">¥${est.net.toLocaleString()}</b>${warn}`;
                 return;
             }
         }
-        estEl.innerText = '💡 输入买入/卖出数量或点击上方快捷仓位按钮，即可实时测算盘口吃单均价、滑点与运费';
+        estEl.innerText = '💡 输入数量测算真实订单簿吃单均价、档位滑点、交易费(M 0.05% / T 0.10%)与运费';
     }
 
     renderMarketUI() {
@@ -4123,14 +4838,21 @@ class GameEngine {
         const maintRate = Math.max(0.03, +(rate * 0.65).toFixed(4));
         const qtyInput = document.getElementById('future-order-qty');
         const lots = Math.max(1, parseInt(qtyInput && qtyInput.value, 10) || 1);
-        const perLotMargin = Math.ceil(q.price * (q.contractSize || 100) * rate);
+        const unitSize = q.contractSize || 100;
+        const qtyKg = lots * unitSize;
+        const orderType = this.currentFutOrderType || 'market';
+        const limitPx = parseFloat(document.getElementById('fut-limit-price')?.value || '0');
+        const refPx = (orderType === 'limit' && limitPx > 0) ? limitPx : q.price;
+        const perLotMargin = Math.ceil(refPx * unitSize * rate);
         const totalMargin = perLotMargin * lots;
+        const feeRate = (orderType === 'limit' && document.getElementById('fut-tif-select')?.value === 'POST_ONLY') ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker;
+        const estFee = Math.ceil(refPx * qtyKg * feeRate);
 
         const marginVal = document.getElementById('future-margin-val');
         if (marginVal) {
             marginVal.innerText = lots > 1
-                ? `¥${totalMargin.toLocaleString()} (${lots}手 · ${(rate * 100).toFixed(0)}%)`
-                : `¥${perLotMargin.toLocaleString()} / 手 (${(rate * 100).toFixed(0)}%)`;
+                ? `¥${totalMargin.toLocaleString()} (${lots}手 · 费¥${estFee})`
+                : `¥${perLotMargin.toLocaleString()} / 手 · 费¥${estFee}`;
         }
         const levBadge = document.getElementById('future-leverage-badge');
         if (levBadge) {
@@ -4138,67 +4860,153 @@ class GameEngine {
         }
         const liqLongEl = document.getElementById('future-est-liq-long');
         const liqShortEl = document.getElementById('future-est-liq-short');
-        if (liqLongEl) liqLongEl.innerText = `¥${this.calculateLiquidationPrice(q.price, 'long', rate, maintRate).toFixed(2)}`;
-        if (liqShortEl) liqShortEl.innerText = `¥${this.calculateLiquidationPrice(q.price, 'short', rate, maintRate).toFixed(2)}`;
+        if (liqLongEl) liqLongEl.innerText = `¥${this.calculateLiquidationPrice(refPx, 'long', rate, maintRate).toFixed(2)}`;
+        if (liqShortEl) liqShortEl.innerText = `¥${this.calculateLiquidationPrice(refPx, 'short', rate, maintRate).toFixed(2)}`;
+
+        const estEl = document.getElementById('fut-trade-estimate');
+        if (estEl && this.multiAgentMarket) {
+            if (orderType === 'market') {
+                const sim = this.multiAgentMarket.simulateFuturesOrder(prodId, 'buy', qtyKg, { type: 'MARKET' });
+                estEl.innerHTML = sim && sim.filled > 0
+                    ? `开多预估均价 <b>¥${sim.avgPrice.toFixed(2)}</b> (滑点 ${sim.slippagePct.toFixed(2)}%, 吃${sim.levelsUsed}档) · Maker 0.02% / Taker 0.05%`
+                    : `<span style="color:var(--gold)">当前盘口买/卖深度不足</span>`;
+            } else if (orderType === 'limit') {
+                const tif = document.getElementById('fut-tif-select')?.value || 'GTC';
+                estEl.innerText = `限价 [${tif}] ${lots}手 (${qtyKg}kg) · 涨跌停 [¥${(q.limitDown || 0).toFixed(2)} ~ ¥${(q.limitUp || 0).toFixed(2)}]`;
+            } else {
+                const srcLbl = document.getElementById('fut-stop-source')?.value === 'mark' ? '标记价' : '最新价';
+                estEl.innerText = `条件单监控 ${srcLbl} 触发后自动入簿撮合（有效防范单笔插针）`;
+            }
+        }
     }
 
     _renderFuturesPositionsList() {
+        this._renderFuturesLedger();
+    }
+
+    _renderFuturesLedger() {
+        const tab = this.currentFutLedgerTab || 'positions';
+        document.querySelectorAll('[data-fut-ledger]').forEach(b => b.classList.toggle('active', b.dataset.futLedger === tab));
+
         const holdList = document.getElementById('holding-futures-list');
-        const summaryEl = document.getElementById('future-positions-summary');
-        if (!holdList) return;
+        const openList = document.getElementById('fut-open-orders-list');
+        const stopList = document.getElementById('fut-stop-orders-list');
+        const fillList = document.getElementById('fut-fills-list');
+        if (holdList) holdList.classList.toggle('hidden', tab !== 'positions');
+        if (openList) openList.classList.toggle('hidden', tab !== 'orders');
+        if (stopList) stopList.classList.toggle('hidden', tab !== 'stops');
+        if (fillList) fillList.classList.toggle('hidden', tab !== 'fills');
 
         const allPositions = this.state.futures?.positions || [];
-        let totalMargin = 0;
-        let totalPnl = 0;
+        const openOrders = this.multiAgentMarket ? (this.multiAgentMarket.playerFutOrders || []).filter(o => o.remaining > 0) : [];
+        const stopOrders = this.multiAgentMarket ? this.multiAgentMarket.getAllFutStopOrders('PLAYER').filter(s => s.status === 'WATCHING') : [];
+        const fills = this.state.futures?.fills || [];
+
+        const pc = document.getElementById('fut-ledger-cnt-pos');
+        const oc = document.getElementById('fut-ledger-cnt-orders');
+        const sc = document.getElementById('fut-ledger-cnt-stops');
+        const fc = document.getElementById('fut-ledger-cnt-fills');
+        if (pc) pc.innerText = allPositions.length;
+        if (oc) oc.innerText = openOrders.length;
+        if (sc) sc.innerText = stopOrders.length;
+        if (fc) fc.innerText = fills.length;
+
+        const summaryEl = document.getElementById('future-positions-summary');
+        let totalMargin = 0, totalPnl = 0;
         allPositions.forEach(p => {
             const qq = this.state.futures?.quotes?.[p.productId];
-            const cur = qq ? qq.price : p.entryPrice;
+            const markPx = qq ? (qq.markPrice || qq.price) : p.entryPrice;
             const size = ((qq && qq.contractSize) || 100) * p.contracts;
             totalMargin += p.margin || 0;
-            totalPnl += (cur - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
+            totalPnl += (markPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
         });
-
         if (summaryEl) {
             summaryEl.innerHTML = allPositions.length
-                ? `共 ${allPositions.length} 笔持仓 · 保证金 ¥${Math.round(totalMargin).toLocaleString()} · 总浮盈亏 <b class="${totalPnl >= 0 ? 'text-up' : 'text-down'}">${totalPnl >= 0 ? '+' : ''}¥${Math.round(totalPnl).toLocaleString()}</b>`
+                ? `共 ${allPositions.length} 笔持仓 · 保证金 ¥${Math.round(totalMargin).toLocaleString()} · 标记价浮盈亏 <b class="${totalPnl >= 0 ? 'text-up' : 'text-down'}">${totalPnl >= 0 ? '+' : ''}¥${Math.round(totalPnl).toLocaleString()}</b>`
                 : '当前无持仓';
         }
 
-        const filtered = this.futuresPosFilter === 'cur'
-            ? allPositions.filter(p => p.productId === this.currentFutureProductId)
-            : allPositions;
+        if (holdList) {
+            const filtered = this.futuresPosFilter === 'cur'
+                ? allPositions.filter(p => p.productId === this.currentFutureProductId)
+                : allPositions;
+            holdList.innerHTML = filtered.length
+                ? filtered.map(p => {
+                    const qq = this.state.futures.quotes[p.productId] || { price: p.entryPrice, markPrice: p.entryPrice, contractSize: 100 };
+                    const markPx = qq.markPrice || qq.price;
+                    const c2 = this.getMarketProductConfig(p.productId) || { name: p.productId };
+                    const size = (qq.contractSize || 100) * p.contracts;
+                    const pnl = (markPx - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
+                    const roePct = ((pnl / Math.max(1, p.margin)) * 100).toFixed(1);
+                    const d2 = Math.max(0, p.deliveryDay - this.state.time.totalDaysPassed);
+                    const maintRate = p.maintenanceMarginRate || Math.max(0.03, (p.marginRate || 0.1) * 0.65);
+                    const liqPx = p.liqPrice || this.calculateLiquidationPrice(p.entryPrice, p.side, p.marginRate || 0.1, maintRate);
+                    const locked = p.lockedContracts || 0;
 
-        if (!filtered.length) {
-            holdList.innerHTML = `<div class="sub-hint" style="padding:14px;text-align:center;grid-column:1/-1;">${this.futuresPosFilter === 'cur' ? '当前所选品种暂无持仓（可点击上方“全部持仓”查看其它品种）' : '暂无任何期货持仓，可在上方选择保证金比例与手数开多/开空'}</div>`;
-            return;
+                    return `<div class="contract-card" style="flex-direction:column;align-items:stretch;">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+                            <div class="card-details">
+                                <span class="card-main-title">
+                                    ${this.getItemIcon(p.productId)} ${c2.name}
+                                    <b class="${p.side === 'long' ? 'text-up' : 'text-down'}">[${p.side === 'long' ? '多头' : '空头'} ${p.contracts}手${locked > 0 ? ` · 冻${locked}` : ''}]</b>
+                                </span>
+                                <span class="mono-num">开仓 ¥${p.entryPrice.toFixed(2)} · 标记 ¥${markPx.toFixed(2)} · 强平线 <b>¥${Number(liqPx).toFixed(2)}</b></span>
+                                <span class="mono-num">标记浮盈亏 <b class="${pnl >= 0 ? 'text-up' : 'text-down'}">${pnl >= 0 ? '+' : ''}¥${Math.round(pnl).toLocaleString()} (${pnl >= 0 ? '+' : ''}${roePct}%)</b></span>
+                                <span class="mono-num">保证金 ¥${Math.round(p.margin).toLocaleString()} · 距交割 <b>${d2}</b> 天 (${size}kg)</span>
+                            </div>
+                            <div style="display:flex;flex-direction:column;gap:5px;flex-shrink:0;">
+                                <button type="button" class="btn btn-primary btn-sm" ${p.contracts - locked <= 0 ? 'disabled' : ''} onclick="gameEngine.closeFuturesPosition('${p.id}')">市价全平</button>
+                                <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.switchFutureProduct('${p.productId}')">看K线</button>
+                            </div>
+                        </div>
+                        <div class="fut-limit-close-row">
+                            <input id="lcp-${p.id}" type="number" step="0.01" min="0.01" class="form-control" value="${qq.price.toFixed(2)}" placeholder="限价平仓价">
+                            <button type="button" class="btn btn-action btn-sm" ${p.contracts - locked <= 0 ? 'disabled' : ''} onclick="gameEngine.placeFuturesLimitClose('${p.id}', document.getElementById('lcp-${p.id}').value)">限价平仓</button>
+                        </div>
+                    </div>`;
+                }).join('')
+                : `<div class="sub-hint" style="padding:14px;text-align:center;grid-column:1/-1;">${this.futuresPosFilter === 'cur' ? '当前所选品种暂无持仓' : '暂无任何期货持仓，可在上方开仓'}</div>`;
         }
 
-        holdList.innerHTML = filtered.map(p => {
-            const qq = this.state.futures.quotes[p.productId] || { price: p.entryPrice, contractSize: 100 };
-            const c2 = this.getMarketProductConfig(p.productId) || { name: p.productId };
-            const size = (qq.contractSize || 100) * p.contracts;
-            const pnl = (qq.price - p.entryPrice) * size * (p.side === 'long' ? 1 : -1);
-            const roePct = ((pnl / Math.max(1, p.margin)) * 100).toFixed(1);
-            const d2 = Math.max(0, p.deliveryDay - this.state.time.totalDaysPassed);
-            const maintRate = p.maintenanceMarginRate || Math.max(0.03, (p.marginRate || 0.1) * 0.65);
-            const liqPx = p.liqPrice || this.calculateLiquidationPrice(p.entryPrice, p.side, p.marginRate || 0.1, maintRate);
+        if (openList) {
+            openList.innerHTML = openOrders.length
+                ? openOrders.map(o => {
+                    const unitSize = o.contractSize || 100;
+                    const act = o.positionAction === 'close' ? '平仓' : '开仓';
+                    return `<div class="player-order-row" style="grid-column:1/-1;">
+                        <span><b class="${o.side === 'buy' ? 'text-up' : 'text-down'}">${o.side === 'buy' ? '买' : '卖'}${act}</b> ${this.getItemName(o.productId)} ${Math.round(o.remaining / unitSize)}/${Math.round(o.quantity / unitSize)}手 @ <b>¥${o.price.toFixed(2)}</b> <small class="role-tag">${o.tif || 'GTC'}</small></span>
+                        <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.cancelPlayerFuturesOrder('${o.orderId}')">撤单</button>
+                    </div>`;
+                }).join('')
+                : '<div class="sub-hint" style="padding:14px;text-align:center;grid-column:1/-1;">当前无期货限价委托</div>';
+        }
 
-            return `<div class="contract-card">
-                <div class="card-details">
-                    <span class="card-main-title">
-                        ${this.getItemIcon(p.productId)} ${c2.name}
-                        <b class="${p.side === 'long' ? 'text-up' : 'text-down'}">[${p.side === 'long' ? '多头' : '空头'} ${p.contracts}手]</b>
-                    </span>
-                    <span class="mono-num">开仓 ¥${p.entryPrice.toFixed(2)} · 现价 ¥${qq.price.toFixed(2)} · 强平线 <b>¥${Number(liqPx).toFixed(2)}</b></span>
-                    <span class="mono-num">浮盈亏 <b class="${pnl >= 0 ? 'text-up' : 'text-down'}">${pnl >= 0 ? '+' : ''}¥${Math.round(pnl).toLocaleString()} (${pnl >= 0 ? '+' : ''}${roePct}%)</b></span>
-                    <span class="mono-num">保证金 ¥${Math.round(p.margin).toLocaleString()} · 距交割 <b>${d2}</b> 天 (${size}kg)</span>
-                </div>
-                <div style="display:flex;flex-direction:column;gap:5px;">
-                    <button type="button" class="btn btn-primary btn-sm" onclick="gameEngine.closeFuturesPosition('${p.id}')">平仓结算</button>
-                    <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.switchFutureProduct('${p.productId}')">看K线</button>
-                </div>
-            </div>`;
-        }).join('');
+        if (stopList) {
+            stopList.innerHTML = stopOrders.length
+                ? stopOrders.map(s => {
+                    const unitSize = s.contractSize || 100;
+                    const dir = s.triggerDirection === 'gte' ? '≥' : '≤';
+                    const src = s.triggerSource === 'mark' ? '标记价' : '最新价';
+                    return `<div class="player-order-row" style="grid-column:1/-1;">
+                        <span><b class="${s.side === 'buy' ? 'text-up' : 'text-down'}">${s.side === 'buy' ? '买' : '卖'}开</b> ${this.getItemName(s.productId)} ${Math.round(s.quantity / unitSize)}手 · ${src}${dir}¥${s.triggerPrice.toFixed(2)} (${s.type === 'STOP_LIMIT' ? '限价¥' + s.limitPrice.toFixed(2) : '市价'})</span>
+                        <button type="button" class="btn btn-secondary btn-tiny" onclick="gameEngine.cancelPlayerFuturesStopOrder('${s.orderId}')">撤单</button>
+                    </div>`;
+                }).join('')
+                : '<div class="sub-hint" style="padding:14px;text-align:center;grid-column:1/-1;">当前无期货条件单</div>';
+        }
+
+        if (fillList) {
+            fillList.innerHTML = fills.length
+                ? fills.slice(0, 30).map(f => {
+                    const tStr = typeof formatClock === 'function' ? formatClock(f.ts) : '';
+                    const pnlTxt = f.action === '平仓' || f.action === '强平' ? ` · 盈亏<b class="${f.pnl >= 0 ? 'text-up' : 'text-down'}">${f.pnl >= 0 ? '+' : ''}¥${f.pnl}</b>` : '';
+                    return `<div class="player-order-row mono-num" style="grid-column:1/-1;">
+                        <span><small style="opacity:.6">${tStr}</small> <b class="${f.side === 'buy' ? 'text-up' : 'text-down'}">${f.action}</b> ${this.getItemName(f.prodId)} ${f.qty}kg @ <b>¥${Number(f.price).toFixed(2)}</b> <small class="role-tag ${f.role}">${f.tag || (f.role === 'maker' ? 'M' : 'T')}</small>${pnlTxt}</span>
+                        <span style="opacity:.8">费¥${f.fee}</span>
+                    </div>`;
+                }).join('')
+                : '<div class="sub-hint" style="padding:14px;text-align:center;grid-column:1/-1;">暂无期货成交明细</div>';
+        }
     }
 
     switchFutureProduct(prodId) {
@@ -4266,6 +5074,12 @@ class GameEngine {
         if (vol) vol.innerText = (selected.volume || 0).toLocaleString();
         const oi = document.getElementById('future-oi-val');
         if (oi) oi.innerText = (selected.openInterest || 0).toLocaleString();
+        const markEl = document.getElementById('future-mark-val');
+        if (markEl) markEl.innerText = `¥${Number(selected.markPrice || selected.price).toFixed(2)}`;
+        const idxEl = document.getElementById('future-index-val');
+        if (idxEl) idxEl.innerText = `¥${Number(selected.indexPrice || basisRef).toFixed(2)}`;
+        const insEl = document.getElementById('future-insurance-val');
+        if (insEl) insEl.innerText = `¥${Math.round(this.state.futures.insuranceFund || 500000).toLocaleString()}`;
 
         const label = document.getElementById('future-current-label');
         if (label) label.innerText = `· ${cfg.icon} ${cfg.name}`;
@@ -4801,9 +5615,30 @@ class GameEngine {
         document.getElementById('trade-buy-amount')?.addEventListener('input', () => this.updateSpotTradeEstimate());
         document.getElementById('trade-sell-amount')?.addEventListener('input', () => this.updateSpotTradeEstimate());
 
-        // 限价买卖与全部撤单按钮
+        // 现货订单类型切换 (市价 / 限价 / 条件)
+        document.querySelectorAll('[data-spot-otype]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                window.soundEngine.playClick();
+                this.setSpotOrderType(btn.dataset.spotOtype);
+            });
+        });
+        // 现货账本页签切换 (当前委托 / 条件单 / 成交明细)
+        document.querySelectorAll('[data-spot-ledger]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                window.soundEngine.playClick();
+                this.currentSpotLedgerTab = btn.dataset.spotLedger;
+                this._renderSpotLedger();
+            });
+        });
+        document.getElementById('spot-tif-select')?.addEventListener('change', () => this.updateSpotTradeEstimate());
+        document.getElementById('limit-order-price')?.addEventListener('input', () => this.updateSpotTradeEstimate());
+        document.getElementById('limit-order-qty')?.addEventListener('input', () => this.updateSpotTradeEstimate());
+
+        // 限价/条件买卖与全部撤单按钮
         document.getElementById('btn-limit-buy')?.addEventListener('click', () => this.placeSpotLimitOrder('buy'));
         document.getElementById('btn-limit-sell')?.addEventListener('click', () => this.placeSpotLimitOrder('sell'));
+        document.getElementById('btn-stop-buy')?.addEventListener('click', () => this.placeSpotStopOrder('buy'));
+        document.getElementById('btn-stop-sell')?.addEventListener('click', () => this.placeSpotStopOrder('sell'));
         document.getElementById('btn-cancel-all-orders')?.addEventListener('click', () => this.cancelAllPlayerLimitOrders());
 
         // 期货下单与快捷手数
@@ -4835,14 +5670,28 @@ class GameEngine {
             this._refreshFuturesOrderPreview(this.currentFutureProductId);
         });
 
-        document.getElementById('btn-fut-open-long')?.addEventListener('click', () => {
-            const qty = parseInt(document.getElementById('future-order-qty')?.value || '1', 10);
-            this.openFuturesPosition(this.currentFutureProductId, 'long', qty);
+        // 期货订单类型切换 (市价 / 限价 / 条件)
+        document.querySelectorAll('[data-fut-otype]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                window.soundEngine.playClick();
+                this.setFutOrderType(btn.dataset.futOtype);
+            });
         });
-        document.getElementById('btn-fut-open-short')?.addEventListener('click', () => {
-            const qty = parseInt(document.getElementById('future-order-qty')?.value || '1', 10);
-            this.openFuturesPosition(this.currentFutureProductId, 'short', qty);
+        // 期货账本页签切换 (持仓 / 委托 / 条件单 / 成交明细)
+        document.querySelectorAll('[data-fut-ledger]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                window.soundEngine.playClick();
+                this.currentFutLedgerTab = btn.dataset.futLedger;
+                this._renderFuturesLedger();
+            });
         });
+        document.getElementById('fut-limit-price')?.addEventListener('input', () => this._refreshFuturesOrderPreview(this.currentFutureProductId));
+        document.getElementById('fut-tif-select')?.addEventListener('change', () => this._refreshFuturesOrderPreview(this.currentFutureProductId));
+        document.getElementById('fut-stop-source')?.addEventListener('change', () => this._refreshFuturesOrderPreview(this.currentFutureProductId));
+        document.getElementById('btn-fut-cancel-all-orders')?.addEventListener('click', () => this.cancelAllPlayerFuturesOrders());
+
+        document.getElementById('btn-fut-open-long')?.addEventListener('click', () => this.submitFuturesOrder('buy'));
+        document.getElementById('btn-fut-open-short')?.addEventListener('click', () => this.submitFuturesOrder('sell'));
 
         // 期货持仓筛选与一键全平
         document.getElementById('btn-fut-filter-all')?.addEventListener('click', (e) => {
@@ -5227,999 +6076,7 @@ class GameEngine {
     }
 }
 
-// ==========================================
-// 15. 多智能体全品类深度交易市场引擎 V3
-// - 修复 Bug #1：完整覆盖全部 57 种现货商品（17农产品 + 19深加工品 + 4农资 + 17良种）与 36 种期货合约
-// - 修复 Bug #5：统一做市商双边盘口中心价，杜绝买一卖一交叉自成交与高频对象暴涨
-// ==========================================
-const REGION_NEWS_POOL = {
-    local: [
-        { title: '本地农贸检疫抽检', bias: -0.008, vol: 1.08, desc: '集市抽检趋严，短线流通放缓' },
-        { title: '乡镇采购补贴发放', bias: 0.011, vol: 1.05, desc: '本地农资与农产品采购补贴刺激买盘' },
-        { title: '田间冷链专线开通', bias: 0.005, vol: 0.96, desc: '集市损耗下降，交投活跃' },
-        { title: '周边村社集中上市', bias: -0.009, vol: 1.08, desc: '周边农户供应增加，现货温和承压' },
-        { title: '节庆农贸备货启动', bias: 0.014, vol: 1.18, desc: '本地餐饮与家庭备货推高需求' }
-    ],
-    city: [
-        { title: '省城批发冷库满仓', bias: -0.011, vol: 1.12, desc: '库存充裕短暂压制批发报价' },
-        { title: '连锁商超集中补货', bias: 0.016, vol: 1.22, desc: '商超订单放量推升大宗需求' },
-        { title: '城际干线限行', bias: 0.010, vol: 1.25, desc: '到货速度放缓，短线现货偏紧' },
-        { title: '发改委保供稳价倡议', bias: -0.005, vol: 0.92, desc: '政策平抑过度投机波动' },
-        { title: '会展餐饮旺季拉动', bias: 0.013, vol: 1.12, desc: '餐饮及深加工品采购激增' }
-    ],
-    port: [
-        { title: '国际海运指数上调', bias: 0.018, vol: 1.35, desc: '远洋到岸成本显著上升' },
-        { title: '海外出口配额传闻', bias: 0.015, vol: 1.30, desc: '出口买盘预期推升港口报价' },
-        { title: '跨境汇率双向波动', bias: 0.002, vol: 1.40, desc: '汇率波动放大港口套利空间' },
-        { title: '港口检疫通关放缓', bias: 0.011, vol: 1.25, desc: '进口卸货延迟，港口现货偏紧' },
-        { title: '海外丰产货轮抵港', bias: -0.019, vol: 1.35, desc: '大宗进口到港冲击港口卖盘' }
-    ],
-    factory: [
-        { title: '深加工园区满负荷开工', bias: 0.014, vol: 1.15, desc: '原料与包装农资采购积极' },
-        { title: '环保节能轮休通知', bias: -0.009, vol: 1.15, desc: '部分产线检修，短线原料需求放缓' },
-        { title: '预制菜与礼盒订单回流', bias: 0.018, vol: 1.22, desc: '加工成品订单火爆拉动全产业链' },
-        { title: '工业能源成本回落', bias: -0.005, vol: 0.95, desc: '加工能耗下降传导至终端' },
-        { title: '高品质农产溢价扩大', bias: 0.009, vol: 1.08, desc: '园区提高优品收购标准与溢价' }
-    ]
-};
-
-class VirtualTrader {
-    constructor(id, type, name, capital, marketId) {
-        this.agentId = id;
-        this.type = type;
-        this.name = name;
-        this.homeMarket = marketId;
-        this.initialCapital = capital;
-        this.cash = capital;
-        this.availableCash = capital;
-        this.positions = {};
-        this.realizedPnL = 0;
-        this.fomoLevel = Math.random() * 0.8;
-        this.panicLevel = Math.random() * 0.7;
-        this.tradingFrequency = 0.1 + Math.random() * 0.45;
-        this.preferredProducts = [];
-        this.nextDecisionAt = 0;
-        this.reactionMs = 150 + Math.floor(Math.random() * 2500);
-        this.isMarketMaker = type === 'market_maker';
-    }
-}
-
-class SimpleOrderBook {
-    constructor(key) {
-        this.key = key;
-        this.bids = [];
-        this.asks = [];
-        this.lastTradePrice = null;
-        this.lastTradeQty = 0;
-        this.lastTradeTs = 0;
-        this.trades = [];
-        this.dayVolume = 0;
-        this.dayHigh = null;
-        this.dayLow = null;
-    }
-
-    depth(side, levels = 10) {
-        const arr = side === 'buy' ? this.bids : this.asks;
-        const map = new Map();
-        for (const o of arr) {
-            if (o.remaining <= 0) continue;
-            const p = +Number(o.price).toFixed(2);
-            map.set(p, (map.get(p) || 0) + o.remaining);
-        }
-        const sorted = [...map.entries()].sort((a, b) => (side === 'buy' ? b[0] - a[0] : a[0] - b[0]));
-        return sorted.slice(0, levels).map(([price, qty]) => ({ price, qty }));
-    }
-
-    totalQty(side) {
-        const arr = side === 'buy' ? this.bids : this.asks;
-        return arr.reduce((s, o) => s + Math.max(0, o.remaining), 0);
-    }
-
-    addOrder(order) {
-        const book = order.side === 'buy' ? this.bids : this.asks;
-        book.push(order);
-        if (order.side === 'buy') {
-            this.bids.sort((a, b) => b.price - a.price || a.ts - b.ts);
-        } else {
-            this.asks.sort((a, b) => a.price - b.price || a.ts - b.ts);
-        }
-    }
-
-    match() {
-        const fills = [];
-        while (this.bids.length && this.asks.length) {
-            const bid = this.bids[0];
-            const ask = this.asks[0];
-            if (bid.price + 1e-9 < ask.price) break;
-            const qty = Math.min(bid.remaining, ask.remaining);
-            const price = bid.ts <= ask.ts ? bid.price : ask.price;
-            const activeSide = bid.ts >= ask.ts ? 'buy' : 'sell';
-            fills.push({
-                key: this.key,
-                price,
-                qty,
-                side: activeSide,
-                buyAgent: bid.agentId,
-                sellAgent: ask.agentId,
-                buyOrder: bid,
-                sellOrder: ask,
-                ts: Date.now(),
-                isFutures: !!bid.isFutures
-            });
-            bid.remaining -= qty;
-            ask.remaining -= qty;
-            this.lastTradePrice = price;
-            this.lastTradeQty = qty;
-            this.lastTradeTs = Date.now();
-            this.dayVolume += qty;
-            this.dayHigh = this.dayHigh == null ? price : Math.max(this.dayHigh, price);
-            this.dayLow = this.dayLow == null ? price : Math.min(this.dayLow, price);
-            this.trades.push(fills[fills.length - 1]);
-            if (this.trades.length > 80) this.trades.shift();
-            if (bid.remaining <= 0) this.bids.shift();
-            if (ask.remaining <= 0) this.asks.shift();
-        }
-        return fills;
-    }
-}
-
-class MultiAgentMarket {
-    constructor(game) {
-        this.game = game;
-        this.agents = [];
-        this.spotBooks = {};
-        this.futBooks = {};
-        this.orderSeq = 1;
-        this.simTimeMs = 0;
-        this._lastQuoteRefreshMs = -9999;
-        this.regionEvents = {};
-        this.futuresState = {};
-        this.tradeTape = [];
-        this.tickKlines = {};
-        this.crossBias = {};
-        this.playerOrders = [];
-        this.types = [
-            { type: 'retail', name: '农户散户', capital: [1200, 6000], freq: 0.22 },
-            { type: 'conservative', name: '稳健商贩', capital: [4000, 15000], freq: 0.08 },
-            { type: 'aggressive', name: '游资投机', capital: [3000, 16000], freq: 0.36 },
-            { type: 'trend', name: '趋势基金', capital: [8000, 35000], freq: 0.24 },
-            { type: 'mean_reversion', name: '价值回归', capital: [6000, 25000], freq: 0.20 },
-            { type: 'fomo', name: '追涨散户', capital: [2000, 9000], freq: 0.38 },
-            { type: 'panic', name: '情绪盘', capital: [2000, 10000], freq: 0.28 },
-            { type: 'long_term', name: '产业长线', capital: [15000, 65000], freq: 0.06 },
-            { type: 'market_maker', name: '核心做市商', capital: [80000, 260000], freq: 0.85 },
-            { type: 'institution', name: '农垦机构', capital: [90000, 320000], freq: 0.12 },
-            { type: 'whale', name: '粮商大户', capital: [55000, 180000], freq: 0.14 },
-            { type: 'arbitrage', name: '跨市套利', capital: [40000, 140000], freq: 0.34 }
-        ];
-    }
-
-    bootstrap(nPerMarket = 16) {
-        this.agents = [];
-        this.spotBooks = {};
-        this.futBooks = {};
-        this.playerOrders = [];
-
-        // 修复 Bug #1：全量获取全部 57 种现货商品与全部 36 种期货标的！
-        const allSpotProducts = this.game.getAllMarketProductIds();
-        const allFutProducts = this.game.getAllFuturesProductIds();
-        const markets = MARKETS_CONFIG;
-
-        markets.forEach(m => {
-            this.regionEvents[m.id] = null;
-            const roster = [];
-            for (let i = 0; i < 2; i++) roster.push(this.types.find(t => t.type === 'market_maker'));
-            for (let i = 0; i < nPerMarket - 2; i++) roster.push(this.types[i % this.types.length]);
-
-            roster.forEach((t, i) => {
-                const cap = t.capital[0] + Math.random() * (t.capital[1] - t.capital[0]);
-                const a = new VirtualTrader(
-                    `${m.id}_A${i + 1}`,
-                    t.type,
-                    `${(m.shortName || m.name).slice(0, 4)}-${t.name}${i + 1}`,
-                    Math.round(cap * (t.type === 'market_maker' ? 3 : 1)),
-                    m.id
-                );
-                a.tradingFrequency = t.type === 'market_maker' ? 0.95 : Math.min(0.85, t.freq * (0.85 + Math.random() * 0.3));
-                a.preferredProducts = allSpotProducts;
-                a.reactionMs = t.type === 'market_maker' ? 80 : 120 + Math.random() * 900;
-                a.isMarketMaker = t.type === 'market_maker';
-
-                allSpotProducts.forEach(pid => {
-                    const px = this.game.state?.markets?.[m.id]?.currentPrices?.[pid] || this.game.getRawMarketPrice(pid, m.id) || 15;
-                    const qty = t.type === 'market_maker' ? 2500 : Math.floor(80 + Math.random() * 450);
-                    a.positions[pid] = { qty, avgPrice: px };
-                });
-                this.agents.push(a);
-            });
-
-            allSpotProducts.forEach(pid => {
-                const key = `${m.id}|${pid}`;
-                const book = new SimpleOrderBook(key);
-                const p = this.game.state?.markets?.[m.id]?.currentPrices?.[pid] || this.game.getRawMarketPrice(pid, m.id) || 15;
-                book.lastTradePrice = +Number(p).toFixed(2);
-                book.dayHigh = book.lastTradePrice;
-                book.dayLow = book.lastTradePrice;
-                this.spotBooks[key] = book;
-            });
-        });
-
-        allFutProducts.forEach(pid => {
-            const book = new SimpleOrderBook('FUT|' + pid);
-            const spots = markets.map(m => this.game.state?.markets?.[m.id]?.currentPrices?.[pid]).filter(x => x > 0);
-            const anchor = spots.length ? spots.reduce((a, b) => a + b, 0) / spots.length : 15;
-            const initPx = +(anchor * (1 + (Math.random() - 0.5) * 0.008)).toFixed(2);
-            book.lastTradePrice = initPx;
-            book.dayHigh = initPx;
-            book.dayLow = initPx;
-            this.futBooks[pid] = book;
-            const existingQuote = this.game.state?.futures?.quotes?.[pid];
-            this.futuresState[pid] = {
-                price: initPx,
-                basis: 0,
-                oi: existingQuote?.openInterest || 800 + Math.floor(Math.random() * 2000),
-                volume: existingQuote?.volume || 0,
-                previousPrice: existingQuote?.previousPrice || initPx
-            };
-        });
-
-        // 恢复存档中的玩家限价挂单
-        if (Array.isArray(this.game.state?.spotLimitOrders)) {
-            this.game.state.spotLimitOrders.forEach(saved => {
-                if (saved && saved.remaining > 0) {
-                    const book = this.spotBooks[this._bookKey(saved.marketId, saved.productId)];
-                    if (book) {
-                        const order = {
-                            orderId: saved.orderId || 'P' + (this.orderSeq++),
-                            agentId: 'PLAYER',
-                            productId: saved.productId,
-                            marketId: saved.marketId,
-                            side: saved.side,
-                            price: +Number(saved.price).toFixed(2),
-                            quantity: saved.quantity,
-                            remaining: saved.remaining,
-                            frozenCash: saved.frozenCash || 0,
-                            ts: this.simTimeMs,
-                            isFutures: false,
-                            isPlayer: true
-                        };
-                        book.addOrder(order);
-                        this.playerOrders.push(order);
-                    }
-                }
-            });
-        }
-
-        this._seedMarketMakerQuotes(true);
-        this._forceNoiseTrades(2);
-        this._matchAll();
-        this._syncAllPricesToGame();
-    }
-
-    tick(dtSec) {
-        this.simTimeMs += dtSec * 1000;
-        this._maybeSpawnRegionNews();
-
-        // 每 400ms 刷新一次做市商双边挂单深度，避免每 100ms 全量重铺造成抖动与自成交
-        if (this.simTimeMs - this._lastQuoteRefreshMs >= 400) {
-            this._lastQuoteRefreshMs = this.simTimeMs;
-            this._seedMarketMakerQuotes(false);
-        }
-
-        this._agentDecisions();
-        this._forceNoiseTrades(1);
-        this._matchAll();
-        this._spotFuturesFeedback();
-        this._syncAllPricesToGame();
-        this._rebalanceMMInventory();
-    }
-
-    // 修复 Bug #5：每个订单簿围绕唯一公允中心价生成严格不交叉的买1~买10与卖1~卖10
-    _seedMarketMakerQuotes(fullInit = false) {
-        const allSpotProducts = this.game.getAllMarketProductIds();
-        const activeSpotProd = document.getElementById('crop-market-select')?.value || 'wheat';
-        const activeFutProd = this.game.currentFutureProductId || 'wheat';
-
-        MARKETS_CONFIG.forEach(mcfg => {
-            const marketId = mcfg.id;
-            const mm = this.agents.find(a => a.homeMarket === marketId && a.isMarketMaker);
-            if (!mm) return;
-
-            const levels = mcfg.bookLevels || 10;
-            const depthScale = mcfg.depthScale || 1;
-            const spreadScale = mcfg.spreadScale || 1;
-            const event = this.regionEvents[marketId];
-            const volMul = (event ? event.vol : 1) * (1 + (mcfg.volatility || 0.1) * 1.5);
-            const newsBias = event ? event.bias : 0;
-
-            allSpotProducts.forEach(prodId => {
-                // 非初始化时，优先高频刷新当前正在观察的品种，其余品种按概率轮询刷新以降低 CPU 开销
-                if (!fullInit && prodId !== activeSpotProd && Math.random() > 0.25) return;
-
-                const book = this.spotBooks[this._bookKey(marketId, prodId)];
-                if (!book) return;
-
-                book.bids = book.bids.filter(o => !o.isMM);
-                book.asks = book.asks.filter(o => !o.isMM);
-
-                const crossKey = marketId + '|' + prodId;
-                const cross = this.crossBias[crossKey] || 0;
-                const cfg = this.game.getMarketProductConfig(prodId);
-                const baseAnchor = cfg?.basePrice || cfg?.price || 10;
-                let rawMid = this._mid(book);
-                if (!(rawMid > 0)) rawMid = baseAnchor;
-                // 温和均值回归防止价格失控漂移
-                const revert = ((baseAnchor - rawMid) / Math.max(1, baseAnchor)) * 0.008;
-                const mid = Math.max(0.5, rawMid * (1 + newsBias * 0.18 + cross + revert));
-
-                const halfSpread = Math.max(0.01, mid * (0.0015 + Math.random() * 0.0025) * spreadScale * volMul);
-                const step = Math.max(0.01, mid * 0.0018 * spreadScale);
-
-                for (let lvl = 0; lvl < levels; lvl++) {
-                    const q = Math.max(8, Math.floor((22 + Math.random() * 50 + lvl * 15) * depthScale));
-                    const bidPx = +Math.max(0.2, mid - halfSpread - lvl * step).toFixed(2);
-                    const askPx = +Math.max(bidPx + 0.01, mid + halfSpread + lvl * step).toFixed(2);
-
-                    book.bids.push({
-                        orderId: 'MMB_' + (this.orderSeq++),
-                        agentId: mm.agentId,
-                        productId: prodId,
-                        marketId,
-                        side: 'buy',
-                        price: bidPx,
-                        quantity: q,
-                        remaining: q,
-                        ts: this.simTimeMs,
-                        isFutures: false,
-                        isMM: true
-                    });
-                    book.asks.push({
-                        orderId: 'MMA_' + (this.orderSeq++),
-                        agentId: mm.agentId,
-                        productId: prodId,
-                        marketId,
-                        side: 'sell',
-                        price: askPx,
-                        quantity: q,
-                        remaining: q,
-                        ts: this.simTimeMs,
-                        isFutures: false,
-                        isMM: true
-                    });
-                }
-                book.bids.sort((a, b) => b.price - a.price || a.ts - b.ts);
-                book.asks.sort((a, b) => a.price - b.price || a.ts - b.ts);
-            });
-        });
-
-        // 期货盘口做市报价
-        const anyMM = this.agents.find(a => a.isMarketMaker);
-        if (anyMM) {
-            Object.keys(this.futBooks).forEach(prodId => {
-                if (!fullInit && prodId !== activeFutProd && Math.random() > 0.30) return;
-                const futBook = this.futBooks[prodId];
-                if (!futBook) return;
-                futBook.bids = futBook.bids.filter(o => !o.isMM);
-                futBook.asks = futBook.asks.filter(o => !o.isMM);
-
-                const spotAnchor = this._multiMarketSpotAnchor(prodId) || this._mid(futBook);
-                const fmid = Math.max(0.5, this._mid(futBook) * 0.85 + spotAnchor * 0.15);
-                const halfS = Math.max(0.01, fmid * 0.0018);
-                const step = Math.max(0.01, fmid * 0.0016);
-
-                for (let lvl = 0; lvl < 10; lvl++) {
-                    const fq = Math.max(10, Math.floor(25 + Math.random() * 60 + lvl * 18));
-                    const bidPx = +Math.max(0.2, fmid - halfS - lvl * step).toFixed(2);
-                    const askPx = +Math.max(bidPx + 0.01, fmid + halfS + lvl * step).toFixed(2);
-                    futBook.bids.push({
-                        orderId: 'FMMB_' + (this.orderSeq++),
-                        agentId: anyMM.agentId,
-                        productId: prodId,
-                        side: 'buy',
-                        price: bidPx,
-                        quantity: fq,
-                        remaining: fq,
-                        ts: this.simTimeMs,
-                        isFutures: true,
-                        isMM: true
-                    });
-                    futBook.asks.push({
-                        orderId: 'FMMA_' + (this.orderSeq++),
-                        agentId: anyMM.agentId,
-                        productId: prodId,
-                        side: 'sell',
-                        price: askPx,
-                        quantity: fq,
-                        remaining: fq,
-                        ts: this.simTimeMs,
-                        isFutures: true,
-                        isMM: true
-                    });
-                }
-                futBook.bids.sort((a, b) => b.price - a.price || a.ts - b.ts);
-                futBook.asks.sort((a, b) => a.price - b.price || a.ts - b.ts);
-            });
-        }
-
-        Object.keys(this.crossBias).forEach(k => {
-            this.crossBias[k] *= 0.90;
-            if (Math.abs(this.crossBias[k]) < 0.0002) delete this.crossBias[k];
-        });
-    }
-
-    _forceNoiseTrades(rounds = 1) {
-        const allSpotProducts = this.game.getAllMarketProductIds();
-        const allFutProducts = Object.keys(this.futBooks);
-        const activeSpotProd = document.getElementById('crop-market-select')?.value || 'wheat';
-        const activeFutProd = this.game.currentFutureProductId || 'wheat';
-
-        for (let r = 0; r < rounds; r++) {
-            MARKETS_CONFIG.forEach(m => {
-                const traders = this.agents.filter(a => a.homeMarket === m.id && !a.isMarketMaker);
-                if (!traders.length) return;
-
-                // 确保当前玩家正在查看的商品每秒都有活跃成交流和秒级K线跳动
-                const targets = [activeSpotProd, allSpotProducts[Math.floor(Math.random() * allSpotProducts.length)]];
-                targets.forEach(prodId => {
-                    const book = this.spotBooks[this._bookKey(m.id, prodId)];
-                    if (!book) return;
-                    const agent = traders[Math.floor(Math.random() * traders.length)];
-                    const ev = this.regionEvents[m.id];
-                    const buyProb = 0.5 + (ev ? ev.bias * 4 : 0);
-                    const side = Math.random() < buyProb ? 'buy' : 'sell';
-                    const qty = Math.max(2, Math.floor(4 + Math.random() * 38));
-
-                    if (side === 'buy' && book.asks.length) {
-                        this._submitSpot(agent, m.id, prodId, 'buy', book.asks[0].price, qty);
-                    } else if (side === 'sell' && book.bids.length) {
-                        this._submitSpot(agent, m.id, prodId, 'sell', book.bids[0].price, qty);
-                    }
-                });
-            });
-
-            // 期货活跃成交驱动秒级K线
-            const futTargets = [activeFutProd, allFutProducts[Math.floor(Math.random() * allFutProducts.length)]];
-            futTargets.forEach(prodId => {
-                const futBook = this.futBooks[prodId];
-                if (!futBook) return;
-                const agent = this.agents[Math.floor(Math.random() * this.agents.length)];
-                if (!agent) return;
-                const qty = 5 + Math.floor(Math.random() * 35);
-                if (Math.random() > 0.495 && futBook.asks.length) {
-                    this._submitFut(agent, prodId, 'buy', futBook.asks[0].price, qty);
-                } else if (futBook.bids.length) {
-                    this._submitFut(agent, prodId, 'sell', futBook.bids[0].price, qty);
-                }
-            });
-        }
-    }
-
-    _rebalanceMMInventory() {
-        this.agents.filter(a => a.isMarketMaker).forEach(agent => {
-            if (agent.cash < agent.initialCapital * 0.25) {
-                agent.cash = agent.initialCapital;
-                agent.availableCash = agent.cash;
-            }
-        });
-    }
-
-    _maybeSpawnRegionNews() {
-        MARKETS_CONFIG.forEach(m => {
-            const cur = this.regionEvents[m.id];
-            if (cur && this.simTimeMs < cur.expireAt) return;
-            if (Math.random() > 0.012) return;
-            const pool = REGION_NEWS_POOL[m.id] || REGION_NEWS_POOL.local;
-            const n = pool[Math.floor(Math.random() * pool.length)];
-            this.regionEvents[m.id] = {
-                title: n.title,
-                bias: n.bias,
-                vol: n.vol,
-                desc: n.desc,
-                expireAt: this.simTimeMs + 12000 + Math.random() * 15000
-            };
-            try {
-                this.game.addNews?.(`🏛 ${m.name}·${n.title}`, n.desc);
-            } catch (e) {}
-        });
-    }
-
-    _bookKey(marketId, prodId) {
-        return `${marketId}|${prodId}`;
-    }
-
-    _mid(book) {
-        if (book.lastTradePrice != null) return book.lastTradePrice;
-        if (book.bids[0] && book.asks[0]) return (book.bids[0].price + book.asks[0].price) / 2;
-        if (book.bids[0]) return book.bids[0].price;
-        if (book.asks[0]) return book.asks[0].price;
-        return 10;
-    }
-
-    _multiMarketSpotAnchor(prodId) {
-        let sum = 0, wsum = 0;
-        MARKETS_CONFIG.forEach(m => {
-            const book = this.spotBooks[this._bookKey(m.id, prodId)];
-            if (!book || book.lastTradePrice == null) return;
-            const w = 1 + Math.log10(1 + (book.dayVolume || 0));
-            const regionW = m.id === 'port' ? 1.35 : m.id === 'city' ? 1.2 : m.id === 'factory' ? 1.1 : 1.0;
-            sum += book.lastTradePrice * w * regionW;
-            wsum += w * regionW;
-        });
-        return wsum > 0 ? sum / wsum : null;
-    }
-
-    _agentDecisions() {
-        const now = this.simTimeMs;
-        const allSpotProducts = this.game.getAllMarketProductIds();
-        this.agents.forEach(agent => {
-            if (agent.isMarketMaker) return;
-            if (now < agent.nextDecisionAt) return;
-            agent.nextDecisionAt = now + agent.reactionMs * (0.6 + Math.random() * 0.8);
-            if (Math.random() > Math.min(0.85, agent.tradingFrequency)) return;
-
-            const prodId = allSpotProducts[Math.floor(Math.random() * allSpotProducts.length)];
-            const marketId = agent.homeMarket;
-            const spotBook = this.spotBooks[this._bookKey(marketId, prodId)];
-            if (!spotBook) return;
-            const event = this.regionEvents[marketId];
-            const newsBias = event ? event.bias : 0;
-            const mid = this._mid(spotBook);
-            const ret = this._recentReturn(spotBook);
-
-            let side = Math.random() < 0.5 + newsBias * 4 + ret * 2 ? 'buy' : 'sell';
-            let price = mid * (1 + (Math.random() - 0.5) * 0.008);
-            let qty = Math.max(3, Math.floor(6 + Math.random() * 45));
-
-            if (Math.random() < 0.45) {
-                if (side === 'buy' && spotBook.asks[0]) price = spotBook.asks[0].price;
-                else if (side === 'sell' && spotBook.bids[0]) price = spotBook.bids[0].price;
-            }
-            this._submitSpot(agent, marketId, prodId, side, +Math.max(0.3, price).toFixed(2), qty);
-        });
-    }
-
-    _submitSpot(agent, marketId, prodId, side, price, qty) {
-        if (qty < 1 || price <= 0) return;
-        const key = this._bookKey(marketId, prodId);
-        if (!this.spotBooks[key]) this.spotBooks[key] = new SimpleOrderBook(key);
-        this.spotBooks[key].addOrder({
-            orderId: 'S' + (this.orderSeq++),
-            agentId: agent.agentId,
-            productId: prodId,
-            marketId,
-            side,
-            price: +Number(price).toFixed(2),
-            quantity: qty,
-            remaining: qty,
-            ts: this.simTimeMs,
-            isFutures: false
-        });
-    }
-
-    _submitFut(agent, prodId, side, price, qty) {
-        if (qty < 1 || price <= 0) return;
-        if (!this.futBooks[prodId]) this.futBooks[prodId] = new SimpleOrderBook('FUT|' + prodId);
-        this.futBooks[prodId].addOrder({
-            orderId: 'F' + (this.orderSeq++),
-            agentId: agent.agentId,
-            productId: prodId,
-            side,
-            price: +Number(price).toFixed(2),
-            quantity: qty,
-            remaining: qty,
-            ts: this.simTimeMs,
-            isFutures: true
-        });
-    }
-
-    // 非破坏性模拟市价单吃单成本与滑点
-    simulateMarketOrder(marketId, prodId, side, qty) {
-        const book = this.spotBooks[this._bookKey(marketId, prodId)];
-        if (!book) return { filled: 0, avgPrice: 0, cost: 0, slippagePct: 0 };
-        const levels = side === 'buy' ? book.asks : book.bids;
-        if (!levels.length) return { filled: 0, avgPrice: 0, cost: 0, slippagePct: 0 };
-
-        const refPx = levels[0].price;
-        let rem = qty;
-        let filled = 0;
-        let cost = 0;
-        for (const o of levels) {
-            if (rem <= 0) break;
-            if (o.remaining <= 0) continue;
-            const take = Math.min(rem, o.remaining);
-            filled += take;
-            cost += take * o.price;
-            rem -= take;
-        }
-        // 若盘口深度被吃穿，剩余部分按最后一档延伸价估算，确保大单永远可成交并体现真实大额冲击
-        if (rem > 0) {
-            const lastPx = levels[levels.length - 1].price;
-            const extraPx = +(lastPx * (side === 'buy' ? 1.015 : 0.985)).toFixed(2);
-            filled += rem;
-            cost += rem * extraPx;
-        }
-        const avgPrice = filled > 0 ? cost / filled : refPx;
-        const slippagePct = refPx > 0 ? (Math.abs(avgPrice - refPx) / refPx) * 100 : 0;
-        return { filled, avgPrice, cost, slippagePct };
-    }
-
-    executePlayerMarketOrder(marketId, prodId, side, qty) {
-        const book = this.spotBooks[this._bookKey(marketId, prodId)];
-        if (!book) return { ok: false, reason: '无市场订单簿', filled: 0, avgPrice: 0, cost: 0 };
-        let remaining = qty;
-        let filled = 0;
-        let cost = 0;
-        const levels = side === 'buy' ? book.asks : book.bids;
-
-        while (remaining > 0 && levels.length) {
-            const top = levels[0];
-            if (top.remaining <= 0) {
-                levels.shift();
-                continue;
-            }
-            const take = Math.min(remaining, top.remaining);
-            const px = top.price;
-            top.remaining -= take;
-            remaining -= take;
-            filled += take;
-            cost += px * take;
-
-            book.lastTradePrice = px;
-            book.lastTradeQty = take;
-            book.lastTradeTs = Date.now();
-            book.dayVolume += take;
-            book.dayHigh = book.dayHigh == null ? px : Math.max(book.dayHigh, px);
-            book.dayLow = book.dayLow == null ? px : Math.min(book.dayLow, px);
-            book.trades.push({
-                key: book.key,
-                price: px,
-                qty: take,
-                side,
-                buyAgent: side === 'buy' ? 'PLAYER' : top.agentId,
-                sellAgent: side === 'sell' ? 'PLAYER' : top.agentId,
-                ts: Date.now(),
-                isFutures: false
-            });
-            if (book.trades.length > 80) book.trades.shift();
-            this._recordTradeKline(marketId + '|' + prodId, px, take, false);
-            this._propagateCrossMarket(marketId, prodId, px, take, side);
-            if (top.remaining <= 0) levels.shift();
-        }
-
-        // 若吃穿全部十档，由做市商流动性池在延伸档位承接剩余数量
-        if (remaining > 0) {
-            const fallbackPx = +(
-                (book.lastTradePrice || 10) * (side === 'buy' ? 1.012 : 0.988)
-            ).toFixed(2);
-            filled += remaining;
-            cost += fallbackPx * remaining;
-            book.lastTradePrice = fallbackPx;
-            book.lastTradeQty = remaining;
-            book.dayVolume += remaining;
-            book.trades.push({
-                key: book.key,
-                price: fallbackPx,
-                qty: remaining,
-                side,
-                buyAgent: side === 'buy' ? 'PLAYER' : 'MM_POOL',
-                sellAgent: side === 'sell' ? 'PLAYER' : 'MM_POOL',
-                ts: Date.now(),
-                isFutures: false
-            });
-            this._recordTradeKline(marketId + '|' + prodId, fallbackPx, remaining, false);
-            this._propagateCrossMarket(marketId, prodId, fallbackPx, remaining, side);
-            remaining = 0;
-        }
-
-        this._seedMarketMakerQuotes(false);
-        this._syncAllPricesToGame();
-        const avgPrice = filled > 0 ? cost / filled : 0;
-        return { ok: filled > 0, filled, remaining: 0, avgPrice, cost, reason: '完全成交' };
-    }
-
-    // 期货订单簿真实吃单撮合
-    executePlayerFuturesOrder(prodId, side, qtyKg) {
-        const book = this.futBooks[prodId];
-        if (!book) return null;
-        let remaining = qtyKg;
-        let filled = 0;
-        let cost = 0;
-        const levels = side === 'buy' ? book.asks : book.bids;
-
-        while (remaining > 0 && levels.length) {
-            const top = levels[0];
-            if (top.remaining <= 0) {
-                levels.shift();
-                continue;
-            }
-            const take = Math.min(remaining, top.remaining);
-            const px = top.price;
-            top.remaining -= take;
-            remaining -= take;
-            filled += take;
-            cost += px * take;
-            this._applyFutTrade(prodId, {
-                price: px,
-                qty: take,
-                side,
-                buyAgent: side === 'buy' ? 'PLAYER' : top.agentId,
-                sellAgent: side === 'sell' ? 'PLAYER' : top.agentId,
-                ts: Date.now()
-            });
-            if (top.remaining <= 0) levels.shift();
-        }
-        if (remaining > 0) {
-            const fallbackPx = +((book.lastTradePrice || 15) * (side === 'buy' ? 1.008 : 0.992)).toFixed(2);
-            filled += remaining;
-            cost += fallbackPx * remaining;
-            this._applyFutTrade(prodId, {
-                price: fallbackPx,
-                qty: remaining,
-                side,
-                buyAgent: side === 'buy' ? 'PLAYER' : 'MM_POOL',
-                sellAgent: side === 'sell' ? 'PLAYER' : 'MM_POOL',
-                ts: Date.now()
-            });
-        }
-        this._seedMarketMakerQuotes(false);
-        this._syncAllPricesToGame();
-        return { filled, avgPrice: filled > 0 ? cost / filled : book.lastTradePrice };
-    }
-
-    placePlayerLimitOrder(marketId, prodId, side, price, qty, frozenCash = 0) {
-        const book = this.spotBooks[this._bookKey(marketId, prodId)];
-        if (!book) return { ok: false, reason: '无订单簿' };
-        price = +Number(price).toFixed(2);
-        qty = Math.max(1, Math.floor(qty));
-        const order = {
-            orderId: 'P' + (this.orderSeq++),
-            agentId: 'PLAYER',
-            productId: prodId,
-            marketId,
-            side,
-            price,
-            quantity: qty,
-            remaining: qty,
-            frozenCash,
-            ts: this.simTimeMs,
-            isFutures: false,
-            isPlayer: true
-        };
-        book.addOrder(order);
-        this.playerOrders.push(order);
-        const fills = book.match();
-        fills.forEach(t => this._applySpotTrade(t));
-        this._syncAllPricesToGame();
-        return { ok: true, orderId: order.orderId, remaining: order.remaining, status: order.remaining <= 0 ? 'filled' : 'open' };
-    }
-
-    cancelPlayerOrder(orderId) {
-        const target = this.playerOrders.find(o => o.orderId === orderId);
-        this.playerOrders = this.playerOrders.filter(o => o.orderId !== orderId);
-        Object.values(this.spotBooks).forEach(book => {
-            book.bids = book.bids.filter(o => o.orderId !== orderId);
-            book.asks = book.asks.filter(o => o.orderId !== orderId);
-        });
-        return target || null;
-    }
-
-    _matchAll() {
-        const maxAge = 16000;
-        Object.values(this.spotBooks).forEach(book => {
-            book.bids = book.bids.filter(o => {
-                if (o.isPlayer || o.isMM) return o.remaining > 0;
-                if (this.simTimeMs - o.ts > maxAge) return false;
-                return o.remaining > 0;
-            });
-            book.asks = book.asks.filter(o => {
-                if (o.isPlayer || o.isMM) return o.remaining > 0;
-                if (this.simTimeMs - o.ts > maxAge) return false;
-                return o.remaining > 0;
-            });
-            const fills = book.match();
-            fills.forEach(t => this._applySpotTrade(t));
-        });
-
-        Object.entries(this.futBooks).forEach(([pid, book]) => {
-            book.bids = book.bids.filter(o => o.remaining > 0 && (o.isMM || this.simTimeMs - o.ts <= 14000));
-            book.asks = book.asks.filter(o => o.remaining > 0 && (o.isMM || this.simTimeMs - o.ts <= 14000));
-            const fills = book.match();
-            fills.forEach(t => this._applyFutTrade(pid, t));
-        });
-    }
-
-    _applySpotTrade(t) {
-        const [marketId, prodId] = t.key.split('|');
-        if (t.buyAgent === 'PLAYER' || t.sellAgent === 'PLAYER') {
-            const playerOrder = t.buyAgent === 'PLAYER' ? t.buyOrder : t.sellOrder;
-            try {
-                this.game.onPlayerLimitFill?.(t, marketId, prodId, playerOrder);
-            } catch (e) {}
-        }
-        this.tradeTape.unshift({
-            kind: 'spot',
-            marketId,
-            prodId,
-            price: t.price,
-            qty: t.qty,
-            side: t.side,
-            ts: t.ts
-        });
-        if (this.tradeTape.length > 80) this.tradeTape.pop();
-        this._recordTradeKline(marketId + '|' + prodId, t.price, t.qty, false);
-        const sideHint = t.buyAgent === 'PLAYER' ? 'buy' : t.sellAgent === 'PLAYER' ? 'sell' : t.side;
-        this._propagateCrossMarket(marketId, prodId, t.price, t.qty, sideHint);
-    }
-
-    _applyFutTrade(prodId, t) {
-        const book = this.futBooks[prodId];
-        if (book) {
-            book.lastTradePrice = t.price;
-            book.lastTradeQty = t.qty;
-            book.dayVolume += t.qty;
-            book.dayHigh = book.dayHigh == null ? t.price : Math.max(book.dayHigh, t.price);
-            book.dayLow = book.dayLow == null ? t.price : Math.min(book.dayLow, t.price);
-        }
-        const st = this.futuresState[prodId] || { price: t.price, previousPrice: t.price, basis: 0, oi: 1000, volume: 0 };
-        st.price = t.price;
-        st.volume = (st.volume || 0) + t.qty;
-        st.oi = Math.max(100, (st.oi || 600) + Math.floor((Math.random() - 0.46) * 8));
-        const anchor = this._multiMarketSpotAnchor(prodId);
-        if (anchor) st.basis = (st.price - anchor) / anchor;
-        this.futuresState[prodId] = st;
-        this._recordTradeKline('FUT|' + prodId, t.price, t.qty, true);
-    }
-
-    _spotFuturesFeedback() {
-        Object.keys(this.futBooks).forEach(prodId => {
-            const futBook = this.futBooks[prodId];
-            const fmid = this._mid(futBook);
-            const anchor = this._multiMarketSpotAnchor(prodId);
-            if (!anchor || !fmid) return;
-            const prem = (fmid - anchor) / anchor;
-            if (Math.abs(prem) < 0.004) return;
-            MARKETS_CONFIG.forEach(m => {
-                const key = m.id + '|' + prodId;
-                this.crossBias[key] = Math.max(-0.04, Math.min(0.04, (this.crossBias[key] || 0) + prem * 0.02));
-            });
-        });
-    }
-
-    // 修复 Bug #4：仅同步最新价、成交量与持仓量，不覆写日线历史与昨收价
-    _syncAllPricesToGame() {
-        const g = this.game;
-        if (!g?.state?.markets) return;
-        Object.entries(this.spotBooks).forEach(([key, book]) => {
-            if (book.lastTradePrice == null) return;
-            const [marketId, prodId] = key.split('|');
-            const ms = g.state.markets[marketId];
-            if (!ms?.currentPrices) return;
-            ms.currentPrices[prodId] = book.lastTradePrice;
-            const bidQ = book.totalQty('buy');
-            const askQ = book.totalQty('sell');
-            ms.status[prodId] = bidQ > askQ * 1.25 ? 'hot' : askQ > bidQ * 1.25 ? 'weak' : 'normal';
-        });
-
-        if (!g.state.futures) g.state.futures = { quotes: {}, available: [], positions: [], holdings: [], cashSettlement: 0 };
-        if (!g.state.futures.quotes) g.state.futures.quotes = {};
-        Object.keys(this.futBooks).forEach(prodId => {
-            const st = this.futuresState[prodId];
-            const book = this.futBooks[prodId];
-            if (!st || book.lastTradePrice == null) return;
-            const existing = g.state.futures.quotes[prodId];
-            if (existing) {
-                existing.price = book.lastTradePrice;
-                existing.volume = st.volume || book.dayVolume || existing.volume || 0;
-                existing.openInterest = st.oi || existing.openInterest || 600;
-                existing.basis = st.basis || 0;
-            }
-        });
-        g.state.futures.available = Object.values(g.state.futures.quotes);
-    }
-
-    _recentReturn(book) {
-        if (!book || book.trades.length < 2) return 0;
-        const a = book.trades[book.trades.length - 1].price;
-        const b = book.trades[Math.max(0, book.trades.length - 8)].price;
-        return (a - b) / Math.max(b, 0.01);
-    }
-
-    _recordTradeKline(key, price, qty, isFutures) {
-        if (!this.tickKlines[key]) this.tickKlines[key] = { '1s': [], '5s': [], '10s': [] };
-        const now = Date.now();
-        const intervals = [
-            { name: '1s', ms: 1000, max: 90 },
-            { name: '5s', ms: 5000, max: 72 },
-            { name: '10s', ms: 10000, max: 60 }
-        ];
-        intervals.forEach(({ name, ms, max }) => {
-            const arr = this.tickKlines[key][name];
-            const bucket = Math.floor(now / ms) * ms;
-            let bar = arr.length ? arr[arr.length - 1] : null;
-            if (!bar || bar.ts !== bucket) {
-                const openPx = bar ? bar.close : price;
-                bar = {
-                    open: openPx,
-                    high: Math.max(openPx, price),
-                    low: Math.min(openPx, price),
-                    close: price,
-                    volume: qty,
-                    ts: bucket
-                };
-                arr.push(bar);
-                if (arr.length > max) arr.shift();
-            } else {
-                bar.high = Math.max(bar.high, price);
-                bar.low = Math.min(bar.low, price);
-                bar.close = price;
-                bar.volume += qty;
-            }
-        });
-    }
-
-    getTickKlines(marketId, prodId, interval) {
-        const key = this._bookKey(marketId, prodId);
-        const store = this.tickKlines[key];
-        if (!store) return [];
-        return store[interval] || store['1s'] || [];
-    }
-
-    getFutTickKlines(prodId, interval) {
-        const store = this.tickKlines['FUT|' + prodId];
-        if (!store) return [];
-        return store[interval] || store['1s'] || [];
-    }
-
-    _propagateCrossMarket(sourceMarketId, prodId, price, qty, sideHint) {
-        const src = MARKETS_CONFIG.find(m => m.id === sourceMarketId);
-        const impactBase = (src?.crossImpact || 0.4) * Math.min(0.03, Math.log10(1 + qty) * 0.01);
-        const dir = sideHint === 'buy' ? 1 : sideHint === 'sell' ? -1 : 0;
-        MARKETS_CONFIG.forEach(m => {
-            if (m.id === sourceMarketId) return;
-            const book = this.spotBooks[this._bookKey(m.id, prodId)];
-            if (!book || book.lastTradePrice == null) return;
-            const gap = (price - book.lastTradePrice) / Math.max(book.lastTradePrice, 0.01);
-            const pull = gap * 0.12 * (m.crossImpact || 0.4) + dir * impactBase * 0.2;
-            const key = m.id + '|' + prodId;
-            this.crossBias[key] = Math.max(-0.05, Math.min(0.05, (this.crossBias[key] || 0) + pull));
-        });
-    }
-
-    getOrderBookSnapshot(marketId, prodId) {
-        const book = this.spotBooks[this._bookKey(marketId, prodId)];
-        if (!book) return { bids: [], asks: [], last: null, bidQty: 0, askQty: 0, trades: [] };
-        return {
-            bids: book.depth('buy', 10),
-            asks: book.depth('sell', 10),
-            last: book.lastTradePrice,
-            lastQty: book.lastTradeQty,
-            bidQty: book.totalQty('buy'),
-            askQty: book.totalQty('sell'),
-            trades: book.trades.slice(-12).reverse()
-        };
-    }
-
-    getFuturesBookSnapshot(prodId) {
-        const book = this.futBooks[prodId];
-        if (!book) return { bids: [], asks: [], last: null, bidQty: 0, askQty: 0, trades: [] };
-        return {
-            bids: book.depth('buy', 10),
-            asks: book.depth('sell', 10),
-            last: book.lastTradePrice,
-            lastQty: book.lastTradeQty,
-            bidQty: book.totalQty('buy'),
-            askQty: book.totalQty('sell'),
-            trades: book.trades.slice(-12).reverse(),
-            basis: this.futuresState[prodId]?.basis || 0
-        };
-    }
-
-    getRegionEvent(marketId) {
-        const e = this.regionEvents[marketId];
-        if (!e || this.simTimeMs > e.expireAt) return null;
-        return e;
-    }
-}
+// 15. 撮合引擎已独立重构至 js/matching-engine.js (CLOBOrderBook + MultiAgentMarket)
 
 window.gameEngine = new GameEngine();
 window.addEventListener('DOMContentLoaded', () => {
