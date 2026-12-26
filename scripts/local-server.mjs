@@ -171,7 +171,7 @@ server.on('upgrade', (req, socket) => {
             core.currentFutureProductId = client.sub.futProductId || 'wheat';
             core.multiAgentMarket?.ensureBookDepth(core.currentSpotMarketId, core.currentSpotProductId);
             core.multiAgentMarket?.ensureFutBookDepth(core.currentFutureProductId);
-            const subData = core.buildSubscribedMarketData(client.sub);
+            const subData = core.buildSubscribedMarketData(client.sub, true);
             const eco = core.getEcoSummary();
             wsSendText(socket, JSON.stringify({
               type: 'delta', rev: core.rev, patches: {}, subscribed: subData,

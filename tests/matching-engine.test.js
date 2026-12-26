@@ -944,4 +944,95 @@ test('26. Empty-book delivery default fallback closes full position with 5% tota
     assert.strictEqual(mkt.futuresState.wheat.oi, 200);
 });
 
+// 27. Futures-Spot tight convergence: spiking futures +45% above spot pulls back within ±6% via hedging & basis gravity
+test('27. Futures +45% above spot converges back tightly to spot index without runaway short squeeze', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const fBook = mkt.futBooks.wheat;
+    Object.keys(mkt.spotBooks).forEach(k => {
+        if (k.endsWith('|wheat')) {
+            mkt.spotBooks[k].lastTradePrice = 10.00;
+            mkt.spotBooks[k].setPriceLimits(10.00, 0.10);
+        }
+    });
+    // Spike futures price +45% above spot (¥14.50) with resting bids up at ¥14.40..¥14.50
+    fBook.bids = [];
+    fBook.asks = [];
+    fBook.lastTradePrice = 14.50;
+    mkt.futuresState.wheat.price = 14.50;
+    mkt.futuresState.wheat.markPrice = 14.50;
+    fBook.markPrice = 14.50;
+    const richLong = mkt.activeFunds[0];
+    richLong.cash = 400000;
+    mkt._submitAgentFutOrder(richLong, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 14.40, qty: 200, positionAction: 'open', marginRate: 0.25, isFullBudget: true });
+    mkt._seedRealFutLiquidity('wheat', true);
+
+    for (let i = 0; i < 60; i++) {
+        mkt.tick(0.5);
+    }
+
+    const spotIdx = mkt._multiMarketSpotAnchor('wheat');
+    const futLast = fBook.lastTradePrice;
+    const futMark = mkt.futuresState.wheat.markPrice;
+    const lastRatio = Math.abs(futLast - spotIdx) / spotIdx;
+    const markRatio = Math.abs(futMark - spotIdx) / spotIdx;
+    assert.ok(futLast < 14.50 * 0.85, `Expected futures to drop sharply from spike ¥14.50, got ¥${futLast} (spot ¥${spotIdx.toFixed(2)})`);
+    assert.ok(markRatio <= 0.065, `Expected markPrice tightly anchored within 6.5% of spot index: mark=${futMark}, spot=${spotIdx.toFixed(2)}`);
+    assert.ok(lastRatio <= 0.08, `Expected futures lastTradePrice within 8% of spot index after convergence: last=${futLast}, spot=${spotIdx.toFixed(2)}`);
+});
+
+// 28. Long-running stress test: 200 ticks + 5 daily resets maintain tight spot tracking, realistic candles, and >=20 levels on both sides
+test('28. Futures tracks spot tightly without wild spikes, crashes, or empty book sides over 200 ticks and 5 daily resets', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const fBook = mkt.futBooks.wheat;
+    let maxLastBasis = 0;
+    let maxMarkBasis = 0;
+    let maxBarRatio = 1;
+    let minBidLevels = Infinity;
+    let minAskLevels = Infinity;
+
+    for (let i = 0; i < 200; i++) {
+        mkt.tick(0.65);
+        const spotIdx = mkt._multiMarketSpotAnchor('wheat');
+        const futLast = fBook.lastTradePrice;
+        const futMark = mkt.futuresState.wheat.markPrice;
+        const lastBasis = Math.abs(futLast - spotIdx) / Math.max(0.01, spotIdx);
+        const markBasis = Math.abs(futMark - spotIdx) / Math.max(0.01, spotIdx);
+        if (lastBasis > maxLastBasis) maxLastBasis = lastBasis;
+        if (markBasis > maxMarkBasis) maxMarkBasis = markBasis;
+
+        if (i > 0 && i % 40 === 0) {
+            const barRatio = fBook.dayHigh / Math.max(0.01, fBook.dayLow);
+            if (barRatio > maxBarRatio) maxBarRatio = barRatio;
+            game.state.time.totalDaysPassed += 1;
+            mkt.onDailyReset();
+            mkt.ensureFutBookDepth('wheat');
+        }
+        const snap = mkt.getFuturesBookSnapshot('wheat', 50);
+        if (snap.bids.length < minBidLevels) minBidLevels = snap.bids.length;
+        if (snap.asks.length < minAskLevels) minAskLevels = snap.asks.length;
+    }
+
+    const endSpot = mkt._multiMarketSpotAnchor('wheat');
+    const endLast = fBook.lastTradePrice;
+    const endMark = mkt.futuresState.wheat.markPrice;
+    const endLastBasis = Math.abs(endLast - endSpot) / Math.max(0.01, endSpot);
+    const endMarkBasis = Math.abs(endMark - endSpot) / Math.max(0.01, endSpot);
+    const finalBarRatio = fBook.dayHigh / Math.max(0.01, fBook.dayLow);
+    if (finalBarRatio > maxBarRatio) maxBarRatio = finalBarRatio;
+
+    assert.ok(endLastBasis <= 0.06, `End lastTradePrice drifted: last=${endLast}, spot=${endSpot.toFixed(2)}, basis=${(endLastBasis * 100).toFixed(2)}%`);
+    assert.ok(endMarkBasis <= 0.05, `End markPrice drifted: mark=${endMark}, spot=${endSpot.toFixed(2)}, basis=${(endMarkBasis * 100).toFixed(2)}%`);
+    assert.ok(maxLastBasis <= 0.08, `Peak futures last-trade basis exceeded 8%: ${(maxLastBasis * 100).toFixed(2)}%`);
+    assert.ok(maxMarkBasis <= 0.06, `Peak futures mark basis exceeded 6%: ${(maxMarkBasis * 100).toFixed(2)}%`);
+    assert.ok(maxBarRatio <= 1.25, `Daily futures bar spiked wildly (high/low=${maxBarRatio.toFixed(2)})`);
+    assert.ok(minBidLevels >= 20, `Futures bid book got too thin: minBidLevels=${minBidLevels}`);
+    assert.ok(minAskLevels >= 20, `Futures ask book got too thin: minAskLevels=${minAskLevels}`);
+});
+
 console.log(`\nALL ${passed} TESTS PASSED!`);

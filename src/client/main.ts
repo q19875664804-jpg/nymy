@@ -60,9 +60,9 @@ class GameApp {
         this.ui.ecoSummary = eco;
         this.lastTelemetry = tel;
         if (sub?.spotBook) this.ui.spotBook = sub.spotBook;
-        if (sub?.spotKlines) this.ui.spotKlines = sub.spotKlines;
+        if (sub?.spotKlines) this.ui.mergeSpotKlines(sub.spotKlines, sub.spotKlinesFull);
         if (sub?.futBook) this.ui.futBook = sub.futBook;
-        if (sub?.futKlines) this.ui.futKlines = sub.futKlines;
+        if (sub?.futKlines) this.ui.mergeFutKlines(sub.futKlines, sub.futKlinesFull);
         if (sub?.spotArb) this.ui.spotArb = sub.spotArb;
         this.world.syncState(this.state, this.workers);
         this._renderHud();
@@ -98,9 +98,9 @@ class GameApp {
           }
         }
         if (sub?.spotBook) this.ui.spotBook = sub.spotBook;
-        if (sub?.spotKlines) this.ui.spotKlines = sub.spotKlines;
+        if (sub?.spotKlines) this.ui.mergeSpotKlines(sub.spotKlines, sub.spotKlinesFull);
         if (sub?.futBook) this.ui.futBook = sub.futBook;
-        if (sub?.futKlines) this.ui.futKlines = sub.futKlines;
+        if (sub?.futKlines) this.ui.mergeFutKlines(sub.futKlines, sub.futKlinesFull);
         if (sub?.spotArb) this.ui.spotArb = sub.spotArb;
         if (eco) this.ui.ecoSummary = eco;
         if (notices?.length) notices.forEach(n => this._showToast(n));

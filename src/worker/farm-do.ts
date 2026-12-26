@@ -240,7 +240,7 @@ export class FarmRoomDO extends DurableObject<Env> {
       state: core.buildClientSnapshotState(),
       workers: core.workers,
       ecoSummary: eco,
-      subscribed: sub.terminalOpen ? core.buildSubscribedMarketData(sub) : undefined,
+      subscribed: sub.terminalOpen ? core.buildSubscribedMarketData(sub, true) : undefined,
       telemetry: {
         rev: core.rev,
         serverTimeMs: now,
@@ -341,7 +341,7 @@ export class FarmRoomDO extends DurableObject<Env> {
           core.multiAgentMarket.ensureFutBookDepth(core.currentFutureProductId);
         }
         // Send immediate fresh subscribed book once upon open/switch!
-        const subscribed = core.buildSubscribedMarketData(att.sub);
+        const subscribed = core.buildSubscribedMarketData(att.sub, true);
         const ticker = core.buildCompactTicker(att.sub);
         const data = {
           type: 'delta' as const,

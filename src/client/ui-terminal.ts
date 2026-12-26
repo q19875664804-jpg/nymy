@@ -18,7 +18,7 @@ import {
 } from '../shared/config.js';
 import type { OrderBookSnapshot, PlotState, WarehouseItem } from '../shared/protocol.js';
 import { soundEngine } from './audio.js';
-import { KlineChartRenderer } from './kline-chart.js';
+import { KlineChartRenderer, type KlineViewportState } from './kline-chart.js';
 import { ModelInspectorModal, modelLoader } from './model-loader.js';
 import type { CloudNetClient } from './net-client.js';
 
@@ -71,6 +71,8 @@ export class TerminalUI {
   private futChart: KlineChartRenderer | null = null;
   private spotChartCanvas: HTMLCanvasElement | null = null;
   private futChartCanvas: HTMLCanvasElement | null = null;
+  private spotViewState: KlineViewportState = { visibleCount: 56, rightOffset: 0 };
+  private futViewState: KlineViewportState = { visibleCount: 56, rightOffset: 0 };
   private modelInspector = new ModelInspectorModal();
 
   private adminUnlocked = false;
@@ -124,6 +126,8 @@ export class TerminalUI {
       const mktCard = t.closest('[data-switch-mkt]') as HTMLElement | null;
       if (mktCard) {
         this.spotMarketId = mktCard.dataset.switchMkt!;
+        this.spotKlines = [];
+        this.spotViewState = { visibleCount: 56, rightOffset: 0 };
         this._pushSubscription();
         this.render();
         return;
@@ -218,6 +222,35 @@ export class TerminalUI {
     }
   }
 
+  mergeSpotKlines(bars: any[], isFull = false): void {
+    this.spotKlines = this._mergeKlineList(this.spotKlines, bars, isFull, this.spotKlineInterval);
+  }
+
+  mergeFutKlines(bars: any[], isFull = false): void {
+    this.futKlines = this._mergeKlineList(this.futKlines, bars, isFull, this.futKlineInterval);
+  }
+
+  private _mergeKlineList(existing: any[], incoming: any[], isFull: boolean, interval: string): any[] {
+    if (!Array.isArray(incoming) || !incoming.length) return isFull ? [] : existing;
+    if (isFull || !existing.length) return incoming.slice(-300);
+    const keyFn = (b: any) => (interval === 'day' || b?.ts == null ? `D${b?.day}` : `T${b.ts}`);
+    const out = [...existing];
+    const indexByKey = new Map<string, number>();
+    out.forEach((b, i) => indexByKey.set(keyFn(b), i));
+    for (const b of incoming) {
+      const k = keyFn(b);
+      const prevIdx = indexByKey.get(k);
+      if (prevIdx != null) {
+        out[prevIdx] = b;
+      } else {
+        indexByKey.set(k, out.length);
+        out.push(b);
+      }
+    }
+    if (out.length > 360) out.splice(0, out.length - 360);
+    return out;
+  }
+
   // Incremental refresh for subscribed market ticks without nuking user inputs!
   refreshLiveMarket(forceScrollBottom = false): void {
     if (!this.isOpen) return;
@@ -234,8 +267,19 @@ export class TerminalUI {
       if (arb) arb.innerHTML = this._renderArbCardsHtml(this.spotProductId);
       const canvas = document.getElementById('spot-kline-canvas') as HTMLCanvasElement | null;
       if (canvas) {
-        if (this.spotChartCanvas !== canvas) { this.spotChartCanvas = canvas; this.spotChart = new KlineChartRenderer(canvas); }
-        this.spotChart?.setData(this.spotKlines, `${this.spotMarketId.toUpperCase()} · ${getProductName(this.spotProductId)}`);
+        if (this.spotChartCanvas !== canvas) {
+          if (this.spotChart) {
+            this.spotViewState = this.spotChart.getViewport();
+            this.spotChart.dispose();
+          }
+          this.spotChartCanvas = canvas;
+          this.spotChart = new KlineChartRenderer(canvas, this.spotViewState);
+        }
+        this.spotChart?.setData(
+          this.spotKlines,
+          `${this.spotMarketId.toUpperCase()} · ${getProductName(this.spotProductId)}`,
+          this.spotKlineInterval
+        );
       }
     } else if (this.activeTab === 'tab-futures') {
       const ob = document.getElementById('fut-ob-body');
@@ -246,12 +290,28 @@ export class TerminalUI {
         const next = ob.querySelector('.book-asks') as HTMLElement | null;
         if (next && stickBottom) next.scrollTop = next.scrollHeight;
       }
-      const kpi = document.getElementById('fut-kpi-strip');
-      if (kpi) kpi.innerHTML = this._renderFutKpis(this.getState()!);
+      const st = this.getState();
+      if (st) {
+        const kpi = document.getElementById('fut-kpi-strip');
+        if (kpi) kpi.innerHTML = this._renderFutKpis(st);
+        const banner = document.getElementById('fut-cross-banner');
+        if (banner) banner.outerHTML = this._renderCrossBanner(st);
+      }
       const canvas = document.getElementById('fut-kline-canvas') as HTMLCanvasElement | null;
       if (canvas) {
-        if (this.futChartCanvas !== canvas) { this.futChartCanvas = canvas; this.futChart = new KlineChartRenderer(canvas); }
-        this.futChart?.setData(this.futKlines, `FUT · ${getProductName(this.futProductId)}`);
+        if (this.futChartCanvas !== canvas) {
+          if (this.futChart) {
+            this.futViewState = this.futChart.getViewport();
+            this.futChart.dispose();
+          }
+          this.futChartCanvas = canvas;
+          this.futChart = new KlineChartRenderer(canvas, this.futViewState);
+        }
+        this.futChart?.setData(
+          this.futKlines,
+          `FUT · ${getProductName(this.futProductId)}`,
+          this.futKlineInterval
+        );
       }
     }
   }
@@ -395,11 +455,18 @@ export class TerminalUI {
       <div class="panel">
         <div class="row-between" style="margin-bottom:6px">
           <strong>K线行情 · ${getProductName(this.spotProductId)}</strong>
-          <div class="row">${(['1s', '5s', '10s', 'day'] as const).map(iv => `<button class="btn sm ${this.spotKlineInterval === iv ? 'active' : ''}" data-spot-iv="${iv}">${iv}</button>`).join('')}</div>
+          <div class="row">
+            ${(['1s', '5s', '10s', 'day'] as const).map(iv => `<button class="btn sm ${this.spotKlineInterval === iv ? 'active' : ''}" data-spot-iv="${iv}">${iv === 'day' ? '日K' : iv}</button>`).join('')}
+            <span class="chart-zoom-bar">
+              <button class="btn sm" id="btn-spot-zoom-in" title="放大">＋</button>
+              <button class="btn sm" id="btn-spot-zoom-out" title="缩小">－</button>
+              <button class="btn sm" id="btn-spot-zoom-reset" title="回到最新">↺</button>
+            </span>
+          </div>
         </div>
         <canvas id="spot-kline-canvas" class="kline-canvas"></canvas>
         <div style="margin-top:8px">
-          <div class="muted" style="font-size:11px;margin-bottom:3px">区域快讯：${this.regionEvent ? `<b class="gold">${esc(this.regionEvent.title)}</b> — ${esc(this.regionEvent.desc)}` : '行情平稳'}</div>
+          <div class="muted" style="font-size:11px;margin-bottom:3px">区域快讯：${this.regionEvent ? `<b class="gold">${esc(this.regionEvent.title)}</b> — ${esc(this.regionEvent.desc)}` : '行情平稳'} · 滚轮/双指缩放，拖拽查看历史</div>
           <div id="spot-factors-box" class="row">${this._renderFactorsHtml()}</div>
         </div>
       </div>
@@ -492,6 +559,8 @@ export class TerminalUI {
     this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-cat]').forEach(b => b.onclick = () => {
       this.spotCategory = b.dataset.spotCat as any;
       this.spotProductId = this._getSpotProdList()[0];
+      this.spotKlines = [];
+      this.spotViewState = { visibleCount: 56, rightOffset: 0 };
       this._pushSubscription(); this.render();
     });
     this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-mpane]').forEach(b => b.onclick = () => {
@@ -502,6 +571,8 @@ export class TerminalUI {
     if (prodSel) {
       prodSel.onchange = e => {
         this.spotProductId = (e.target as HTMLSelectElement).value;
+        this.spotKlines = [];
+        this.spotViewState = { visibleCount: 56, rightOffset: 0 };
         this._pushSubscription(); this.render();
       };
     }
@@ -514,8 +585,13 @@ export class TerminalUI {
     }
     this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-iv]').forEach(b => b.onclick = () => {
       this.spotKlineInterval = b.dataset.spotIv as any;
+      this.spotKlines = [];
+      this.spotViewState = { visibleCount: 56, rightOffset: 0 };
       this._pushSubscription(); this.render();
     });
+    document.getElementById('btn-spot-zoom-in')?.addEventListener('click', () => this.spotChart?.zoomBy(0.75));
+    document.getElementById('btn-spot-zoom-out')?.addEventListener('click', () => this.spotChart?.zoomBy(1.33));
+    document.getElementById('btn-spot-zoom-reset')?.addEventListener('click', () => this.spotChart?.resetView());
     this.bodyEl.querySelectorAll<HTMLElement>('[data-spot-ot]').forEach(b => b.onclick = () => {
       this.spotOrderType = b.dataset.spotOt as any; this.render();
     });
@@ -560,6 +636,34 @@ export class TerminalUI {
   }
 
   // ==================== TAB 3: FUTURES 50-LEVEL CLOB ====================
+  private _computeCrossMetrics(st: Record<string, any>) {
+    const f = st.futures || {};
+    const isCross = f.marginMode === 'cross';
+    const cash = Number(st.cash) || 0;
+    const frozenMargin = (f.openOrders || []).reduce((s: number, o: any) => s + (Number(o.frozenMargin) || 0), 0);
+    let totalPosMargin = 0;
+    let totalUnreal = 0;
+    for (const p of f.positions || []) {
+      const q = f.quotes?.[p.productId];
+      const mark = (p.productId === this.futProductId ? this.futBook?.markPrice : null) ?? q?.markPrice ?? q?.price ?? p.entryPrice;
+      const unreal = p.side === 'long' ? (mark - p.entryPrice) * p.contracts : (p.entryPrice - mark) * p.contracts;
+      totalPosMargin += Number(p.margin) || 0;
+      totalUnreal += unreal;
+    }
+    const crossEquity = cash + frozenMargin + totalPosMargin + totalUnreal;
+    return { isCross, cash, frozenMargin, totalPosMargin, totalUnreal, crossEquity };
+  }
+
+  private _renderCrossBanner(st: Record<string, any>): string {
+    const m = this._computeCrossMetrics(st);
+    if (!m.isCross) return '<div id="fut-cross-banner" class="hidden"></div>';
+    const pnlCls = m.totalUnreal >= 0 ? 'red' : 'green';
+    return `<div id="fut-cross-banner" class="cross-banner">
+      <span>🔥 <b>全仓保证金已开启</b> · 全部账户资金共担浮盈亏，仅当总权益归零才会强平</span>
+      <span class="mono">总权益 <b class="gold">${fmtMoney(m.crossEquity)}</b> · 浮盈亏 <b class="${pnlCls}">${m.totalUnreal >= 0 ? '+' : ''}${fmtMoney(m.totalUnreal)}</b></span>
+    </div>`;
+  }
+
   private _renderFutKpis(st: Record<string, any>): string {
     const q = st.futures?.quotes?.[this.futProductId] || {};
     const last = this.futBook?.last ?? q.price ?? 0;
@@ -567,11 +671,12 @@ export class TerminalUI {
     const idx = this.futBook?.indexPrice ?? q.indexPrice ?? last;
     const oi = this.futBook?.oi ?? q.openInterest ?? 0;
     const basis = this.futBook?.basis ?? q.basis ?? 0;
+    const m = this._computeCrossMetrics(st);
     return `
-      <div class="kpi-card"><small>最新成交 (无涨跌幅限制)</small><strong class="gold mono">¥${Number(last).toFixed(2)}</strong></div>
+      <div class="kpi-card"><small>最新成交 (锚定现货)</small><strong class="gold mono">¥${Number(last).toFixed(2)}</strong></div>
       <div class="kpi-card"><small>标记价 / 现货指数</small><strong class="mono">¥${Number(mark).toFixed(2)} / ¥${Number(idx).toFixed(2)}</strong></div>
-      <div class="kpi-card"><small>基差 / 未平仓(OI)</small><strong class="mono">${basis >= 0 ? '+' : ''}${Number(basis).toFixed(2)} / ${Math.round(oi)}kg</strong></div>
-      <div class="kpi-card"><small>交易所风险准备金</small><strong class="green mono">${fmtMoney(st.futures?.insuranceFund || 500000)}</strong></div>
+      <div class="kpi-card"><small>基差 / 未平仓(OI)</small><strong class="mono">${basis >= 0 ? '+' : ''}${(Number(basis) * 100).toFixed(2)}% / ${Math.round(oi)}kg</strong></div>
+      <div class="kpi-card"><small>${m.isCross ? '全仓总权益 / 风险准备金' : '交易所风险准备金'}</small><strong class="${m.isCross ? 'gold' : 'green'} mono">${m.isCross ? fmtMoney(m.crossEquity) : fmtMoney(st.futures?.insuranceFund || 500000)}</strong></div>
     `;
   }
 
@@ -579,25 +684,42 @@ export class TerminalUI {
     const prods = getAllFuturesProductIds();
     const myPrice = this.futBook?.last ?? st.futures?.quotes?.[this.futProductId]?.price ?? 15;
     const mobile = this.isMobile();
+    const isCross = st.futures?.marginMode === 'cross';
+    const availStock = (st.warehouse?.items || [])
+      .filter((x: WarehouseItem) => x.cropId === this.futProductId)
+      .reduce((s: number, x: WarehouseItem) => s + Math.max(0, x.quantity - (x.reservedForContract || 0)), 0);
+    const maxShortLots = Math.floor(availStock / 100);
 
     const headerHtml = `
       <div class="row-between" style="margin-bottom:${mobile ? 6 : 8}px">
         <div class="row">
           <select id="fut-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.futProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)} 期货 (100kg/手)</option>`).join('')}</select>
           <span class="badge">档位: <select id="fut-lv-sel">${[10, 20, 30, 50].map(l => `<option value="${l}" ${l === this.futLevels ? 'selected' : ''}>${l}档</option>`).join('')}</select></span>
+          <div class="margin-mode-toggle" title="全仓模式使用账户全部资金共担浮盈亏，亏完才会强平">
+            <button class="btn sm ${!isCross ? 'active' : ''}" data-fut-mm="isolated">逐仓</button>
+            <button class="btn sm ${isCross ? 'cross-active' : ''}" data-fut-mm="cross">全仓</button>
+          </div>
         </div>
-        ${mobile ? '' : '<span class="muted">日内爆仓费 0.50% · 交割违约强平费 <b class="red">5.00%</b> · 取消单日涨跌幅限制</span>'}
+        ${mobile ? '' : '<span class="muted">强平费 0.50% · 违约费 <b class="red">5.00%</b> · 卖空需持现货 · 套利锚定现货指数</span>'}
       </div>
+      ${this._renderCrossBanner(st)}
     `;
 
     const chartPanelHtml = `
       <div class="panel">
         <div class="row-between" style="margin-bottom:6px">
           <strong>期货 K线 · ${getProductName(this.futProductId)}</strong>
-          <div class="row">${(['1s', '5s', '10s', 'day'] as const).map(iv => `<button class="btn sm ${this.futKlineInterval === iv ? 'active' : ''}" data-fut-iv="${iv}">${iv}</button>`).join('')}</div>
+          <div class="row">
+            ${(['1s', '5s', '10s', 'day'] as const).map(iv => `<button class="btn sm ${this.futKlineInterval === iv ? 'active' : ''}" data-fut-iv="${iv}">${iv === 'day' ? '日K' : iv}</button>`).join('')}
+            <span class="chart-zoom-bar">
+              <button class="btn sm" id="btn-fut-zoom-in" title="放大">＋</button>
+              <button class="btn sm" id="btn-fut-zoom-out" title="缩小">－</button>
+              <button class="btn sm" id="btn-fut-zoom-reset" title="回到最新">↺</button>
+            </span>
+          </div>
         </div>
         <canvas id="fut-kline-canvas" class="kline-canvas"></canvas>
-        ${mobile ? '<div class="muted" style="font-size:10px;margin-top:6px">日内爆仓费 0.50% · 交割违约强平费 <b class="red">5.00%</b> · 无单日涨跌停</div>' : ''}
+        <div class="muted" style="font-size:10px;margin-top:6px">滚轮/双指缩放，拖拽查看历史 · 强平费 0.50% · 违约强平费 <b class="red">5.00%</b> · 标记价锚定现货指数</div>
       </div>
     `;
 
@@ -609,6 +731,7 @@ export class TerminalUI {
           ${(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] as const).map(t => `<button class="btn sm ${this.futOrderType === t ? 'active' : ''}" data-fut-ot="${t}">${{ MARKET: '市价', LIMIT: '限价', STOP_MARKET: '条件市', STOP_LIMIT: '条件限' }[t]}</button>`).join('')}
         </div>
         <div style="display:flex;flex-direction:column;gap:7px">
+          <div class="short-stock-hint ${availStock < 100 ? 'empty' : ''}">📦 仓库现货可用：<b>${availStock}kg</b>（可卖空 <b>${maxShortLots}</b> 手，开空将锁定现货）</div>
           <label class="row-between"><span>杠杆保证金</span><select id="fut-margin"><option value="0.5">50% (2x)</option><option value="0.2">20% (5x)</option><option value="0.1" selected>10% (10x)</option><option value="0.05">5% (20x)</option><option value="0.03">3% (33x)</option></select></label>
           <label class="row-between"><span>交割周期</span><select id="fut-days"><option value="7">7 天</option><option value="14" selected>14 天</option><option value="30">30 天</option></select></label>
           ${this.futOrderType === 'LIMIT' || this.futOrderType === 'STOP_LIMIT' ? `<label class="row-between"><span>限价</span><input id="fut-price" type="number" step="0.01" value="${myPrice.toFixed(2)}"/></label>` : ''}
@@ -620,7 +743,7 @@ export class TerminalUI {
           </div>
           <div class="row">
             <button class="btn up" style="flex:1" id="btn-fut-long">开多 / 做多</button>
-            <button class="btn down" style="flex:1" id="btn-fut-short">开空 / 做空</button>
+            <button class="btn down" style="flex:1" id="btn-fut-short">开空 / 锁货</button>
           </div>
         </div>
       </div>
@@ -669,12 +792,22 @@ export class TerminalUI {
 
   private _renderFutLedger(st: Record<string, any>): string {
     const f = st.futures;
+    const m = this._computeCrossMetrics(st);
     if (this.futLedgerTab === 'positions') {
       const list = f.positions || [];
       if (!list.length) return '<div class="muted">暂无持仓</div>';
-      return `<div class="table-wrap"><table><tr><th>品种</th><th>方向</th><th>数量</th><th>开仓价</th><th>保证金</th><th>强平价</th><th>交割日</th><th>操作</th></tr>${list.map((p: any) => {
+      return `<div class="table-wrap"><table><tr><th>品种</th><th>模式</th><th>方向</th><th>数量</th><th>开仓价</th><th>保证金</th><th>强平价</th><th>交割日</th><th>操作</th></tr>${list.map((p: any) => {
         const left = p.deliveryDay - st.time.totalDaysPassed;
-        return `<tr><td>${getProductName(p.productId)}</td><td class="${p.side === 'long' ? 'red' : 'green'}">${p.side === 'long' ? '多' : '空'}</td><td>${p.contracts}kg</td><td>¥${p.entryPrice.toFixed(2)}</td><td>${fmtMoney(p.margin)}</td><td class="gold">¥${p.liqPrice.toFixed(2)}</td><td>剩 ${left} 天</td><td><button class="btn sm danger" data-close-pos="${p.id}" data-pos-prod="${p.productId}" data-pos-side="${p.side}" data-pos-qty="${p.contracts - (p.lockedContracts || 0)}">市价平仓</button></td></tr>`;
+        const q = f.quotes?.[p.productId];
+        const mark = (p.productId === this.futProductId ? this.futBook?.markPrice : null) ?? q?.markPrice ?? q?.price ?? p.entryPrice;
+        let liqText = `¥${p.liqPrice.toFixed(2)}`;
+        if (m.isCross) {
+          const buf = Math.max(0, m.crossEquity);
+          const est = p.side === 'long' ? mark - buf / Math.max(1, p.contracts) : mark + buf / Math.max(1, p.contracts);
+          liqText = p.side === 'long' && est <= 0.01 ? '安全(全仓)' : `≈¥${Math.max(0.01, est).toFixed(2)}`;
+        }
+        const stockTag = p.side === 'short' && (p.reservedStockQty || 0) > 0 ? ` <small class="blue">锁货${p.reservedStockQty}kg</small>` : '';
+        return `<tr><td>${getProductName(p.productId)}</td><td><span class="badge">${m.isCross ? '全仓' : '逐仓'}</span></td><td class="${p.side === 'long' ? 'red' : 'green'}">${p.side === 'long' ? '多' : '空'}</td><td>${p.contracts}kg${stockTag}</td><td>¥${p.entryPrice.toFixed(2)}</td><td>${fmtMoney(p.margin)}</td><td class="gold">${liqText}</td><td>剩 ${left} 天</td><td><button class="btn sm danger" data-close-pos="${p.id}" data-pos-prod="${p.productId}" data-pos-side="${p.side}" data-pos-qty="${p.contracts - (p.lockedContracts || 0)}">市价平仓</button></td></tr>`;
       }).join('')}</table></div>`;
     }
     if (this.futLedgerTab === 'orders') {
@@ -696,7 +829,10 @@ export class TerminalUI {
     const prodSel = document.getElementById('fut-prod-sel') as HTMLSelectElement | null;
     if (prodSel) {
       prodSel.onchange = e => {
-        this.futProductId = (e.target as HTMLSelectElement).value; this._pushSubscription(); this.render();
+        this.futProductId = (e.target as HTMLSelectElement).value;
+        this.futKlines = [];
+        this.futViewState = { visibleCount: 56, rightOffset: 0 };
+        this._pushSubscription(); this.render();
       };
     }
     const lvSel = document.getElementById('fut-lv-sel') as HTMLSelectElement | null;
@@ -705,10 +841,21 @@ export class TerminalUI {
         this.futLevels = Number((e.target as HTMLSelectElement).value); this._pushSubscription();
       };
     }
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-mm]').forEach(b => b.onclick = () => {
+      this.net.action('fut_set_margin_mode', { mode: b.dataset.futMm }).catch(() => {});
+    });
     this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-mpane]').forEach(b => b.onclick = () => {
       this.futMobilePane = b.dataset.futMpane as any; this.render();
     });
-    this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-iv]').forEach(b => b.onclick = () => { this.futKlineInterval = b.dataset.futIv as any; this._pushSubscription(); this.render(); });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-iv]').forEach(b => b.onclick = () => {
+      this.futKlineInterval = b.dataset.futIv as any;
+      this.futKlines = [];
+      this.futViewState = { visibleCount: 56, rightOffset: 0 };
+      this._pushSubscription(); this.render();
+    });
+    document.getElementById('btn-fut-zoom-in')?.addEventListener('click', () => this.futChart?.zoomBy(0.75));
+    document.getElementById('btn-fut-zoom-out')?.addEventListener('click', () => this.futChart?.zoomBy(1.33));
+    document.getElementById('btn-fut-zoom-reset')?.addEventListener('click', () => this.futChart?.resetView());
     this.bodyEl.querySelectorAll<HTMLElement>('[data-fut-ot]').forEach(b => b.onclick = () => { this.futOrderType = b.dataset.futOt as any; this.render(); });
     this.bodyEl.querySelectorAll<HTMLElement>('[data-fl-tab]').forEach(b => b.onclick = () => { this.futLedgerTab = b.dataset.flTab as any; this.render(); });
     const lotsEl = document.getElementById('fut-lots') as HTMLInputElement | null;

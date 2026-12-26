@@ -20,8 +20,10 @@ export interface NetHandlers {
     sub: {
       spotBook?: OrderBookSnapshot;
       spotKlines?: any[];
+      spotKlinesFull?: boolean;
       futBook?: OrderBookSnapshot;
       futKlines?: any[];
+      futKlinesFull?: boolean;
       spotArb?: Record<string, { bid: number | null; ask: number | null; last: number | null }>;
     } | undefined,
     notices: ToastNotice[] | undefined,

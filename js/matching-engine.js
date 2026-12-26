@@ -755,8 +755,11 @@
                     price: st.type === 'STOP_LIMIT' ? st.limitPrice : undefined,
                     qty: st.quantity,
                     frozenCash: st.frozenCash || 0,
+                    remainingFrozenCash: st.remainingFrozenCash != null ? st.remainingFrozenCash : (st.frozenCash || 0),
+                    reservedStockQty: st.reservedStockQty || 0,
                     frozenMargin: st.frozenMargin || 0,
                     marginRate: st.marginRate,
+                    marginMode: st.marginMode,
                     deliveryDays: st.deliveryDays,
                     positionAction: st.positionAction || 'open',
                     targetPositionId: st.targetPositionId || null,
@@ -1586,11 +1589,27 @@
             const book = this.futBooks[prodId];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const curTicks = toTicks(cur);
-            const minTicks = book.limitDownTicks != null ? book.limitDownTicks : Math.max(1, toTicks(cur * 0.90));
-            const maxTicks = book.limitUpTicks != null ? book.limitUpTicks : Math.max(minTicks + 1, toTicks(cur * 1.10));
-            const downRoom = Math.max(1, curTicks - minTicks);
-            const upRoom = Math.max(1, maxTicks - curTicks);
+            const spotIdx = this._multiMarketSpotAnchor(prodId) || cur;
+            const basisPct = (cur - spotIdx) / Math.max(0.01, spotIdx);
+            const anchor = Math.abs(basisPct) > 0.05
+                ? round2(spotIdx + clamp(cur - spotIdx, -spotIdx * 0.04, spotIdx * 0.04))
+                : cur;
+            const bidQtyScale = basisPct > 0.02 ? Math.max(0.45, 1 - basisPct * 3) : (basisPct < -0.02 ? (1 + Math.min(1.6, -basisPct * 4)) : 1);
+            const askQtyScale = basisPct < -0.02 ? Math.max(0.45, 1 + basisPct * 3) : (basisPct > 0.02 ? (1 + Math.min(1.6, basisPct * 4)) : 1);
+
+            const bestAskTicks = book.bestAsk() != null ? toTicks(book.bestAsk()) : null;
+            const bestBidTicks = book.bestBid() != null ? toTicks(book.bestBid()) : null;
+            const anchorTicks = toTicks(anchor);
+            const bidStartTicks = bestAskTicks != null ? Math.min(anchorTicks, bestAskTicks - 1) : anchorTicks;
+            const askStartTicks = bestBidTicks != null ? Math.max(anchorTicks, bestBidTicks + 1) : anchorTicks;
+            const minTicks = book.limitDownTicks != null
+                ? book.limitDownTicks
+                : Math.max(1, Math.min(toTicks(spotIdx * 0.90), bidStartTicks - 100));
+            const maxTicks = book.limitUpTicks != null
+                ? book.limitUpTicks
+                : Math.max(minTicks + 1, Math.max(toTicks(spotIdx * 1.10), askStartTicks + 100));
+            const downRoom = Math.max(1, bidStartTicks - minTicks);
+            const upRoom = Math.max(1, maxTicks - askStartTicks);
             const pool = this.activeFutTraders.filter(a => a && a.status === 'ACTIVE' && a.cash >= 500);
             if (!pool.length) return;
 
@@ -1599,8 +1618,6 @@
             const existingAskTicks = new Set();
             for (let i = 0; i < book.asks.length; i++) if (book.asks[i].remaining > 0) existingAskTicks.add(book.asks[i].priceTicks);
 
-            const bestAskTicks = book.bestAsk() != null ? toTicks(book.bestAsk()) : null;
-            const bestBidTicks = book.bestBid() != null ? toTicks(book.bestBid()) : null;
             const bidTarget = isActive ? Math.min(50, downRoom) : Math.min(5, downRoom);
             const askTarget = isActive ? Math.min(50, upRoom) : Math.min(5, upRoom);
             const bidStep = isActive ? Math.max(1, Math.floor((downRoom * 0.94) / Math.max(1, bidTarget))) : Math.max(1, Math.floor((downRoom * 0.18) / Math.max(1, bidTarget)));
@@ -1614,12 +1631,13 @@
 
             let bCursor = Math.floor(Math.random() * safeBids.length);
             let bLvl = 0;
-            for (let bt = curTicks - bidStep; bt >= minTicks && existingBidTicks.size < bidTarget; bt -= bidStep) {
+            for (let bt = bidStartTicks - bidStep; bt >= minTicks && existingBidTicks.size < bidTarget; bt -= bidStep) {
                 bLvl += 1;
                 if (bestAskTicks != null && bt >= bestAskTicks) continue;
                 if (existingBidTicks.has(bt)) continue;
                 const bp = fromTicks(bt);
-                const qty = isActive ? (120 + bLvl * 8 + Math.floor(Math.random() * 120)) : (90 + bLvl * 10);
+                const baseQty = isActive ? (120 + bLvl * 8 + Math.floor(Math.random() * 120)) : (90 + bLvl * 10);
+                const qty = Math.max(20, Math.round(baseQty * bidQtyScale));
                 for (let tries = 0; tries < Math.min(safeBids.length, 10); tries++) {
                     const ag = safeBids[(bCursor + tries) % safeBids.length];
                     const pos = ag.futPositions[prodId];
@@ -1638,12 +1656,13 @@
 
             let aCursor = Math.floor(Math.random() * safeAsks.length);
             let aLvl = 0;
-            for (let at = curTicks + askStep; at <= maxTicks && existingAskTicks.size < askTarget; at += askStep) {
+            for (let at = askStartTicks + askStep; at <= maxTicks && existingAskTicks.size < askTarget; at += askStep) {
                 aLvl += 1;
                 if (bestBidTicks != null && at <= bestBidTicks) continue;
                 if (existingAskTicks.has(at)) continue;
                 const ap = fromTicks(at);
-                const qty = isActive ? (120 + aLvl * 8 + Math.floor(Math.random() * 120)) : (90 + aLvl * 10);
+                const baseQty = isActive ? (120 + aLvl * 8 + Math.floor(Math.random() * 120)) : (90 + aLvl * 10);
+                const qty = Math.max(20, Math.round(baseQty * askQtyScale));
                 for (let tries = 0; tries < Math.min(safeAsks.length, 10); tries++) {
                     const ag = safeAsks[(aCursor + tries) % safeAsks.length];
                     const pos = ag.futPositions[prodId];
@@ -1719,6 +1738,12 @@
                 this._checkAgentLiquidationsAndBankruptcy();
             }
 
+            const afBook = this.futBooks[activeFutProd];
+            if (afBook && (afBook.depth('buy', 10).length < 10 || afBook.depth('sell', 10).length < 10)) {
+                this._seedRealFutLiquidity(activeFutProd, true);
+                this._updateAllMarkPrices();
+            }
+
             this._syncAllPricesToGame();
         }
 
@@ -1751,18 +1776,25 @@
             const book = this.futBooks[prodId];
             if (!book) return;
             const cur = book.lastTradePrice || 15;
-            const tol = Math.max(10, Math.round(cur * 0.12 * TICK_SCALE));
+            const spotIdx = this._multiMarketSpotAnchor(prodId) || cur;
+            const basisPct = (cur - spotIdx) / Math.max(0.01, spotIdx);
+            const tol = Math.max(10, Math.round(spotIdx * 0.10 * TICK_SCALE));
+            const spotTicks = toTicks(spotIdx);
+            const maxBidTicks = toTicks(spotIdx * 1.035);
+            const minAskTicks = toTicks(spotIdx * 0.965);
             const pool = this.activeFutTraders;
             const isActiveBook = prodId === (this.game.currentFutureProductId || 'wheat');
 
-            const sample = Math.min(10, pool.length);
+            const sample = Math.min(isActiveBook || Math.abs(basisPct) > 0.04 ? 24 : 12, pool.length);
             for (let i = 0; i < sample; i++) {
                 const ag = pool[Math.floor(Math.random() * pool.length)];
                 if (!ag || ag.status !== 'ACTIVE') continue;
-                book.cancelByOwner(ag.agentId, null, o =>
-                    this.simTimeMs - o.ts > (o.isArb ? 25000 : 50000) || Math.abs(o.priceTicks - toTicks(cur)) > tol,
-                    'QUOTE_REFRESH'
-                );
+                book.cancelByOwner(ag.agentId, null, o => {
+                    const overBid = basisPct > 0.03 && o.side === 'buy' && o.priceTicks > maxBidTicks;
+                    const underAsk = basisPct < -0.03 && o.side === 'sell' && o.priceTicks < minAskTicks;
+                    const tooFarFromSpot = Math.abs(o.priceTicks - spotTicks) > tol;
+                    return this.simTimeMs - o.ts > (o.isArb ? 20000 : 45000) || tooFarFromSpot || overBid || underAsk;
+                }, 'QUOTE_REFRESH');
             }
             const minLevels = isActiveBook ? 32 : 4;
             if (book.depth('buy', 50).length < minLevels || book.depth('sell', 50).length < minLevels) {
@@ -1808,35 +1840,49 @@
             if (!book || !pool.length) return;
             const agent = pool[Math.floor(Math.random() * pool.length)];
             if (!agent || agent.status !== 'ACTIVE') return;
-            if (!forceActive && this.simTimeMs < agent.nextDecisionAt) return;
-            agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (0.5 + Math.random() * 0.85);
 
             const fkey = 'FUT|' + prodId;
             const cur = book.lastTradePrice || 15;
             const spotIdx = this._multiMarketSpotAnchor(prodId) || cur;
             const basisPct = (cur - spotIdx) / Math.max(0.01, spotIdx);
-            const trend = ((this.emaShort[fkey] || cur) - (this.emaLong[fkey] || cur)) / Math.max(0.01, this.emaLong[fkey] || cur);
+            if (!forceActive && Math.abs(basisPct) <= 0.035 && this.simTimeMs < agent.nextDecisionAt) return;
+            agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (Math.abs(basisPct) > 0.035 ? 0.3 : (0.5 + Math.random() * 0.85));
 
-            let buyProb = 0.5 + clamp(trend * 10, -0.22, 0.22);
-            if (agent.style === 'basis_arb' || agent.style === 'value' || agent.type === 'arbitrageur') {
-                buyProb -= clamp(basisPct * 6, -0.32, 0.32); // 基差偏高倾向做空收敛
-            }
-            const side = Math.random() < clamp(buyProb, 0.16, 0.84) ? 'buy' : 'sell';
+            const trend = ((this.emaShort[fkey] || cur) - (this.emaLong[fkey] || cur)) / Math.max(0.01, this.emaLong[fkey] || cur);
+            let trendAdj = clamp(trend * 10, -0.22, 0.22);
+            if (basisPct > 0.02 && trendAdj > 0) trendAdj = basisPct > 0.04 ? 0 : trendAdj * 0.35;
+            if (basisPct < -0.02 && trendAdj < 0) trendAdj = basisPct < -0.04 ? 0 : trendAdj * 0.35;
+
+            const basisStrength = (agent.style === 'basis_arb' || agent.style === 'value' || agent.type === 'arbitrageur') ? 16 : 9;
+            const buyProb = 0.5 + trendAdj - clamp(basisPct * basisStrength, -0.46, 0.46);
+            const side = Math.random() < clamp(buyProb, 0.04, 0.96) ? 'buy' : 'sell';
 
             const pos = agent.futPositions[prodId];
-            const shouldClose = pos && pos.qty >= 50 && ((pos.side === 'long' && side === 'sell' && Math.random() < 0.6) || (pos.side === 'short' && side === 'buy' && Math.random() < 0.6));
+            const stretchedProfit = pos && ((pos.side === 'long' && basisPct > 0.025) || (pos.side === 'short' && basisPct < -0.025));
+            const closeProb = stretchedProfit ? 0.90 : 0.60;
+            const shouldClose = pos && pos.qty >= 50 && ((pos.side === 'long' && side === 'sell' && Math.random() < closeProb) || (pos.side === 'short' && side === 'buy' && Math.random() < closeProb));
             const marginRate = agent.leverageRange[0] + Math.random() * (agent.leverageRange[1] - agent.leverageRange[0]);
-            const qty = shouldClose ? Math.min(pos.qty, 120 + Math.floor(Math.random() * 200)) : (90 + Math.floor(Math.random() * 260));
+            const qty = shouldClose ? Math.min(pos.qty, 80 + Math.floor(Math.random() * 140)) : (60 + Math.floor(Math.random() * 140));
 
-            if (Math.random() < 0.44 || forceActive) {
+            if (Math.random() < (Math.abs(basisPct) > 0.03 ? 0.62 : 0.44) || forceActive) {
+                const iocPx = side === 'buy'
+                    ? round2(Math.min(spotIdx * 1.045, Math.max(cur * 1.025, (book.bestAsk() || spotIdx) * 1.015)))
+                    : Math.max(0.05, round2(Math.max(spotIdx * 0.955, Math.min(cur * 0.975, (book.bestBid() || spotIdx) * 0.985))));
                 this._submitAgentFutOrder(agent, prodId, {
-                    side, type: 'MARKET', tif: 'IOC', qty,
+                    side, type: 'LIMIT', tif: 'IOC',
+                    price: clamp(iocPx, book.limitDown || 0.05, book.limitUp || 999999),
+                    qty,
                     positionAction: shouldClose ? 'close' : 'open',
                     marginRate
                 });
             } else {
                 const ref = side === 'buy' ? (book.bestBid() || cur) : (book.bestAsk() || cur);
-                const px = clamp(round2(ref + (Math.random() - 0.5) * 0.008 * cur), book.limitDown || 0.05, book.limitUp || 999999);
+                let px = clamp(round2(ref + (Math.random() - 0.5) * 0.008 * spotIdx), Math.max(book.limitDown || 0.05, round2(spotIdx * 0.94)), Math.min(book.limitUp || 999999, round2(spotIdx * 1.06)));
+                if (basisPct > 0.025 && side === 'sell') {
+                    px = Math.max(round2(spotIdx * 1.005), Math.min(book.bestAsk() || cur, round2(cur * 0.996)));
+                } else if (basisPct < -0.025 && side === 'buy') {
+                    px = Math.min(round2(spotIdx * 0.995), Math.max(book.bestBid() || cur, round2(cur * 1.004)));
+                }
                 this._submitAgentFutOrder(agent, prodId, {
                     side, type: 'LIMIT', tif: 'GTC', price: px, qty,
                     positionAction: shouldClose ? 'close' : 'open',
@@ -1854,6 +1900,8 @@
             const fBid = fBook.bestBid();
             const fAsk = fBook.bestAsk();
             const fLast = fBook.lastTradePrice || 15;
+            const spotIdx = this._multiMarketSpotAnchor(futProdId) || fLast;
+            const basisPct = (fLast - spotIdx) / Math.max(0.01, spotIdx);
             const futMakerFee = EXCHANGE_FEES.futures.maker;
             const futTakerFee = EXCHANGE_FEES.futures.taker;
 
@@ -1943,41 +1991,134 @@
                 });
             }
 
-            // B. 吃单正向期现套利 (Cash-and-Carry): 期货买一明显高于最便宜现货含费卖一 -> 立即市价买真现货 + 市价开真期货空单等待交割！
-            if (bestBuyM && fBid != null && fBid * (1 - futTakerFee) > minBuyEff * 1.008) {
+            // B. 吃单正向期现套利 (Cash-and-Carry): 期货买一明显高于最便宜现货含费卖一 -> 买现货 + 限价 IOC 空期货（绝不低于现货锚砸盘！）
+            if (bestBuyM && fBid != null && fBid * (1 - futTakerFee) > minBuyEff * 1.006) {
                 const takerPool = this.activeArbitrageurs.concat(this.activeMerchants, this.activeFunds);
-                const picks = Math.min(2, takerPool.length);
+                const maxPicks = basisPct > 0.05 ? 3 : (basisPct > 0.02 ? 2 : 1);
+                const picks = Math.min(maxPicks, takerPool.length);
+                const futMinSellPx = Math.max(0.05, round2(Math.max(minBuyEff * 1.004, spotIdx * 1.002)));
                 for (let t = 0; t < picks; t++) {
                     const arb = takerPool[Math.floor(Math.random() * takerPool.length)];
                     if (!arb || arb.status !== 'ACTIVE' || arb.cash < 500) continue;
-                    const qty = Math.min(160, Math.floor((arb.cash * 0.25) / Math.max(1, minBuyAsk * 1.3)));
+                    const qty = Math.min(200, Math.floor((arb.cash * 0.25) / Math.max(1, minBuyAsk * 1.3)));
                     if (qty >= 15) {
                         const sRes = this._submitAgentSpotOrder(arb, bestBuyM.id, futProdId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty, isArb: true });
                         if (sRes && sRes.filled >= 10) {
                             this._submitAgentFutOrder(arb, futProdId, {
-                                side: 'sell', type: 'MARKET', tif: 'IOC', qty: sRes.filled,
+                                side: 'sell', type: 'LIMIT', tif: 'IOC', price: futMinSellPx, qty: sRes.filled,
                                 positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
                             });
-                            arb.lastAction = `正向吃单套利 买${bestBuyM.shortName || bestBuyM.id}${sRes.filled}+空期货`;
+                            arb.lastAction = `正向吃单套利 买${bestBuyM.shortName || bestBuyM.id}${sRes.filled}+限空期货>=¥${futMinSellPx.toFixed(2)}`;
                         }
                     }
                 }
             }
 
-            // C. 反向期现套利 (Reverse Cash-and-Carry): 最贵现货净买一明显高于期货卖一 -> 卖出现有真现货 + 开真期货多单接货交割！
-            if (bestSellM && fAsk != null && maxSellEff > fAsk * (1 + futTakerFee) * 1.012) {
-                const holders = this.activeArbitrageurs.concat(this.activeMerchants, this.activeFarmers).filter(a => a.availInventory(futProdId) >= 20);
-                if (holders.length) {
+            // B2. 现货持仓套保与高升水基差收敛做空（严格以 spotIdx 为下限 LIMIT IOC，只吃溢价买单绝不向下击穿现货！）
+            const countOpenFutArb = (agentId, side) => {
+                const arr = side === 'sell' ? fBook.asks : fBook.bids;
+                let cnt = 0;
+                for (let j = 0; j < arr.length; j++) {
+                    const o = arr[j];
+                    if (o.ownerId === agentId && o.isArb && o.remaining > 0) cnt += 1;
+                }
+                return cnt;
+            };
+            if (fBid != null && fBid > spotIdx * 1.018) {
+                const hedgeMinPx = Math.max(0.05, round2(spotIdx * 1.008));
+                const holders = this.activeFarmers.concat(this.activeMerchants, this.activeArbitrageurs)
+                    .filter(a => a && a.status === 'ACTIVE' && a.cash >= 600 && a.availInventory(futProdId) >= 20);
+                for (let h = 0; h < Math.min(2, holders.length); h++) {
                     const arb = holders[Math.floor(Math.random() * holders.length)];
-                    const qty = Math.min(140, arb.availInventory(futProdId));
+                    const pos = arb.futPositions[futProdId];
+                    if (pos && pos.side === 'long') continue;
+                    const qty = Math.min(180, arb.availInventory(futProdId));
+                    const res = this._submitAgentFutOrder(arb, futProdId, {
+                        side: 'sell', type: 'LIMIT', tif: 'IOC', price: hedgeMinPx, qty,
+                        positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
+                    });
+                    if (res && res.filled > 0) {
+                        arb.lastAction = `持货套保空期 ${futProdId}${res.filled}@¥${fBid.toFixed(2)}`;
+                    }
+                }
+                if (fBid > spotIdx * 1.03) {
+                    const convMinPx = Math.max(0.05, round2(spotIdx * 1.01));
+                    const convPool = this.activeArbitrageurs.concat(this.activeFunds).filter(a => a && a.status === 'ACTIVE' && a.cash >= 1000);
+                    const start = Math.floor(Math.random() * Math.max(1, convPool.length));
+                    for (let c = 0; c < Math.min(3, convPool.length); c++) {
+                        const arb = convPool[(start + c) % convPool.length];
+                        const pos = arb.futPositions[futProdId];
+                        if (pos && pos.side === 'long' && pos.qty >= 20) {
+                            this._submitAgentFutOrder(arb, futProdId, {
+                                side: 'sell', type: 'LIMIT', tif: 'IOC', price: convMinPx, qty: Math.min(pos.qty, 200),
+                                positionAction: 'close', isArb: true
+                            });
+                        } else {
+                            const qty = Math.min(200, Math.max(50, Math.floor((arb.cash * 0.18) / Math.max(1, fBid * 0.25))));
+                            this._submitAgentFutOrder(arb, futProdId, {
+                                side: 'sell', type: 'LIMIT', tif: 'IOC', price: convMinPx, qty,
+                                positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
+                            });
+                            if (countOpenFutArb(arb.agentId, 'sell') < 2) {
+                                const capAsk = round2(spotIdx * 1.015);
+                                this._submitAgentFutOrder(arb, futProdId, {
+                                    side: 'sell', type: 'LIMIT', tif: 'GTC', price: capAsk, qty: Math.min(140, qty),
+                                    positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
+                                });
+                            }
+                        }
+                        arb.lastAction = `高升水收敛做空 >=¥${convMinPx.toFixed(2)} (锚¥${spotIdx.toFixed(2)})`;
+                    }
+                }
+            }
+
+            // C. 反向期现套利 (Reverse Cash-and-Carry): 最贵现货净买一明显高于期货卖一 -> 卖真现货 + 限价 IOC 多期货（绝不高于现货锚扫盘！）
+            if (bestSellM && fAsk != null && maxSellEff > fAsk * (1 + futTakerFee) * 1.010) {
+                const holders = this.activeArbitrageurs.concat(this.activeMerchants, this.activeFarmers).filter(a => a && a.status === 'ACTIVE' && a.availInventory(futProdId) >= 20);
+                const picks = basisPct < -0.05 ? 3 : (basisPct < -0.02 ? 2 : 1);
+                const futMaxBuyPx = round2(Math.min(maxSellEff * 0.994, spotIdx * 0.998));
+                for (let t = 0; t < Math.min(picks, holders.length); t++) {
+                    const arb = holders[Math.floor(Math.random() * holders.length)];
+                    const qty = Math.min(180, arb.availInventory(futProdId));
                     const sRes = this._submitAgentSpotOrder(arb, bestSellM.id, futProdId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty, isArb: true });
                     if (sRes && sRes.filled >= 10) {
                         this._submitAgentFutOrder(arb, futProdId, {
-                            side: 'buy', type: 'MARKET', tif: 'IOC', qty: sRes.filled,
+                            side: 'buy', type: 'LIMIT', tif: 'IOC', price: futMaxBuyPx, qty: sRes.filled,
                             positionAction: 'open', marginRate: 0.20, deliveryDays: 5, isArb: true
                         });
-                        arb.lastAction = `反向期现套利 卖${bestSellM.shortName || bestSellM.id}${sRes.filled}+多期货`;
+                        arb.lastAction = `反向期现套利 卖${bestSellM.shortName || bestSellM.id}${sRes.filled}+限多期货<=¥${futMaxBuyPx.toFixed(2)}`;
                     }
+                }
+            }
+
+            // C2. 深度贴水基差收敛做多（严格以 spotIdx 为上限 LIMIT IOC，只吃折价卖单绝不扫高！）
+            if (fAsk != null && fAsk < spotIdx * 0.97) {
+                const convMaxPx = round2(spotIdx * 0.99);
+                const convPool = this.activeArbitrageurs.concat(this.activeFunds).filter(a => a && a.status === 'ACTIVE' && a.cash >= 1000);
+                const start = Math.floor(Math.random() * Math.max(1, convPool.length));
+                for (let c = 0; c < Math.min(3, convPool.length); c++) {
+                    const arb = convPool[(start + c) % convPool.length];
+                    const pos = arb.futPositions[futProdId];
+                    if (pos && pos.side === 'short' && pos.qty >= 20) {
+                        this._submitAgentFutOrder(arb, futProdId, {
+                            side: 'buy', type: 'LIMIT', tif: 'IOC', price: convMaxPx, qty: Math.min(pos.qty, 200),
+                            positionAction: 'close', isArb: true
+                        });
+                    } else {
+                        const qty = Math.min(200, Math.max(50, Math.floor((arb.cash * 0.18) / Math.max(1, fAsk * 0.25))));
+                        this._submitAgentFutOrder(arb, futProdId, {
+                            side: 'buy', type: 'LIMIT', tif: 'IOC', price: convMaxPx, qty,
+                            positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
+                        });
+                        if (countOpenFutArb(arb.agentId, 'buy') < 2) {
+                            const floorBid = round2(spotIdx * 0.985);
+                            this._submitAgentFutOrder(arb, futProdId, {
+                                side: 'buy', type: 'LIMIT', tif: 'GTC', price: floorBid, qty: Math.min(140, qty),
+                                positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
+                            });
+                        }
+                    }
+                    arb.lastAction = `深贴水收敛做多 <=¥${convMaxPx.toFixed(2)} (锚¥${spotIdx.toFixed(2)})`;
                 }
             }
 
@@ -2011,10 +2152,11 @@
                 const daysLeft = (pos.deliveryDay || today + 5) - today;
                 if (daysLeft > 2) continue;
 
+                const spotIdx = this._multiMarketSpotAnchor(prodId) || fBook.lastTradePrice || 15;
                 if (pos.side === 'short') {
                     const shortfall = pos.qty - ag.availInventory(prodId);
                     if (shortfall > 0) {
-                        // 优先尝试在最便宜现货市场买入备货交割；买不够或太贵则市价平空防 5% 违约罚金！
+                        // 优先尝试在最便宜现货市场买入备货交割；买不够或太贵则限价 IOC 平空防 5% 违约罚金！
                         let cheapM = null, cheapAsk = Infinity;
                         markets.forEach(m => {
                             const b = this.spotBooks[this._bookKey(m.id, prodId)];
@@ -2025,14 +2167,14 @@
                             this._submitAgentSpotOrder(ag, cheapM.id, prodId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty: Math.min(shortfall, 80) });
                             ag.lastAction = `临期备货交割 ${prodId}`;
                         } else {
-                            this._submitAgentFutOrder(ag, prodId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty: pos.qty, positionAction: 'close' });
+                            this._submitAgentFutOrder(ag, prodId, { side: 'buy', type: 'LIMIT', tif: 'IOC', price: round2(spotIdx * 1.06), qty: pos.qty, positionAction: 'close' });
                             ag.lastAction = `临期平空避违约 ${prodId}`;
                         }
                     }
                 } else {
                     const needPay = Math.max(0, Math.round(pos.entryPrice * pos.qty - pos.margin));
                     if (ag.cash < needPay) {
-                        this._submitAgentFutOrder(ag, prodId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty: pos.qty, positionAction: 'close' });
+                        this._submitAgentFutOrder(ag, prodId, { side: 'sell', type: 'LIMIT', tif: 'IOC', price: Math.max(0.05, round2(spotIdx * 0.94)), qty: pos.qty, positionAction: 'close' });
                         ag.lastAction = `临期尾款不足平多 ${prodId}`;
                     }
                 }
@@ -2115,7 +2257,9 @@
             st.volume = (st.volume || 0) + t.qty;
             st.oi = Math.max(0, (st.oi || 0) + (t.oiDelta || 0));
             const idx = st.indexPrice || this._multiMarketSpotAnchor(prodId) || t.price;
-            st.basis = idx > 0 ? (t.price - idx) / idx : 0;
+            const book = this.futBooks[prodId];
+            const fMid = book ? book.midPrice() : t.price;
+            st.basis = idx > 0 ? (fMid - idx) / idx : 0;
             this.futuresState[prodId] = st;
 
             const today = this._getToday();
@@ -2285,10 +2429,12 @@
                 const origQty = pos.qty;
                 pos.lockedQty = 0;
 
+                const liqBoundPx = closeSide === 'buy' ? round2(spotIdx * 1.05) : Math.max(0.05, round2(spotIdx * 0.95));
                 const res = this._submitAgentFutOrder(ag, prodId, {
                     side: closeSide,
-                    type: 'MARKET',
+                    type: 'LIMIT',
                     tif: 'IOC',
+                    price: liqBoundPx,
                     qty: origQty,
                     positionAction: 'close',
                     isLiquidation: true,
@@ -2506,8 +2652,9 @@
                 if (!book || !st) return;
                 const idx = this._multiMarketSpotAnchor(pid) || st.indexPrice || book.lastTradePrice || 15;
                 const fMid = book.midPrice();
-                const instBasis = fMid - idx;
-                st.basisEMA = st.basisEMA * 0.72 + instBasis * 0.28;
+                const maxBasisDev = idx * 0.06;
+                const instBasis = clamp(fMid - idx, -maxBasisDev, maxBasisDev);
+                st.basisEMA = st.basisEMA * 0.78 + instBasis * 0.22;
                 st.indexPrice = round2(idx);
                 book.updateMarkPrice(idx + st.basisEMA, st.indexPrice);
                 st.markPrice = book.markPrice;
@@ -2679,6 +2826,7 @@
                 book.dayLow = settle;
                 if (this.futuresState[pid]) this.futuresState[pid].previousPrice = settle;
             });
+            this.ensureFutBookDepth(this.game.currentFutureProductId || 'wheat');
             this._syncAllPricesToGame();
         }
 
@@ -2799,9 +2947,9 @@
             if (!this.tickKlines[key]) this.tickKlines[key] = { '1s': [], '5s': [], '10s': [] };
             const now = Date.now();
             [
-                { name: '1s', ms: 1000, max: 90 },
-                { name: '5s', ms: 5000, max: 72 },
-                { name: '10s', ms: 10000, max: 60 }
+                { name: '1s', ms: 1000, max: 300 },
+                { name: '5s', ms: 5000, max: 240 },
+                { name: '10s', ms: 10000, max: 240 }
             ].forEach(({ name, ms, max }) => {
                 const arr = this.tickKlines[key][name];
                 const bucket = Math.floor(now / ms) * ms;

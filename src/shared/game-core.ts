@@ -274,6 +274,10 @@ export class AuthoritativeGameCore {
 
       const deliveryDay = this.state.time.totalDaysPassed + deliveryDays;
       const side: 'long' | 'short' = order.side === 'buy' ? 'long' : 'short';
+      const transferStock = side === 'short' ? Math.min(qty, order.reservedStockQty || 0) : 0;
+      if (transferStock > 0) {
+        order.reservedStockQty = Math.max(0, (order.reservedStockQty || 0) - transferStock);
+      }
       const existing = this.state.futures.positions.find(
         (p: any) => p.productId === prodId && p.side === side && p.deliveryDay === deliveryDay && Math.abs(p.marginRate - marginRate) < 0.0001
       );
@@ -282,6 +286,7 @@ export class AuthoritativeGameCore {
         existing.entryPrice = round2((existing.entryPrice * existing.contracts + px * qty) / total);
         existing.contracts = total;
         existing.margin = round2(existing.margin + needMargin);
+        existing.reservedStockQty = (existing.reservedStockQty || 0) + transferStock;
         existing.liqPrice = this.calculateLiquidationPrice(side, existing.entryPrice, existing.marginRate, existing.maintenanceMarginRate);
       } else {
         this.state.futures.positions.push({
@@ -291,6 +296,7 @@ export class AuthoritativeGameCore {
           side,
           contracts: qty,
           lockedContracts: 0,
+          reservedStockQty: transferStock,
           entryPrice: round2(px),
           margin: round2(needMargin),
           marginRate,
@@ -318,7 +324,7 @@ export class AuthoritativeGameCore {
     if (this.state.futures.fills.length > 80) this.state.futures.fills.length = 80;
 
     this._syncFuturesOrdersState();
-    this.markDirty('cash', 'futures', 'finance');
+    this.markDirty('cash', 'futures', 'finance', 'warehouse');
     this.notify(
       `期货${order.positionAction === 'close' ? '平仓' : '开仓'}成交：${getProductName(prodId)} ${qty}kg @ ¥${px.toFixed(2)}`,
       'success',
@@ -332,16 +338,22 @@ export class AuthoritativeGameCore {
       this.state.cash += refund;
       order.remainingFrozenCash = 0;
     }
+    const remStock = Number(order.reservedStockQty) || 0;
+    if (remStock > 0) {
+      this._unreserveWarehouseItem(order.productId, remStock);
+      order.reservedStockQty = 0;
+    }
     if (order.positionAction === 'close' && order.remaining > 0 && order.targetPositionId) {
       const pos = this.state.futures.positions.find((p: any) => p.id === order.targetPositionId);
       if (pos) pos.lockedContracts = Math.max(0, (pos.lockedContracts || 0) - order.remaining);
     }
     this._syncFuturesOrdersState();
-    this.markDirty('cash', 'futures');
+    this.markDirty('cash', 'futures', 'warehouse');
   }
 
   private _applyFuturesCloseFill(prodId: string, posSide: 'long' | 'short', qty: number, closePx: number, fee: number, targetId?: string): void {
     let rem = qty;
+    const isCross = this.state.futures.marginMode === 'cross';
     const positions = this.state.futures.positions;
     const candidates = positions.filter((p: any) => (targetId ? p.id === targetId : p.productId === prodId && p.side === posSide));
     for (const pos of candidates) {
@@ -350,17 +362,29 @@ export class AuthoritativeGameCore {
       const frac = take / Math.max(1, pos.contracts);
       const relMargin = pos.margin * frac;
       const pnl = posSide === 'long' ? (closePx - pos.entryPrice) * take : (pos.entryPrice - closePx) * take;
-      const payout = Math.max(0, relMargin + pnl - fee);
-      this.state.cash += payout;
+      const netDelta = relMargin + pnl - fee;
+      if (isCross) {
+        this.state.cash = Math.max(0, round2(this.state.cash + netDelta));
+      } else {
+        this.state.cash = round2(this.state.cash + Math.max(0, netDelta));
+      }
       if (pnl >= 0) this.state.finance.totalRevenue += pnl;
       else this.state.finance.totalExpense += Math.abs(pnl);
       this.state.finance.totalExpense += fee;
+      if (posSide === 'short') {
+        const relStock = Math.min(take, pos.reservedStockQty || 0);
+        if (relStock > 0) {
+          this._unreserveWarehouseItem(prodId, relStock);
+          pos.reservedStockQty = Math.max(0, (pos.reservedStockQty || 0) - relStock);
+        }
+      }
       pos.contracts -= take;
       pos.margin = Math.max(0, pos.margin - relMargin);
       pos.lockedContracts = Math.max(0, (pos.lockedContracts || 0) - take);
       rem -= take;
     }
     this.state.futures.positions = positions.filter((p: any) => p.contracts > 0);
+    this.markDirty('warehouse');
   }
 
   // Dirty helpers
@@ -408,7 +432,8 @@ export class AuthoritativeGameCore {
         stopOrders: [],
         fills: [],
         insuranceFund: 500000,
-        cashSettlement: 0
+        cashSettlement: 0,
+        marginMode: 'isolated'
       },
       orders: [],
       workshop: { level: 1, maxSlots: 1, batchSize: 1, speedMultiplier: 1, efficiency: 1, runningLines: [] },
@@ -480,13 +505,13 @@ export class AuthoritativeGameCore {
         const regionBias = m.id === 'port' ? 1.04 : m.id === 'city' ? 1.02 : m.id === 'factory' ? 1.01 : 0.99;
         const klines = [];
         let prevClose = round2(base * regionBias);
-        for (let d = 30; d >= 1; d--) {
+        for (let d = 60; d >= 1; d--) {
           const open = prevClose;
           const pct = (Math.random() - 0.492) * (m.volatility * 1.35);
           const close = round2(Math.max(1.0, open * (1 + pct)));
           const high = round2(Math.max(open, close) + Math.random() * open * 0.04);
           const low = round2(Math.max(0.5, Math.min(open, close) - Math.random() * open * 0.04));
-          klines.push({ open, high, low, close, volume: Math.floor(150 + Math.random() * 850), day: 31 - d });
+          klines.push({ open, high, low, close, volume: Math.floor(150 + Math.random() * 850), day: 61 - d });
           prevClose = close;
         }
         mData.klineHistory[prodId] = klines;
@@ -514,6 +539,7 @@ export class AuthoritativeGameCore {
     s.time = { ...base.time, ...(raw.time || {}) };
     s.warehouse = { ...base.warehouse, ...(raw.warehouse || {}) };
     s.futures = { ...base.futures, ...(raw.futures || {}) };
+    s.futures.marginMode = s.futures.marginMode === 'cross' ? 'cross' : 'isolated';
     s.workshop = { ...base.workshop, ...(raw.workshop || {}) };
     s.finance = { ...base.finance, ...(raw.finance || {}) };
     s.progression = { ...base.progression, ...(raw.progression || {}) };
@@ -1427,11 +1453,27 @@ export class AuthoritativeGameCore {
           volume: Math.floor(120 + (md.dailyBuyVolume[prodId] || 0) + (md.dailySellVolume[prodId] || 0) + Math.random() * 450),
           day: today
         });
-        if (arr.length > 60) arr.shift();
+        if (arr.length > 240) arr.shift();
         md.klineHistory[prodId] = arr;
         md.dailyBuyVolume[prodId] = 0;
         md.dailySellVolume[prodId] = 0;
       }
+    }
+
+    // Roll daily futures K-lines (up to 240 bars)
+    for (const prodId of getAllFuturesProductIds()) {
+      const fq = this.state.futures.quotes?.[prodId];
+      if (!fq) continue;
+      const book = this.multiAgentMarket?.futBooks?.[prodId];
+      const cur = fq.price ?? book?.lastTradePrice ?? this.getProductEconomicBasePrice(prodId);
+      const hist = Array.isArray(fq.history) ? fq.history : [];
+      const open = hist.length ? hist[hist.length - 1].close : cur;
+      const high = Math.max(open, cur, book?.dayHigh || cur);
+      const low = Math.min(open, cur, book?.dayLow || cur);
+      const vol = Math.floor((book?.dayVolume || 0) + (fq.volume || 0) * 0.05 + 120 + Math.random() * 280);
+      hist.push({ open: round2(open), high: round2(high), low: round2(low), close: round2(cur), volume: vol, day: today });
+      if (hist.length > 240) hist.shift();
+      fq.history = hist;
     }
 
     // Daily headline
@@ -1560,19 +1602,22 @@ export class AuthoritativeGameCore {
     const allIds = getAllFuturesProductIds();
     for (const prodId of allIds) {
       if (f.quotes[prodId]) continue;
-      const base = this.getProductEconomicBasePrice(prodId);
+      const base = this.state.markets?.local?.currentPrices?.[prodId] || this.getProductEconomicBasePrice(prodId);
       const history = [];
       let prev = round2(base);
-      for (let i = 20; i >= 1; i--) {
+      for (let i = 60; i >= 1; i--) {
         const open = prev;
-        const close = round2(Math.max(1, open * (1 + (Math.random() - 0.5) * 0.08)));
-        history.push({ open, high: Math.max(open, close) + 0.3, low: Math.max(0.5, Math.min(open, close) - 0.3), close, volume: randInt(200, 900), day: 21 - i });
+        const close = round2(Math.max(0.8, open * (1 + (Math.random() - 0.5) * 0.06)));
+        const pad = Math.max(0.05, open * 0.015);
+        history.push({ open, high: round2(Math.max(open, close) + Math.random() * pad), low: round2(Math.max(0.5, Math.min(open, close) - Math.random() * pad)), close, volume: randInt(200, 900), day: 61 - i });
         prev = close;
       }
+      const spotAnchor = this.state.markets?.local?.currentPrices?.[prodId] || prev;
+      history[history.length - 1].close = round2(spotAnchor);
       f.quotes[prodId] = {
-        id: `FUT_${prodId}`, productId: prodId, contractSize: 100, price: prev, previousPrice: history[history.length - 2].close,
-        dayOpenPrice: prev, deliveryDay: this.state.time.totalDaysPassed + 14, marginRate: 0.1, maintenanceMarginRate: 0.065,
-        volume: 0, openInterest: 0, tick: 0.01, history, markPrice: prev, indexPrice: prev, limitUp: null, limitDown: null, basis: 0
+        id: `FUT_${prodId}`, productId: prodId, contractSize: 100, price: round2(spotAnchor), previousPrice: history[history.length - 2].close,
+        dayOpenPrice: round2(spotAnchor), deliveryDay: this.state.time.totalDaysPassed + 14, marginRate: 0.1, maintenanceMarginRate: 0.065,
+        volume: 0, openInterest: 0, tick: 0.01, history, markPrice: round2(spotAnchor), indexPrice: round2(spotAnchor), limitUp: null, limitDown: null, basis: 0
       };
     }
     f.available = allIds.map(pid => f.quotes[pid]);
@@ -1583,17 +1628,63 @@ export class AuthoritativeGameCore {
     return round2(side === 'long' ? Math.max(0.01, entry * (1 - cushion)) : entry * (1 + cushion));
   }
 
+  getCrossFuturesAccountMetrics() {
+    const f = this.state.futures;
+    const marginMode: 'isolated' | 'cross' = f.marginMode === 'cross' ? 'cross' : 'isolated';
+    const cash = Number(this.state.cash) || 0;
+    const frozenMargin = (f.openOrders || []).reduce((s: number, o: any) => s + (Number(o.frozenMargin) || 0), 0);
+    let totalPosMargin = 0;
+    let totalUnrealizedPnl = 0;
+    let totalNotional = 0;
+    for (const pos of f.positions || []) {
+      const q = f.quotes?.[pos.productId];
+      const mark = q?.markPrice || q?.price || pos.entryPrice;
+      const unreal = pos.side === 'long' ? (mark - pos.entryPrice) * pos.contracts : (pos.entryPrice - mark) * pos.contracts;
+      totalPosMargin += Number(pos.margin) || 0;
+      totalUnrealizedPnl += unreal;
+      totalNotional += mark * pos.contracts;
+    }
+    const crossEquity = cash + frozenMargin + totalPosMargin + totalUnrealizedPnl;
+    const riskRatioPct = crossEquity > 0 ? round2((totalNotional / crossEquity) * 100) : (totalNotional > 0 ? 9999 : 0);
+    return {
+      marginMode,
+      cash: round2(cash),
+      frozenMargin: round2(frozenMargin),
+      totalPosMargin: round2(totalPosMargin),
+      totalUnrealizedPnl: round2(totalUnrealizedPnl),
+      crossEquity: round2(crossEquity),
+      totalNotional: round2(totalNotional),
+      riskRatioPct
+    };
+  }
+
+  setFuturesMarginMode(mode: string): { ok: boolean; data?: any; error?: string } {
+    const next: 'isolated' | 'cross' = mode === 'cross' ? 'cross' : 'isolated';
+    this.state.futures.marginMode = next;
+    this.markDirty('futures', 'cash');
+    this.notify(
+      next === 'cross'
+        ? '已开启全仓保证金：全部账户资金共担浮盈亏，资金亏完才会强平！'
+        : '已切换为逐仓保证金：各仓位保证金独立核算风险。',
+      next === 'cross' ? 'warn' : 'info',
+      'click'
+    );
+    return { ok: true, data: { marginMode: next } };
+  }
+
   private _syncFuturesOrdersState(): void {
     if (!this.multiAgentMarket) return;
     this.state.futures.openOrders = this.multiAgentMarket.playerFutOrders.map((o: any) => ({
       orderId: o.orderId, productId: o.productId, side: o.side, positionAction: o.positionAction,
       tif: o.tif, price: o.price, quantity: o.quantity, remaining: o.remaining,
-      frozenMargin: o.remainingFrozenCash || 0, marginRate: o.marginRate, deliveryDays: o.deliveryDays
+      frozenMargin: o.remainingFrozenCash || 0, reservedStockQty: o.reservedStockQty || 0,
+      marginRate: o.marginRate, deliveryDays: o.deliveryDays
     }));
     this.state.futures.stopOrders = this.multiAgentMarket.getAllFutStopOrders('PLAYER').map((s: any) => ({
       orderId: s.orderId, productId: s.productId, side: s.side, positionAction: s.positionAction,
       type: s.type, triggerPrice: s.triggerPrice, triggerDirection: s.triggerDirection,
-      triggerSource: s.triggerSource, limitPrice: s.limitPrice, quantity: s.quantity
+      triggerSource: s.triggerSource, limitPrice: s.limitPrice, quantity: s.quantity,
+      reservedStockQty: s.reservedStockQty || 0
     }));
   }
 
@@ -1611,15 +1702,36 @@ export class AuthoritativeGameCore {
     if (qty <= 0) return { ok: false, error: '数量必须大于 0' };
 
     let frozenCash = 0;
+    let reservedStockQty = 0;
+    const isCross = this.state.futures.marginMode === 'cross';
     if (action === 'open') {
+      // Covered Short Selling rule: player MUST hold enough available warehouse goods to open a short position
+      if (side === 'sell') {
+        const availStock = this.getWarehouseItemCount(prodId, true);
+        if (availStock < qty) {
+          const msg = `期货卖空必须仓库持有对应数量货物：当前可用 ${availStock}kg，需 ${qty}kg`;
+          this.notify(msg, 'error', 'error');
+          return { ok: false, error: msg };
+        }
+      }
       const refPx = type === 'LIMIT'
         ? round2(payload.price)
         : (this.multiAgentMarket.futBooks[prodId]?.lastTradePrice || this.state.futures.quotes[prodId]?.price || 10);
       const need = round2(refPx * qty * (marginRate + EXCHANGE_FEES.futures.taker));
-      if (this.state.cash < need) {
-        const msg = `可用现金不足，预计需要保证金+手续费 ¥${need.toFixed(2)}`;
+      const metrics = isCross ? this.getCrossFuturesAccountMetrics() : null;
+      const availCash = isCross && metrics
+        ? Math.min(this.state.cash, this.state.cash + Math.min(0, metrics.totalUnrealizedPnl))
+        : this.state.cash;
+      if (availCash < need) {
+        const msg = isCross
+          ? `全仓可用资金不足（已扣除持仓浮亏），预计需 ¥${need.toFixed(2)}`
+          : `可用现金不足，预计需要保证金+手续费 ¥${need.toFixed(2)}`;
         this.notify(msg, 'error', 'error');
         return { ok: false, error: msg };
+      }
+      if (side === 'sell') {
+        this._reserveWarehouseItem(prodId, qty);
+        reservedStockQty = qty;
       }
       if (type === 'LIMIT' || type === 'STOP_MARKET' || type === 'STOP_LIMIT') {
         this.state.cash -= need;
@@ -1638,15 +1750,17 @@ export class AuthoritativeGameCore {
         side, type, triggerPrice: Number(payload.triggerPrice), triggerDirection: payload.triggerDirection || (side === 'buy' ? 'gte' : 'lte'),
         triggerSource: payload.triggerSource || 'mark', limitPrice: payload.limitPrice ? Number(payload.limitPrice) : null,
         qty, positionAction: action, targetPositionId: payload.targetPositionId || null,
-        marginRate, maintRate, deliveryDays, frozenCash, remainingFrozenCash: frozenCash
+        marginRate, maintRate, marginMode: this.state.futures.marginMode, deliveryDays,
+        frozenCash, remainingFrozenCash: frozenCash, reservedStockQty
       });
       if (!res?.ok) {
         if (frozenCash > 0) this.state.cash += frozenCash;
+        if (reservedStockQty > 0) this._unreserveWarehouseItem(prodId, reservedStockQty);
         this.notify(res?.reason || '期货条件单被拒', 'error', 'error');
         return { ok: false, error: res?.reason };
       }
       this._syncFuturesOrdersState();
-      this.markDirty('cash', 'futures');
+      this.markDirty('cash', 'futures', 'warehouse');
       this.notify(`已挂期货条件单 ${res.orderId}`, 'success', 'click');
       return { ok: true, data: res };
     }
@@ -1654,10 +1768,16 @@ export class AuthoritativeGameCore {
     const res = this.multiAgentMarket.submitPlayerFuturesOrder(prodId, {
       side, type, tif, price: type === 'LIMIT' ? round2(payload.price) : undefined,
       qty, positionAction: action, targetPositionId: payload.targetPositionId || null,
-      marginRate, maintRate, deliveryDays, frozenCash, remainingFrozenCash: frozenCash
+      marginRate, maintRate, marginMode: this.state.futures.marginMode, deliveryDays,
+      frozenCash, remainingFrozenCash: frozenCash, reservedStockQty
     });
     if (!res?.ok && (res?.filled || 0) === 0) {
       if (frozenCash > 0) this.state.cash += frozenCash;
+      const remStock = res?.order ? (Number(res.order.reservedStockQty) || 0) : reservedStockQty;
+      if (remStock > 0) {
+        this._unreserveWarehouseItem(prodId, remStock);
+        if (res?.order) res.order.reservedStockQty = 0;
+      }
       if (action === 'close' && payload.targetPositionId && type === 'LIMIT') {
         const pos = this.state.futures.positions.find((p: any) => p.id === payload.targetPositionId);
         if (pos) pos.lockedContracts = Math.max(0, (pos.lockedContracts || 0) - qty);
@@ -1666,7 +1786,7 @@ export class AuthoritativeGameCore {
     }
     this._syncFuturesOrdersState();
     this.bookDirtyKeys.add(`FUT|${prodId}`);
-    this.markDirty('cash', 'futures');
+    this.markDirty('cash', 'futures', 'warehouse');
     return { ok: !!res?.ok, data: res, error: res?.ok ? undefined : res?.reason };
   }
 
@@ -1688,7 +1808,7 @@ export class AuthoritativeGameCore {
     if (isStop) this.multiAgentMarket.cancelPlayerFuturesStopOrder(orderId);
     else this.multiAgentMarket.cancelPlayerFuturesOrder(orderId);
     this._syncFuturesOrdersState();
-    this.markDirty('cash', 'futures');
+    this.markDirty('cash', 'futures', 'warehouse');
     return { ok: true };
   }
 
@@ -1699,13 +1819,51 @@ export class AuthoritativeGameCore {
     for (const o of orders) this.multiAgentMarket.cancelPlayerFuturesOrder(o.orderId);
     for (const s of stops) this.multiAgentMarket.cancelPlayerFuturesStopOrder(s.orderId);
     this._syncFuturesOrdersState();
-    this.markDirty('cash', 'futures');
+    this.markDirty('cash', 'futures', 'warehouse');
     return { ok: true, count: orders.length + stops.length };
   }
 
   checkIntradayFuturesRisk(): void {
     const f = this.state.futures;
     if (!f.positions?.length) return;
+
+    if (f.marginMode === 'cross') {
+      const metrics = this.getCrossFuturesAccountMetrics();
+      // Cross margin: NEVER liquidate while total account funds + position margins + unrealized PnL > 0!
+      if (metrics.crossEquity > 0) return;
+
+      this.cancelAllFuturesOrders();
+      let totalReturnDelta = 0;
+      let totalLiqFee = 0;
+      for (const pos of f.positions) {
+        const q = f.quotes[pos.productId];
+        const mark = q?.markPrice || q?.price || pos.entryPrice;
+        const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, pos.side === 'long' ? 'sell' : 'buy', pos.contracts);
+        const closePx = res?.filled > 0 ? res.avgPrice : mark;
+        const pnl = pos.side === 'long' ? (closePx - pos.entryPrice) * pos.contracts : (pos.entryPrice - closePx) * pos.contracts;
+        const liqFee = Math.round(closePx * pos.contracts * EXCHANGE_FEES.futures.liquidation);
+        totalReturnDelta += (Number(pos.margin) || 0) + pnl;
+        totalLiqFee += liqFee;
+        if (pos.side === 'short' && (pos.reservedStockQty || 0) > 0) {
+          this._unreserveWarehouseItem(pos.productId, pos.reservedStockQty);
+          pos.reservedStockQty = 0;
+        }
+      }
+      f.insuranceFund += totalLiqFee;
+      const finalCash = this.state.cash + totalReturnDelta - totalLiqFee;
+      if (finalCash < 0) {
+        this.state.cash = 0;
+        f.insuranceFund = Math.max(0, f.insuranceFund - Math.abs(finalCash));
+      } else {
+        this.state.cash = round2(finalCash);
+      }
+      f.positions = [];
+      this.addNews('全仓强平', `您的全仓账户总权益归零，全部 ${metrics.totalNotional > 0 ? '期货' : ''}持仓已被强平清算`);
+      this.notify('全仓强平：全部资金已亏完，所有期货持仓已强平清算', 'error', 'error');
+      this.markDirty('cash', 'futures', 'warehouse', 'news');
+      return;
+    }
+
     const keep = [];
     for (const pos of f.positions) {
       const q = f.quotes[pos.productId];
@@ -1720,9 +1878,13 @@ export class AuthoritativeGameCore {
         f.insuranceFund += liqFee;
         if (rawEquity < 0) f.insuranceFund = Math.max(0, f.insuranceFund - Math.abs(rawEquity));
         else this.state.cash += rawEquity;
+        if (pos.side === 'short' && (pos.reservedStockQty || 0) > 0) {
+          this._unreserveWarehouseItem(pos.productId, pos.reservedStockQty);
+          pos.reservedStockQty = 0;
+        }
         this.addNews('爆仓强平', `您的 ${getProductName(pos.productId)} ${pos.side === 'long' ? '多' : '空'}头触发强平 @ ¥${closePx.toFixed(2)}`);
         this.notify(`期货强平：${getProductName(pos.productId)} 已按 ¥${closePx.toFixed(2)} 清算`, 'error', 'error');
-        this.markDirty('cash', 'futures', 'news');
+        this.markDirty('cash', 'futures', 'warehouse', 'news');
       } else {
         keep.push(pos);
       }
@@ -1756,13 +1918,22 @@ export class AuthoritativeGameCore {
           this._deliveryDefaultForceClose(pos);
         }
       } else {
-        if (this.getWarehouseItemCount(pos.productId, true) >= pos.contracts) {
+        const lockedForThis = Number(pos.reservedStockQty) || 0;
+        if (this.getWarehouseItemCount(pos.productId, true) + lockedForThis >= pos.contracts) {
+          if (lockedForThis > 0) {
+            this._unreserveWarehouseItem(pos.productId, lockedForThis);
+            pos.reservedStockQty = 0;
+          }
           this.consumeWarehouseItem(pos.productId, pos.contracts, true);
           this.state.cash += notional + pos.margin;
           this.state.finance.totalRevenue += notional;
           this.addLog(`期货空头实物交割成功：交付 ${getProductName(pos.productId)} ${pos.contracts}kg，收回 ¥${round2(notional + pos.margin)}`);
           this.notify(`交割成功：交付 ${getProductName(pos.productId)} ${pos.contracts}kg`, 'success', 'coin');
         } else {
+          if (lockedForThis > 0) {
+            this._unreserveWarehouseItem(pos.productId, lockedForThis);
+            pos.reservedStockQty = 0;
+          }
           this._deliveryDefaultForceClose(pos);
         }
       }
@@ -1838,7 +2009,7 @@ export class AuthoritativeGameCore {
   // Delta-Sync Snapshot & Coalesced Diff Builders
   // ==========================================
   calculateTotalNetWorth(): number {
-    let total = this.state.cash || 0;
+    let total = 0;
     for (const o of this.state.spotLimitOrders || []) {
       if (o.side === 'buy') total += Number(o.frozenCash) || 0;
     }
@@ -1846,11 +2017,17 @@ export class AuthoritativeGameCore {
     for (const it of this.state.warehouse.items || []) {
       total += it.quantity * (localPrices[it.cropId] || this.getRawMarketPrice(it.cropId));
     }
-    for (const o of this.state.futures.openOrders || []) total += Number(o.frozenMargin) || 0;
-    for (const pos of this.state.futures.positions || []) {
-      const mark = this.state.futures.quotes[pos.productId]?.markPrice || pos.entryPrice;
-      const unreal = pos.side === 'long' ? (mark - pos.entryPrice) * pos.contracts : (pos.entryPrice - mark) * pos.contracts;
-      total += Math.max(0, pos.margin + unreal);
+    if (this.state.futures.marginMode === 'cross') {
+      const metrics = this.getCrossFuturesAccountMetrics();
+      total += Math.max(0, metrics.crossEquity);
+    } else {
+      total += Number(this.state.cash) || 0;
+      for (const o of this.state.futures.openOrders || []) total += Number(o.frozenMargin) || 0;
+      for (const pos of this.state.futures.positions || []) {
+        const mark = this.state.futures.quotes[pos.productId]?.markPrice || pos.entryPrice;
+        const unreal = pos.side === 'long' ? (mark - pos.entryPrice) * pos.contracts : (pos.entryPrice - mark) * pos.contracts;
+        total += Math.max(0, pos.margin + unreal);
+      }
     }
     return round2(total);
   }
@@ -1941,15 +2118,17 @@ export class AuthoritativeGameCore {
     };
   }
 
-  buildSubscribedMarketData(sub: SubscriptionState) {
+  buildSubscribedMarketData(sub: SubscriptionState, fullKlines = false) {
     if (!this.multiAgentMarket || !sub.terminalOpen) return undefined;
     const out: Record<string, any> = {};
+    const limit = fullKlines ? 240 : 4;
     if (sub.activeTab === 'tab-market') {
       const sRaw = this.multiAgentMarket.getOrderBookSnapshot(sub.spotMarketId, sub.spotProductId, sub.spotLevels || 50);
       out.spotBook = this._enrichBook(sRaw, `${sub.spotMarketId}|${sub.spotProductId}`);
       out.spotKlines = sub.spotKlineInterval === 'day'
-        ? (this.state.markets[sub.spotMarketId]?.klineHistory?.[sub.spotProductId] || []).slice(-48)
-        : (this.multiAgentMarket.getTickKlines(sub.spotMarketId, sub.spotProductId, sub.spotKlineInterval) || []).slice(-48);
+        ? (this.state.markets[sub.spotMarketId]?.klineHistory?.[sub.spotProductId] || []).slice(-limit)
+        : (this.multiAgentMarket.getTickKlines(sub.spotMarketId, sub.spotProductId, sub.spotKlineInterval) || []).slice(-limit);
+      out.spotKlinesFull = fullKlines;
       const arb: Record<string, { bid: number | null; ask: number | null; last: number | null }> = {};
       for (const m of MARKETS_CONFIG) {
         const b = this.multiAgentMarket.spotBooks[`${m.id}|${sub.spotProductId}`];
@@ -1960,8 +2139,9 @@ export class AuthoritativeGameCore {
       const fRaw = this.multiAgentMarket.getFuturesBookSnapshot(sub.futProductId, sub.futLevels || 50);
       out.futBook = this._enrichBook(fRaw, `FUT|${sub.futProductId}`);
       out.futKlines = sub.futKlineInterval === 'day'
-        ? (this.state.futures.quotes[sub.futProductId]?.history || []).slice(-48)
-        : (this.multiAgentMarket.getFutTickKlines(sub.futProductId, sub.futKlineInterval) || []).slice(-48);
+        ? (this.state.futures.quotes[sub.futProductId]?.history || []).slice(-limit)
+        : (this.multiAgentMarket.getFutTickKlines(sub.futProductId, sub.futKlineInterval) || []).slice(-limit);
+      out.futKlinesFull = fullKlines;
       const arb: Record<string, { bid: number | null; ask: number | null; last: number | null }> = {};
       for (const m of MARKETS_CONFIG) {
         const b = this.multiAgentMarket.spotBooks[`${m.id}|${sub.futProductId}`];
@@ -2029,7 +2209,8 @@ export class AuthoritativeGameCore {
         openOrders: this.state.futures.openOrders,
         stopOrders: this.state.futures.stopOrders,
         fills: this.state.futures.fills.slice(0, 30),
-        insuranceFund: this.state.futures.insuranceFund
+        insuranceFund: this.state.futures.insuranceFund,
+        marginMode: this.state.futures.marginMode === 'cross' ? 'cross' : 'isolated'
       },
       orders: this.state.orders,
       workshop: this.state.workshop,
@@ -2067,7 +2248,8 @@ export class AuthoritativeGameCore {
         openOrders: this.state.futures.openOrders,
         stopOrders: this.state.futures.stopOrders,
         fills: this.state.futures.fills.slice(0, 30),
-        insuranceFund: this.state.futures.insuranceFund
+        insuranceFund: this.state.futures.insuranceFund,
+        marginMode: this.state.futures.marginMode === 'cross' ? 'cross' : 'isolated'
       };
     }
     if (this.dirtySlices.has('markets')) {
@@ -2088,7 +2270,7 @@ export class AuthoritativeGameCore {
     }
 
     const subscribed = (sub.terminalOpen && (sub.activeTab === 'tab-market' || sub.activeTab === 'tab-futures'))
-      ? this.buildSubscribedMarketData(sub)
+      ? this.buildSubscribedMarketData(sub, false)
       : undefined;
     const ticker = (forceTicker || sub.terminalOpen) ? this.buildCompactTicker(sub) : undefined;
     const notices = this.pendingNotices.length ? [...this.pendingNotices] : undefined;
@@ -2174,6 +2356,8 @@ export class AuthoritativeGameCore {
         return this.cancelAllFuturesOrders();
       case 'fut_close_all':
         return this.closeAllFuturesPositions();
+      case 'fut_set_margin_mode':
+        return this.setFuturesMarginMode(String(payload.mode || 'isolated'));
       case 'deliver_order':
         return this.deliverOrder(String(payload.orderId));
       case 'process_start':
@@ -2226,6 +2410,23 @@ export class AuthoritativeGameCore {
         return { ok: true, data: { logs: this.state.logs, news: this.state.news } };
       case 'export_save':
         return { ok: true, data: this.state };
+      case 'kline_history': {
+        const isFut = !!params.isFutures;
+        const pid = String(params.productId || 'wheat');
+        const iv = String(params.interval || '1s');
+        let arr: any[] = [];
+        if (isFut) {
+          arr = iv === 'day'
+            ? (this.state.futures.quotes[pid]?.history || [])
+            : (this.multiAgentMarket?.getFutTickKlines(pid, iv) || []);
+        } else {
+          const m = String(params.marketId || 'local');
+          arr = iv === 'day'
+            ? (this.state.markets[m]?.klineHistory?.[pid] || [])
+            : (this.multiAgentMarket?.getTickKlines(m, pid, iv) || []);
+        }
+        return { ok: true, data: { klines: arr.slice(-300), full: true } };
+      }
       case 'book_snapshot': {
         if (params.isFutures) {
           const raw = this.multiAgentMarket?.getFuturesBookSnapshot(params.productId || 'wheat', params.levels || 50);

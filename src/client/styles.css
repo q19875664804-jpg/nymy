@@ -645,7 +645,47 @@ input, textarea, select {
 }
 .mobile-trade-split .panel { margin-bottom: 0; padding: 8px; }
 
-.kline-canvas { width: 100%; height: 240px; border-radius: 8px; display: block; }
+.kline-canvas { width: 100%; height: 270px; border-radius: 8px; display: block; touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; }
+.chart-zoom-bar { display: inline-flex; align-items: center; gap: 3px; }
+.chart-zoom-bar .btn.sm { padding: 2px 6px; font-size: 11px; line-height: 1.2; min-width: 24px; }
+.margin-mode-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: #0a1a14;
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+.margin-mode-toggle .btn.sm { border-color: transparent; background: transparent; padding: 3px 8px; }
+.margin-mode-toggle .btn.sm.active { background: rgba(78, 201, 133, 0.25); border-color: var(--green); color: #fff; font-weight: 700; }
+.margin-mode-toggle .btn.sm.cross-active { background: rgba(244, 200, 107, 0.25); border-color: var(--gold); color: #ffe7a8; font-weight: 700; }
+.cross-banner {
+  background: linear-gradient(90deg, rgba(244, 200, 107, 0.14), rgba(240, 101, 104, 0.08));
+  border: 1px solid rgba(244, 200, 107, 0.45);
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  color: #ffe8ad;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.short-stock-hint {
+  background: rgba(10, 26, 20, 0.8);
+  border: 1px solid rgba(108, 196, 238, 0.28);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 11px;
+  color: #bce5f8;
+  line-height: 1.35;
+}
+.short-stock-hint.empty {
+  border-color: rgba(240, 101, 104, 0.35);
+  color: #ffc2c4;
+}
 .book-scroll { max-height: 210px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 11px; }
 .book-row {
   display: grid;
@@ -939,7 +979,7 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; }
 [data-device="mobile"] .card { padding: 8px; gap: 4px; }
 [data-device="mobile"] .book-scroll { max-height: 112px; font-size: 10.5px; }
 [data-device="mobile"][data-orientation="landscape"] .book-scroll { max-height: 92px; }
-[data-device="mobile"] .kline-canvas { height: 185px; }
+[data-device="mobile"] .kline-canvas { height: 200px; }
 [data-device="mobile"][data-orientation="landscape"] .arb-grid { grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 5px 0; }
 [data-device="mobile"][data-orientation="portrait"] .arb-grid { grid-template-columns: repeat(2, 1fr); gap: 5px; margin: 5px 0; }
 [data-device="mobile"] .arb-card { padding: 5px 6px; font-size: 10.5px; }

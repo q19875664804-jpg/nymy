@@ -117,5 +117,91 @@ test('7. Spot CLOB buy/sell and Futures NO-limit open/close + ecology query work
   assert.ok(eco.ok && eco.data.total === 40);
 });
 
+test('8. Covered futures shorting enforces warehouse stock, reserves/releases, and settles delivery', () => {
+  const core = new AuthoritativeGameCore();
+  core.adminAction('715202', 'cash');
+  core.multiAgentMarket.ensureFutBookDepth('wheat');
+  core.multiAgentMarket.ensureBookDepth('local', 'wheat');
+
+  // Opening short with 0 warehouse wheat must be rejected
+  const naked = core.submitFuturesOrder({ productId: 'wheat', side: 'sell', type: 'MARKET', qty: 100, positionAction: 'open', marginRate: 0.1 });
+  assert.strictEqual(naked.ok, false, 'Naked short without warehouse stock must fail');
+  assert.ok(naked.error && naked.error.includes('持有对应数量'));
+
+  // Add exact 100kg wheat and open a 100kg short
+  core.addWarehouseItem('wheat', 100, 85, '优质', true);
+  assert.strictEqual(core.getWarehouseItemCount('wheat', true), 100);
+  const shortOk = core.submitFuturesOrder({ productId: 'wheat', side: 'sell', type: 'MARKET', qty: 100, positionAction: 'open', marginRate: 0.1, deliveryDays: 7 });
+  assert.ok(shortOk.ok, `Covered short should succeed: ${shortOk.error}`);
+  assert.strictEqual(core.getWarehouseItemCount('wheat', true), 0, 'Reserved stock cannot be double-sold');
+  assert.strictEqual(core.getWarehouseItemCount('wheat', false), 100, 'Total physical wheat still in warehouse');
+
+  // Trying to sell reserved wheat on spot must fail
+  const dupSpot = core.submitSpotOrder({ marketId: 'local', productId: 'wheat', side: 'sell', type: 'MARKET', qty: 10 });
+  assert.strictEqual(dupSpot.ok, false, 'Cannot sell wheat locked for short futures');
+
+  // Close short manually -> stock is released cleanly back to free inventory
+  const closeRes = core.closeAllFuturesPositions();
+  assert.ok(closeRes.ok && closeRes.count === 1);
+  assert.strictEqual(core.getWarehouseItemCount('wheat', true), 100, 'Closing short must release locked wheat');
+
+  // Re-open short and advance to delivery day -> physical delivery consumes reserved wheat cleanly
+  const short2 = core.submitFuturesOrder({ productId: 'wheat', side: 'sell', type: 'MARKET', qty: 100, positionAction: 'open', marginRate: 0.1, deliveryDays: 7 });
+  assert.ok(short2.ok);
+  const pos = core.state.futures.positions[0];
+  core.state.time.totalDaysPassed = pos.deliveryDay;
+  core.processFuturesDailyCheck();
+  assert.strictEqual(core.state.futures.positions.length, 0);
+  assert.strictEqual(core.getWarehouseItemCount('wheat', false), 0, 'Delivery consumes physical wheat');
+});
+
+test('9. Cross-margin mode uses total account cash as collateral and only liquidates when equity <= 0', () => {
+  const core = new AuthoritativeGameCore();
+  core.state.cash = 1000;
+  core.state.futures.positions = [{
+    id: 'CROSS_TEST', contractId: 'FUT_wheat', productId: 'wheat', side: 'long',
+    contracts: 100, lockedContracts: 0, reservedStockQty: 0, entryPrice: 10.00,
+    margin: 100, marginRate: 0.10, maintenanceMarginRate: 0.065, deliveryDays: 14,
+    deliveryDay: 15, status: 'open', liqPrice: 9.65
+  }];
+  core.state.futures.quotes.wheat.markPrice = 8.00; // -200 unreal (well past isolated liqPrice 9.65!)
+  core.setFuturesMarginMode('cross');
+
+  // Total cross equity = 1000 + 100 - 200 = 900 > 0 -> MUST NOT liquidate!
+  core.checkIntradayFuturesRisk();
+  assert.strictEqual(core.state.futures.positions.length, 1, 'Cross margin must survive isolated liq breach while equity > 0');
+
+  // Drop further so total equity = 1000 + 100 - 1200 = -100 <= 0 -> MUST liquidate!
+  core.state.futures.quotes.wheat.markPrice = -2.00;
+  // Set real positive price scenario: 1000 cash + 100 margin with 200kg @ 10.00 -> mark 4.00 => unreal = -1200
+  core.state.futures.positions[0].contracts = 200;
+  core.state.futures.quotes.wheat.markPrice = 4.00;
+  const metrics = core.getCrossFuturesAccountMetrics();
+  assert.ok(metrics.crossEquity <= 0, `Expected crossEquity <= 0, got ${metrics.crossEquity}`);
+  core.checkIntradayFuturesRisk();
+  assert.strictEqual(core.state.futures.positions.length, 0, 'Cross margin must liquidate when all account funds are exhausted');
+});
+
+test('10. K-line sync returns >=60 daily bars on full subscribe, <=4 bars on delta, and supports kline_history query', () => {
+  const core = new AuthoritativeGameCore();
+  const spotSub = { ...defaultSub, terminalOpen: true, activeTab: 'tab-market', spotMarketId: 'local', spotProductId: 'wheat', spotKlineInterval: 'day' };
+  const futSub = { ...defaultSub, terminalOpen: true, activeTab: 'tab-futures', futProductId: 'wheat', futKlineInterval: 'day' };
+
+  const sFull = core.buildSubscribedMarketData(spotSub, true);
+  assert.strictEqual(sFull.spotKlinesFull, true);
+  assert.ok(sFull.spotKlines.length >= 60, `Expected >=60 spot daily bars, got ${sFull.spotKlines.length}`);
+
+  const sDelta = core.buildSubscribedMarketData(spotSub, false);
+  assert.strictEqual(sDelta.spotKlinesFull, false);
+  assert.ok(sDelta.spotKlines.length <= 4, `Expected <=4 delta bars, got ${sDelta.spotKlines.length}`);
+
+  const fFull = core.buildSubscribedMarketData(futSub, true);
+  assert.strictEqual(fFull.futKlinesFull, true);
+  assert.ok(fFull.futKlines.length >= 60, `Expected >=60 futures daily bars, got ${fFull.futKlines.length}`);
+
+  const q = core.executeQuery('kline_history', { isFutures: true, productId: 'wheat', interval: 'day' });
+  assert.ok(q.ok && q.data.full && q.data.klines.length >= 60);
+});
+
 console.log(`\nALL ${passed} CLOUD CORE & DELTA-SYNC TESTS PASSED!`);
 fs.rmSync('/tmp/game-core-test-bundle.mjs', { force: true });
