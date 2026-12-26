@@ -1,0 +1,36 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nymy-3d-cloud",
+  "main": "./dist-worker/worker.js",
+  "compatibility_date": "2026-12-25",
+  "account_id": "9370c329da7fb79f8b6ac850c8cf2fe7",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/ws"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FARM_DO",
+        "class_name": "FarmRoomDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FarmRoomDO"]
+    }
+  ],
+  "vars": {
+    "APP_ENV": "production"
+  }
+}
