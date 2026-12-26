@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-// Smooth First-Person Controller with Pointer Lock + Drag-to-Look Fallback + Bird's-Eye Overview Toggle [M]
+// Smooth First-Person Controller with Pointer Lock + Simultaneous Multi-Touch Look + Virtual Joystick + Bird's-Eye Overview [M]
 export class FirstPersonController {
   camera: THREE.PerspectiveCamera;
   domElement: HTMLElement;
@@ -14,12 +14,14 @@ export class FirstPersonController {
   velocity = new THREE.Vector3();
   private onGround = true;
   private keys = new Set<string>();
-  private dragging = false;
+  private lookPointerId: number | null = null;
+  private lookPointerType = 'mouse';
   private lastDragX = 0;
   private lastDragY = 0;
   private bobTime = 0;
   private baseEyeHeight = 1.72;
   private touchMove = { x: 0, z: 0 };
+  private touchSprint = false;
   public onMoveStep?: (sprint: boolean) => void;
   public onLockChange?: (locked: boolean) => void;
 
@@ -48,25 +50,32 @@ export class FirstPersonController {
       this.keys.add(e.code);
     });
     window.addEventListener('keyup', e => this.keys.delete(e.code));
-    window.addEventListener('blur', () => this.keys.clear());
+    window.addEventListener('blur', () => this.resetInputs());
 
-    // Drag-to-look fallback when pointer isn't locked (great for trackpads, mobile, & remote preview!)
+    // Multi-touch safe drag-to-look (keyed by pointerId so left joystick & right look work simultaneously)
     this.domElement.addEventListener('pointerdown', e => {
-      if (!this.enabled) return;
-      if (e.button === 0 || e.button === 2) {
-        this.dragging = true;
+      if (!this.enabled || this.lookPointerId !== null) return;
+      if (e.pointerType === 'touch' || e.button === 0 || e.button === 2) {
+        this.lookPointerId = e.pointerId;
+        this.lookPointerType = e.pointerType || 'mouse';
         this.lastDragX = e.clientX;
         this.lastDragY = e.clientY;
       }
     });
-    window.addEventListener('pointerup', () => { this.dragging = false; });
+    const endLook = (e: PointerEvent) => {
+      if (e.pointerId === this.lookPointerId) {
+        this.lookPointerId = null;
+      }
+    };
+    window.addEventListener('pointerup', endLook);
+    window.addEventListener('pointercancel', endLook);
     window.addEventListener('pointermove', e => {
       if (!this.enabled) return;
       const sens = 0.0024;
       if (this.isLocked) {
         this.yaw -= e.movementX * sens;
         this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * sens, -1.35, 1.15);
-      } else if (this.dragging) {
+      } else if (this.lookPointerId === e.pointerId) {
         const dx = e.clientX - this.lastDragX;
         const dy = e.clientY - this.lastDragY;
         this.lastDragX = e.clientX;
@@ -75,8 +84,9 @@ export class FirstPersonController {
           this.overviewTarget.x = THREE.MathUtils.clamp(this.overviewTarget.x - dx * 0.08, -40, 40);
           this.overviewTarget.z = THREE.MathUtils.clamp(this.overviewTarget.z - dy * 0.08, -32, 32);
         } else {
-          this.yaw -= dx * 0.0045;
-          this.pitch = THREE.MathUtils.clamp(this.pitch - dy * 0.0045, -1.35, 1.15);
+          const dragSens = this.lookPointerType === 'touch' ? 0.0052 : 0.0045;
+          this.yaw -= dx * dragSens;
+          this.pitch = THREE.MathUtils.clamp(this.pitch - dy * dragSens, -1.35, 1.15);
         }
       }
     });
@@ -97,6 +107,25 @@ export class FirstPersonController {
   setTouchVector(x: number, z: number): void {
     this.touchMove.x = x;
     this.touchMove.z = z;
+  }
+
+  setTouchSprint(active: boolean): void {
+    this.touchSprint = active;
+  }
+
+  triggerJump(): void {
+    if (this.onGround && !this.overviewMode) {
+      this.velocity.y = 5.4;
+      this.onGround = false;
+    }
+  }
+
+  resetInputs(): void {
+    this.keys.clear();
+    this.touchMove.x = 0;
+    this.touchMove.z = 0;
+    this.touchSprint = false;
+    this.lookPointerId = null;
   }
 
   toggleOverview(): boolean {
@@ -122,6 +151,8 @@ export class FirstPersonController {
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) mz += 1;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) mx -= 1;
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) mx += 1;
+      mx += this.touchMove.x;
+      mz += this.touchMove.z;
       this.overviewTarget.x = THREE.MathUtils.clamp(this.overviewTarget.x + mx * dt * 20, -40, 40);
       this.overviewTarget.z = THREE.MathUtils.clamp(this.overviewTarget.z + mz * dt * 20, -32, 32);
       this.camera.position.lerp(
@@ -140,7 +171,7 @@ export class FirstPersonController {
     fwd += -this.touchMove.z;
     right += this.touchMove.x;
 
-    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint;
     const maxSpeed = sprint ? 11.2 : 6.4;
     const forwardDir = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     const rightDir = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
@@ -153,10 +184,7 @@ export class FirstPersonController {
     this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, wish.x * maxSpeed, damping);
     this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, wish.z * maxSpeed, damping);
 
-    if (this.keys.has('Space') && this.onGround) {
-      this.velocity.y = 5.4;
-      this.onGround = false;
-    }
+    if (this.keys.has('Space')) this.triggerJump();
     this.velocity.y -= 14.5 * dt;
 
     this.position.x = THREE.MathUtils.clamp(this.position.x + this.velocity.x * dt, this.bounds.minX, this.bounds.maxX);

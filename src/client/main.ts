@@ -1,7 +1,9 @@
-import { CROPS_CONFIG, SEASONS, getProductIcon, getProductName } from '../shared/config.js';
+import { CROPS_CONFIG, SEASONS } from '../shared/config.js';
 import type { PlotState, SyncTelemetry, ToastNotice, WorkerRuntimeState } from '../shared/protocol.js';
 import { soundEngine } from './audio.js';
+import { DeviceManager } from './device.js';
 import { CloudNetClient } from './net-client.js';
+import { TouchControls } from './touch-controls.js';
 import { TerminalUI } from './ui-terminal.js';
 import { FarmWorld3D, type RayTarget } from './world-3d.js';
 
@@ -30,15 +32,20 @@ class GameApp {
     { key: 9, kind: 'seed', itemId: 'seed_strawberry', label: '草莓种', icon: '🍓' }
   ];
 
+  private device: DeviceManager;
   private world: FarmWorld3D;
   private net: CloudNetClient;
   private ui: TerminalUI;
+  private touch: TouchControls;
   private connStatus = 'connecting';
   private lastTelemetry: SyncTelemetry | null = null;
+  private portraitDismissed = false;
 
   constructor() {
+    this.device = new DeviceManager();
     const canvas = document.getElementById('game-3d-canvas') as HTMLCanvasElement;
     this.world = new FarmWorld3D(canvas);
+    this.world.setMobileMode(this.device.isMobile());
     this.world.controller.onMoveStep = sprint => soundEngine.playFootstep(sprint);
     this.world.onTargetChange = t => this._updateReticlePrompt(t);
 
@@ -60,6 +67,7 @@ class GameApp {
         this.world.syncState(this.state, this.workers);
         this._renderHud();
         this._renderHotbar();
+        this._updateTouchActionButton();
         this.ui.render();
       },
       onDelta: (patches, plotPatches, workerPatches, ticker, sub, notices, eco, tel) => {
@@ -100,6 +108,7 @@ class GameApp {
         this.world.syncState(this.state);
         this._renderHud();
         this._renderHotbar();
+        this._updateTouchActionButton();
         if (this.ui.isOpen) {
           const heavyChange = Object.keys(patches).some(k =>
             ['warehouse', 'orders', 'workshop', 'upgrades', 'workerUpgrades', 'finance', 'progression', 'spotLimitOrders', 'spotStopOrders', 'spotFills', 'futures'].includes(k)
@@ -118,6 +127,7 @@ class GameApp {
       getState: () => this.state,
       getZone: () => this.zone,
       setZone: z => this.setZone(z),
+      isMobile: () => this.device.isMobile(),
       onHotbarAssign: (slotIdx, cropId) => {
         const c = CROPS_CONFIG[cropId];
         if (!c) return;
@@ -127,10 +137,41 @@ class GameApp {
       onOpenChange: open => {
         this.world.controller.enabled = !open;
         if (open) this.world.controller.unlock();
+        this.world.controller.resetInputs();
+        this.touch.reset();
+        document.getElementById('mobile-controls')?.classList.toggle('hidden', open);
+        document.getElementById('mobile-more-popover')?.classList.add('hidden');
       }
     });
 
+    this.touch = new TouchControls({
+      onMove: (x, z, sprint) => {
+        this.world.controller.setTouchVector(x, z);
+        this.world.controller.setTouchSprint(sprint);
+      },
+      onAction: () => this._interactWithTarget(this.world.activeTarget),
+      onJump: () => this.world.controller.triggerJump(),
+      onDetails: () => {
+        if (this.world.activeTarget?.kind === 'plot') {
+          this.ui.openPlotModal(this.world.activeTarget.plotId!);
+        } else {
+          this._showToast({ msg: '请先对准一块农田', type: 'info' });
+        }
+      },
+      onSeedOrInspect: () => {
+        if (this.selectedSlot >= 5) {
+          this.ui.openSeedPicker('hotbar', this.selectedSlot);
+        } else {
+          this.ui.openModelInspector(this.hotbar[this.selectedSlot].itemId);
+        }
+      },
+      onOverview: () => this._toggleOverview()
+    });
+
+    this.device.onChange(() => this._onDeviceLayoutChange());
+
     this._bindGlobalControls();
+    this._onDeviceLayoutChange();
     this._renderHotbar();
     this.world.initAssets().then(() => {
       this._selectSlot(1); // Start holding gleaming galvanized watering can GLB!
@@ -138,18 +179,74 @@ class GameApp {
     this.net.connect();
   }
 
+  private _toggleOverview(): void {
+    const ov = this.world.controller.toggleOverview();
+    const btn = document.getElementById('btn-overview');
+    if (btn) btn.textContent = ov ? '🚶 第一人称' : '🦅 鸟瞰';
+    this.touch.setOverviewActive(ov);
+  }
+
+  private _toggleAudio(): void {
+    const on = soundEngine.toggleMute();
+    const desktopBtn = document.getElementById('btn-audio');
+    if (desktopBtn) desktopBtn.textContent = on ? '🔊' : '🔇';
+    const mobileBtn = document.getElementById('mm-audio-btn');
+    if (mobileBtn) mobileBtn.innerHTML = `<span>${on ? '🔊' : '🔇'} 音效开关</span><span class="mm-sub">${on ? '开启' : '静音'}</span>`;
+  }
+
+  private _syncModeLabels(): void {
+    const mobile = this.device.isMobile();
+    const pref = this.device.getModePref();
+    const shortLabel = pref === 'mobile' ? '触屏' : pref === 'desktop' ? '键鼠' : '自动';
+    const label = this.device.getModeLabel();
+    const deskToggle = document.getElementById('btn-mode-toggle');
+    if (deskToggle) deskToggle.textContent = `${mobile ? '📱' : '💻'} ${shortLabel}`;
+    const mmMode = document.getElementById('mm-mode-btn');
+    if (mmMode) mmMode.innerHTML = `<span>${mobile ? '📱' : '💻'} 操作模式</span><span class="mm-sub">${label}</span>`;
+  }
+
+  private _syncPortraitOverlay(): void {
+    const po = document.getElementById('portrait-overlay');
+    if (!po) return;
+    const show = this.device.isMobile() && this.device.isPortrait() && !this.portraitDismissed;
+    po.classList.toggle('dismissed', !show);
+    po.classList.toggle('hidden', !show);
+  }
+
+  private _onDeviceLayoutChange(): void {
+    const mobile = this.device.isMobile();
+    this.world.setMobileMode(mobile);
+    this._syncModeLabels();
+    this._syncPortraitOverlay();
+    this._renderHud();
+    this._renderHotbar();
+    this._updateZoneLabel();
+    this._updateTouchActionButton();
+    if (this.ui.isOpen) this.ui.render();
+  }
+
   private _selectSlot(idx: number): void {
     this.selectedSlot = (idx + this.hotbar.length) % this.hotbar.length;
     const slot = this.hotbar[this.selectedSlot];
     this.world.setHeldItem(slot.kind === 'hand' ? null : slot.itemId);
     this._renderHotbar();
+    this._updateTouchActionButton();
+  }
+
+  private _updateZoneLabel(): void {
+    const el = document.getElementById('zone-label');
+    if (!el) return;
+    const start = this.zone * 48 + 1;
+    const end = Math.min(1000, start + 47);
+    el.textContent = this.device.isMobile()
+      ? `区 ${this.zone + 1}/21 (#${start}-${end})`
+      : `第 ${this.zone + 1} 分区 (地块 #${start}~#${end})`;
   }
 
   setZone(z: number): void {
     this.zone = Math.max(0, Math.min(20, z));
     this.world.setZone(this.zone);
-    const start = this.zone * 48 + 1;
-    document.getElementById('zone-label')!.textContent = `第 ${this.zone + 1} 分区 (地块 #${start}~#${Math.min(1000, start + 47)})`;
+    this._updateZoneLabel();
   }
 
   private _interactWithTarget(target: RayTarget | null): void {
@@ -203,37 +300,89 @@ class GameApp {
   private _bindGlobalControls(): void {
     document.getElementById('btn-speed')!.onclick = () => this.net.action('speed_toggle').catch(() => {});
     document.getElementById('btn-next-day')!.onclick = () => this.net.action('next_day').catch(() => {});
-    document.getElementById('btn-audio')!.onclick = e => {
-      const on = soundEngine.toggleMute();
-      (e.currentTarget as HTMLButtonElement).textContent = on ? '🔊' : '🔇';
-    };
+    document.getElementById('btn-audio')!.onclick = () => this._toggleAudio();
     document.getElementById('btn-eco')!.onclick = () => this.ui.openEcologyModal();
     document.getElementById('btn-contracts')!.onclick = () => this.ui.openPendingContractsModal();
     document.getElementById('btn-news')!.onclick = () => this.ui.openNewsModal();
     document.getElementById('btn-terminal')!.onclick = () => (this.ui.isOpen ? this.ui.close() : this.ui.open());
-    document.getElementById('btn-overview')!.onclick = e => {
-      const ov = this.world.controller.toggleOverview();
-      (e.currentTarget as HTMLButtonElement).textContent = ov ? '🚶 第一人称' : '🦅 鸟瞰';
-    };
+    document.getElementById('btn-overview')!.onclick = () => this._toggleOverview();
     document.getElementById('btn-lock-fp')!.onclick = () => this.world.controller.requestLock();
     document.getElementById('btn-inspect-held')!.onclick = () => {
       const slot = this.hotbar[this.selectedSlot];
       this.ui.openModelInspector(slot.itemId);
     };
+    document.getElementById('btn-mode-toggle')?.addEventListener('click', () => {
+      this.device.cycleMode();
+      this._showToast({ msg: `已切换操作模式：${this.device.getModeLabel()}`, type: 'info' });
+    });
     document.getElementById('btn-zone-prev')!.onclick = () => this.setZone(this.zone - 1);
     document.getElementById('btn-zone-next')!.onclick = () => this.setZone(this.zone + 1);
 
-    // Click in 3D canvas to interact when pointer is locked OR quick-click a plot in overview mode
+    // Mobile quick popover menu
+    const moreBtn = document.getElementById('btn-mobile-more');
+    const popover = document.getElementById('mobile-more-popover');
+    moreBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      popover?.classList.toggle('hidden');
+    });
+    popover?.addEventListener('click', e => e.stopPropagation());
+    popover?.querySelectorAll<HTMLButtonElement>('[data-mm]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.mm;
+        if (act !== 'audio' && act !== 'mode') popover.classList.add('hidden');
+        if (act === 'eco') this.ui.openEcologyModal();
+        else if (act === 'contracts') this.ui.openPendingContractsModal();
+        else if (act === 'news') this.ui.openNewsModal();
+        else if (act === 'audio') this._toggleAudio();
+        else if (act === 'inspect') this.ui.openModelInspector(this.hotbar[this.selectedSlot].itemId);
+        else if (act === 'fullscreen') this.device.tryLockLandscape();
+        else if (act === 'mode') {
+          this.device.cycleMode();
+          this._showToast({ msg: `操作模式：${this.device.getModeLabel()}`, type: 'info' });
+        }
+      });
+    });
+    document.addEventListener('pointerdown', e => {
+      if (!popover || popover.classList.contains('hidden')) return;
+      const target = e.target as Node;
+      if (!popover.contains(target) && !moreBtn?.contains(target)) {
+        popover.classList.add('hidden');
+      }
+    });
+
+    // Portrait rotate prompt buttons
+    document.getElementById('btn-try-landscape')?.addEventListener('click', async () => {
+      await this.device.tryLockLandscape();
+      this._syncPortraitOverlay();
+    });
+    document.getElementById('btn-dismiss-portrait')?.addEventListener('click', () => {
+      this.portraitDismissed = true;
+      this._syncPortraitOverlay();
+    });
+
+    // Click/tap in 3D canvas to interact when pointer is locked OR quick-tap a plot
     const canvas = document.getElementById('game-3d-canvas') as HTMLCanvasElement;
+    let tapPointerId: number | null = null;
     let downX = 0, downY = 0;
-    canvas.addEventListener('pointerdown', e => { downX = e.clientX; downY = e.clientY; });
+    canvas.addEventListener('pointerdown', e => {
+      if (e.target !== canvas || tapPointerId !== null) return;
+      tapPointerId = e.pointerId;
+      downX = e.clientX;
+      downY = e.clientY;
+    });
+    canvas.addEventListener('pointercancel', e => {
+      if (e.pointerId === tapPointerId) tapPointerId = null;
+    });
     canvas.addEventListener('pointerup', e => {
+      if (e.pointerId !== tapPointerId) return;
+      tapPointerId = null;
       if (this.ui.isOpen) return;
       const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+      const tapThreshold = e.pointerType === 'touch' ? 10 : 6;
       if (this.world.controller.isLocked) {
         if (e.button === 0) this._interactWithTarget(this.world.activeTarget);
         else if (e.button === 2 && this.world.activeTarget?.kind === 'plot') this.ui.openPlotModal(this.world.activeTarget.plotId!);
-      } else if (moved < 6) {
+      } else if (moved < tapThreshold) {
         const picked = this.world.pickPlotByPointer(e.clientX, e.clientY);
         if (picked) {
           if (e.button === 2 && picked.kind === 'plot') this.ui.openPlotModal(picked.plotId!);
@@ -256,8 +405,7 @@ class GameApp {
       } else if (e.code === 'Escape' && this.ui.isOpen) {
         this.ui.close();
       } else if (e.code === 'KeyM' && !this.ui.isOpen) {
-        const ov = this.world.controller.toggleOverview();
-        document.getElementById('btn-overview')!.textContent = ov ? '🚶 第一人称' : '🦅 鸟瞰';
+        this._toggleOverview();
       } else if (e.code === 'KeyE' && !this.ui.isOpen) {
         this._interactWithTarget(this.world.activeTarget);
       } else if (e.code === 'KeyF' && !this.ui.isOpen && this.world.activeTarget?.kind === 'plot') {
@@ -273,18 +421,76 @@ class GameApp {
 
   private _updateReticlePrompt(t: RayTarget | null): void {
     const el = document.getElementById('reticle-prompt')!;
-    if (!t) { el.classList.add('hidden'); return; }
-    el.classList.remove('hidden');
-    document.getElementById('reticle-label')!.textContent = t.label;
-    document.getElementById('reticle-hint')!.textContent = t.hint;
+    if (!t) {
+      el.classList.add('hidden');
+    } else {
+      el.classList.remove('hidden');
+      document.getElementById('reticle-label')!.textContent = t.label;
+      document.getElementById('reticle-hint')!.textContent = t.hint;
+    }
+    this._updateTouchActionButton();
+  }
+
+  private _updateTouchActionButton(): void {
+    const t = this.world.activeTarget;
+    const slot = this.hotbar[this.selectedSlot];
+    this.touch.setDetailsEnabled(t?.kind === 'plot');
+    this.touch.setAuxMode(this.selectedSlot >= 5 ? 'seed' : 'inspect');
+
+    if (t?.kind === 'building') {
+      const labels: Record<string, string> = {
+        warehouse: '进仓库', workshop: '加工厂', market: '交易所',
+        orders: '交订单', expansion: '去扩建', cabin: '管理台'
+      };
+      this.touch.setPrimaryAction('🚪', labels[t.buildingId || ''] || '进入', 'enter');
+      return;
+    }
+    if (t?.kind === 'plot') {
+      const p: PlotState | undefined = this.state?.plots?.[t.plotId!];
+      if (!p) {
+        this.touch.setPrimaryAction('✋', '交互', 'default');
+        return;
+      }
+      if (!p.unlocked) {
+        this.touch.setPrimaryAction('🔓', '解锁', 'enter');
+        return;
+      }
+      if (p.crop?.stage === 'mature') {
+        this.touch.setPrimaryAction('🧺', '收获', 'harvest');
+        return;
+      }
+      if (slot.kind === 'tool') {
+        const map: Record<string, [string, string]> = {
+          water_bucket: ['💧', '浇水'],
+          fertilizer_pack: ['🧪', '施肥'],
+          weed_tool: ['🌿', '除草'],
+          pest_spray: ['🧴', '除虫']
+        };
+        const [ico, lbl] = map[slot.itemId] || [slot.icon, slot.label];
+        this.touch.setPrimaryAction(ico, lbl, 'tool');
+        return;
+      }
+      if (slot.kind === 'seed') {
+        if (!p.crop) {
+          this.touch.setPrimaryAction('🌱', '播种', 'plant');
+        } else {
+          this.touch.setPrimaryAction('📋', '详情', 'default');
+        }
+        return;
+      }
+      this.touch.setPrimaryAction('📋', '详情', 'default');
+      return;
+    }
+    this.touch.setPrimaryAction(slot.kind === 'hand' ? '✋' : slot.icon, slot.kind === 'hand' ? '交互' : slot.label.slice(0, 2), 'default');
   }
 
   private _renderHotbar(): void {
     const hb = document.getElementById('hotbar')!;
     const items = this.state?.warehouse?.items || [];
+    const mobile = this.device.isMobile();
     hb.innerHTML = this.hotbar.map((s, idx) => {
       const cnt = s.kind === 'hand' ? '' : items.filter((x: any) => x.cropId === s.itemId).reduce((a: number, x: any) => a + x.quantity, 0);
-      return `<button class="hot-slot ${idx === this.selectedSlot ? 'selected' : ''}" data-slot="${idx}" title="${s.label}${s.kind === 'seed' ? ' ([G]更换种子)' : ''}">
+      return `<button class="hot-slot ${idx === this.selectedSlot ? 'selected' : ''}" data-slot="${idx}" title="${s.label}${s.kind === 'seed' ? (mobile ? ' (再点更换种子)' : ' ([G]更换种子)') : ''}">
         <span class="key">${s.key}</span>
         <span class="ico">${s.icon}</span>
         <span class="lbl">${s.label}</span>
@@ -292,7 +498,14 @@ class GameApp {
       </button>`;
     }).join('');
     hb.querySelectorAll<HTMLButtonElement>('[data-slot]').forEach(b => {
-      b.onclick = () => this._selectSlot(Number(b.dataset.slot));
+      b.onclick = () => {
+        const idx = Number(b.dataset.slot);
+        if (this.device.isMobile() && idx >= 5 && idx === this.selectedSlot) {
+          this.ui.openSeedPicker('hotbar', idx);
+          return;
+        }
+        this._selectSlot(idx);
+      };
       b.ondblclick = () => {
         const idx = Number(b.dataset.slot);
         if (idx >= 5) this.ui.openSeedPicker('hotbar', idx);
@@ -305,27 +518,46 @@ class GameApp {
     if (!st) return;
     const t = st.time;
     const pad = (x: number) => (x < 10 ? '0' + x : String(x));
-    document.getElementById('hud-date')!.textContent = `第 ${t.year} 年 · ${SEASONS[t.seasonIndex]} · 第 ${t.day} 天`;
+    const mobile = this.device.isMobile();
+    document.getElementById('hud-date')!.textContent = mobile
+      ? `Y${t.year}${SEASONS[t.seasonIndex]} D${t.day}`
+      : `第 ${t.year} 年 · ${SEASONS[t.seasonIndex]} · 第 ${t.day} 天`;
     document.getElementById('hud-clock')!.textContent = `${pad(t.hour)}:${pad(t.minute)}`;
     document.getElementById('hud-weather')!.textContent = `${st.weather.icon} ${st.weather.name}`;
     const spd = st.timeSpeedMultiplier ?? 1;
-    document.getElementById('btn-speed')!.textContent = spd === 0 ? '⏸ 暂停' : `⏱ ${spd}x`;
+    document.getElementById('btn-speed')!.textContent = spd === 0 ? '⏸' : `⏱ ${spd}x`;
     document.getElementById('hud-cash')!.textContent = `¥${Math.round(st.cash).toLocaleString()}`;
     document.getElementById('hud-networth')!.textContent = `¥${Math.round(st.netWorth ?? st.cash).toLocaleString()}`;
-    document.getElementById('eco-badge')!.textContent = String(this.ui.ecoSummary.active);
-    document.getElementById('contracts-badge')!.textContent = String((st.futures?.positions || []).length);
-    document.getElementById('news-badge')!.textContent = String((st.news || []).length);
+    const ecoTxt = String(this.ui.ecoSummary.active);
+    const contractTxt = String((st.futures?.positions || []).length);
+    const newsTxt = String((st.news || []).length);
+    document.getElementById('eco-badge')!.textContent = ecoTxt;
+    document.getElementById('contracts-badge')!.textContent = contractTxt;
+    document.getElementById('news-badge')!.textContent = newsTxt;
+    const mmEco = document.getElementById('mm-eco-badge');
+    if (mmEco) mmEco.textContent = ecoTxt;
+    const mmContracts = document.getElementById('mm-contracts-badge');
+    if (mmContracts) mmContracts.textContent = contractTxt;
+    const mmNews = document.getElementById('mm-news-badge');
+    if (mmNews) mmNews.textContent = newsTxt;
     this._renderSyncBadge();
   }
 
   private _renderSyncBadge(): void {
     const el = document.getElementById('hud-sync');
     if (!el) return;
+    const mobile = this.device.isMobile();
     if (this.connStatus !== 'online') {
-      el.textContent = this.connStatus === 'reconnecting' ? '☁️ 重连中...' : this.connStatus === 'offline' ? '☁️ REST回退' : '☁️ 连接中...';
+      el.textContent = mobile
+        ? (this.connStatus === 'reconnecting' ? '☁️ 重连' : this.connStatus === 'offline' ? '☁️ REST' : '☁️ 连接')
+        : (this.connStatus === 'reconnecting' ? '☁️ 重连中...' : this.connStatus === 'offline' ? '☁️ REST回退' : '☁️ 连接中...');
       return;
     }
     const saved = this.lastTelemetry?.savedEstPct ?? 95;
+    if (mobile) {
+      el.textContent = `☁️ 省${saved}%`;
+      return;
+    }
     const bps = this.net.avgBytesPerSec;
     const rate = bps >= 1024 ? `${(bps / 1024).toFixed(1)}KB/s` : `${bps}B/s`;
     el.textContent = `☁️ Δ-Sync r${this.lastTelemetry?.rev ?? 1} · ${rate} · 省${saved}%`;

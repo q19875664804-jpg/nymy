@@ -11,7 +11,7 @@
     "build:worker": "node scripts/build-worker.mjs",
     "build:all": "npm run build && npm run build:worker",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
-    "test": "node tests/matching-engine.test.js && node tests/game-core-sync.test.mjs",
+    "test": "node tests/matching-engine.test.js && node tests/game-core-sync.test.mjs && node tests/device-detection.test.mjs",
     "validate:glbs": "node scripts/validate-glbs.mjs"
   },
   "dependencies": {

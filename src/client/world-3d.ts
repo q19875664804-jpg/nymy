@@ -86,6 +86,7 @@ export class FarmWorld3D {
   private particleGroup = new THREE.Group();
 
   // State callbacks
+  public isMobileUi = false;
   public activeTarget: RayTarget | null = null;
   public onTargetChange?: (t: RayTarget | null) => void;
   private clock = new THREE.Clock();
@@ -94,6 +95,12 @@ export class FarmWorld3D {
   private elapsed = 0;
   private ready = false;
   private _lastHitKey = '';
+
+  public setMobileMode(isMobile: boolean): void {
+    this.isMobileUi = isMobile;
+    this.viewmodelPivot.scale.setScalar(isMobile ? 0.84 : 1.0);
+    this._lastHitKey = '';
+  }
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -720,18 +727,47 @@ export class FarmWorld3D {
           this.highlightMesh.visible = true;
           this.highlightMesh.position.set(pv.group.position.x, p.unlocked ? 0.27 : 0.14, pv.group.position.z);
           if (!p.unlocked) {
-            next = { kind: 'plot', plotId, label: `未解锁地块 #${plotId + 1}`, hint: '按 [E] 打开扩建面板解锁' };
+            next = {
+              kind: 'plot',
+              plotId,
+              label: `未解锁地块 #${plotId + 1}`,
+              hint: this.isMobileUi ? '点操作键打开扩建面板' : '按 [E] 打开扩建面板解锁'
+            };
           } else if (p.crop?.stage === 'mature') {
-            next = { kind: 'plot', plotId, label: `${CROPS_CONFIG[p.crop.cropId]?.name} · 已成熟`, hint: '[E] 立即收获  |  [F] 详情' };
+            next = {
+              kind: 'plot',
+              plotId,
+              label: `${CROPS_CONFIG[p.crop.cropId]?.name} · 已成熟`,
+              hint: this.isMobileUi ? `点操作键收获 · 水${p.soilWater}% 肥${p.soilFertility}%` : '[E] 立即收获  |  [F] 详情'
+            };
           } else if (p.crop) {
-            next = { kind: 'plot', plotId, label: `${CROPS_CONFIG[p.crop.cropId]?.name} · ${Math.round(p.crop.growth)}%`, hint: `水${p.soilWater}% 肥${p.soilFertility}% · [E] 护理 | [F] 详情` };
+            next = {
+              kind: 'plot',
+              plotId,
+              label: `${CROPS_CONFIG[p.crop.cropId]?.name} · ${Math.round(p.crop.growth)}%`,
+              hint: this.isMobileUi
+                ? `水${p.soilWater}% 肥${p.soilFertility}% · 点操作键护理`
+                : `水${p.soilWater}% 肥${p.soilFertility}% · [E] 护理 | [F] 详情`
+            };
           } else {
-            next = { kind: 'plot', plotId, label: `空置良田 #${plotId + 1}`, hint: `水${p.soilWater}% 肥${p.soilFertility}% · [E] 播种/护理 | [F] 详情` };
+            next = {
+              kind: 'plot',
+              plotId,
+              label: `空置良田 #${plotId + 1}`,
+              hint: this.isMobileUi
+                ? `水${p.soilWater}% 肥${p.soilFertility}% · 点操作键播种/护理`
+                : `水${p.soilWater}% 肥${p.soilFertility}% · [E] 播种/护理 | [F] 详情`
+            };
           }
         }
       } else if (ud.rayKind === 'building') {
         this.highlightMesh.visible = false;
-        next = { kind: 'building', buildingId: ud.buildingId, label: ud.label, hint: `[E] ${ud.hint}` };
+        next = {
+          kind: 'building',
+          buildingId: ud.buildingId,
+          label: ud.label,
+          hint: this.isMobileUi ? `点操作键进入${ud.hint}` : `[E] ${ud.hint}`
+        };
       }
     } else {
       this.highlightMesh.visible = false;
@@ -858,7 +894,11 @@ export class FarmWorld3D {
         swingRotZ = -0.35 * s;
       }
       this.viewmodelPivot.visible = !this.controller.overviewMode;
-      this.viewmodelPivot.position.set(0.50 + swayX, -0.17 + swayY, -0.82);
+      if (this.isMobileUi) {
+        this.viewmodelPivot.position.set(0.34 + swayX, -0.19 + swayY, -0.86);
+      } else {
+        this.viewmodelPivot.position.set(0.50 + swayX, -0.17 + swayY, -0.82);
+      }
       this.viewmodelPivot.rotation.set(swingRotX, 0, swingRotZ);
 
       // Update particles

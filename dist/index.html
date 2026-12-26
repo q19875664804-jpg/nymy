@@ -1,14 +1,16 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-device="desktop" data-orientation="landscape">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#10241b" />
   <title>农业模拟 PRO 3D · 第一人称云端种植与深度交易终端</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230e241b'/%3E%3Cpath d='M32 50V24' stroke='%234ec985' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M32 30c-9-1-15-8-15-16 8 0 15 6 15 16z' fill='%234ec985'/%3E%3Cpath d='M32 24c9-1 15-8 15-16-8 0-15 6-15 16z' fill='%23f4c86b'/%3E%3C/svg%3E" />
-  <script type="module" crossorigin src="/assets/index-DFwZiP18.js"></script>
+  <script type="module" crossorigin src="/assets/index-BwuH_NCi.js"></script>
   <link rel="modulepreload" crossorigin href="/assets/three-vendor-BPUxhOKc.js">
-  <link rel="stylesheet" crossorigin href="/assets/index-BXEawHOZ.css">
+  <link rel="stylesheet" crossorigin href="/assets/index-CEKxVwiY.css">
 </head>
 <body>
   <canvas id="game-3d-canvas"></canvas>
@@ -27,14 +29,27 @@
       <div class="hud-pill hud-wealth-pill">
         <div class="wealth-pair"><small>现金</small><strong id="hud-cash">¥5,000</strong></div>
         <div class="wealth-pair"><small>净资产</small><strong id="hud-networth" class="gold">¥5,000</strong></div>
-        <button id="btn-eco" class="chip-btn" type="button" title="160人市场生态">👥 <span id="eco-badge">160</span></button>
-        <button id="btn-contracts" class="chip-btn" type="button" title="待交割期货合约">📑 <span id="contracts-badge">0</span></button>
-        <button id="btn-news" class="chip-btn" type="button" title="市场日报与日志">📰 <span id="news-badge">0</span></button>
-        <button id="btn-audio" class="chip-btn" type="button" title="静音开关">🔊</button>
+        <button id="btn-eco" class="chip-btn desktop-only" type="button" title="160人市场生态">👥 <span id="eco-badge">160</span></button>
+        <button id="btn-contracts" class="chip-btn desktop-only" type="button" title="待交割期货合约">📑 <span id="contracts-badge">0</span></button>
+        <button id="btn-news" class="chip-btn desktop-only" type="button" title="市场日报与日志">📰 <span id="news-badge">0</span></button>
+        <button id="btn-audio" class="chip-btn desktop-only" type="button" title="静音开关">🔊</button>
+        <button id="btn-mode-toggle" class="chip-btn desktop-only" type="button" title="切换设备操作模式 (自动/触屏/键鼠)">💻 自动</button>
         <button id="btn-next-day" class="chip-btn accent" type="button" title="休息进入下一天">⏭ 下一天</button>
-        <button id="btn-overview" class="chip-btn" type="button" title="切换鸟瞰视角 [M]">🦅 鸟瞰</button>
+        <button id="btn-overview" class="chip-btn desktop-only" type="button" title="切换鸟瞰视角 [M]">🦅 鸟瞰</button>
         <button id="btn-terminal" class="chip-btn primary" type="button" title="打开交易与管理终端 [Tab]">💼 终端</button>
+        <button id="btn-mobile-more" class="chip-btn mobile-only" type="button" aria-label="更多功能">⋯</button>
       </div>
+    </div>
+
+    <!-- Mobile Quick Menu Popover -->
+    <div id="mobile-more-popover" class="mobile-only hidden">
+      <button class="mm-item" data-mm="eco" type="button"><span>👥 160人市场生态</span><span class="mm-badge" id="mm-eco-badge">160</span></button>
+      <button class="mm-item" data-mm="contracts" type="button"><span>📑 待交割期货</span><span class="mm-badge" id="mm-contracts-badge">0</span></button>
+      <button class="mm-item" data-mm="news" type="button"><span>📰 市场日报与日志</span><span class="mm-badge" id="mm-news-badge">0</span></button>
+      <button class="mm-item" data-mm="audio" id="mm-audio-btn" type="button"><span>🔊 音效开关</span><span class="mm-sub">开启</span></button>
+      <button class="mm-item" data-mm="inspect" type="button"><span>🔍 检视手持 3D 模型</span></button>
+      <button class="mm-item" data-mm="fullscreen" type="button"><span>⛶ 全屏横屏模式</span></button>
+      <button class="mm-item" data-mm="mode" id="mm-mode-btn" type="button"><span>📱 操作模式</span><span class="mm-sub">自动(手机)</span></button>
     </div>
 
     <!-- Reticle & Context Target Prompt -->
@@ -46,17 +61,51 @@
       </div>
     </div>
 
+    <!-- Mobile Landscape Dual-Thumb Touch Controls -->
+    <div id="mobile-controls" class="mobile-only">
+      <div id="touch-joystick-zone" aria-label="移动摇杆">
+        <div id="joystick-base">
+          <div id="joystick-ring"></div>
+          <div id="joystick-knob"></div>
+        </div>
+      </div>
+
+      <div id="touch-action-cluster" aria-label="动作按键区">
+        <button id="btn-touch-overview" class="touch-act-sub" type="button">🦅<span>鸟瞰</span></button>
+        <button id="btn-touch-seed" class="touch-act-sub" type="button">🔍<span>3D</span></button>
+        <button id="btn-touch-details" class="touch-act-sub" type="button">📋<span>详情</span></button>
+        <button id="btn-touch-jump" class="touch-act-sub" type="button">⬆<span>跳跃</span></button>
+        <button id="btn-touch-action" class="touch-act-primary tone-default" type="button">
+          <span class="act-ico">✋</span>
+          <span class="act-lbl">交互</span>
+        </button>
+      </div>
+    </div>
+
     <!-- Bottom First-Person Hotbar + Zone Bar -->
     <div id="hud-bottom">
-      <div id="controls-tip">WASD 移动 · 拖拽/锁鼠标环视 · [E]/点击交互 · [F] 地块详情 · [1-9] 切换工具/种子 · [Tab] 交易与管理终端 · [M] 鸟瞰</div>
+      <div id="controls-tip" class="desktop-only">WASD 移动 · 拖拽/锁鼠标环视 · [E]/点击交互 · [F] 地块详情 · [1-9] 切换工具/种子 · [Tab] 交易与管理终端 · [M] 鸟瞰</div>
       <div id="zone-strip">
         <button id="btn-zone-prev" class="chip-btn" type="button">◀</button>
         <span id="zone-label">第 1 分区 (地块 #1~#48)</span>
         <button id="btn-zone-next" class="chip-btn" type="button">▶</button>
-        <button id="btn-lock-fp" class="chip-btn" type="button" title="点击锁定鼠标进入沉浸第一人称视角">🎮 锁视角</button>
-        <button id="btn-inspect-held" class="chip-btn" type="button" title="3D 旋转检视手持道具 GLB 模型">🔍 3D模型</button>
+        <button id="btn-lock-fp" class="chip-btn desktop-only" type="button" title="点击锁定鼠标进入沉浸第一人称视角">🎮 锁视角</button>
+        <button id="btn-inspect-held" class="chip-btn desktop-only" type="button" title="3D 旋转检视手持道具 GLB 模型">🔍 3D模型</button>
       </div>
       <div id="hotbar"></div>
+    </div>
+  </div>
+
+  <!-- Portrait Rotate Prompt (Mobile Portrait Only) -->
+  <div id="portrait-overlay" class="mobile-only hidden">
+    <div class="portrait-card">
+      <div class="rotate-icon">📱</div>
+      <h3>建议将手机横屏游玩</h3>
+      <p>横屏可获得最佳 3D 第一人称双摇杆操控与 50 档交易视野</p>
+      <div class="portrait-actions">
+        <button id="btn-try-landscape" class="btn primary" type="button">🔄 切换全屏横屏</button>
+        <button id="btn-dismiss-portrait" class="btn" type="button">继续竖屏游玩</button>
+      </div>
     </div>
   </div>
 
@@ -69,16 +118,16 @@
       <nav id="terminal-nav">
         <div class="brand">🌾 农业模拟 PRO 3D</div>
         <div class="nav-tabs">
-          <button class="nav-tab active" data-tab="tab-farm" type="button">🌱 农田</button>
-          <button class="nav-tab" data-tab="tab-market" type="button">📊 现货</button>
-          <button class="nav-tab" data-tab="tab-futures" type="button">📈 期货</button>
-          <button class="nav-tab" data-tab="tab-orders" type="button">📦 订单</button>
-          <button class="nav-tab" data-tab="tab-warehouse" type="button">🏚 仓库</button>
-          <button class="nav-tab" data-tab="tab-workshop" type="button">🏭 工坊</button>
-          <button class="nav-tab" data-tab="tab-expansion" type="button">🏗 扩建</button>
-          <button class="nav-tab" data-tab="tab-finance" type="button">💼 财务</button>
+          <button class="nav-tab active" data-tab="tab-farm" type="button"><span class="nt-ico">🌱</span><span class="nt-lbl">农田</span></button>
+          <button class="nav-tab" data-tab="tab-market" type="button"><span class="nt-ico">📊</span><span class="nt-lbl">现货</span></button>
+          <button class="nav-tab" data-tab="tab-futures" type="button"><span class="nt-ico">📈</span><span class="nt-lbl">期货</span></button>
+          <button class="nav-tab" data-tab="tab-orders" type="button"><span class="nt-ico">📦</span><span class="nt-lbl">订单</span></button>
+          <button class="nav-tab" data-tab="tab-warehouse" type="button"><span class="nt-ico">🏚</span><span class="nt-lbl">仓库</span></button>
+          <button class="nav-tab" data-tab="tab-workshop" type="button"><span class="nt-ico">🏭</span><span class="nt-lbl">工坊</span></button>
+          <button class="nav-tab" data-tab="tab-expansion" type="button"><span class="nt-ico">🏗</span><span class="nt-lbl">扩建</span></button>
+          <button class="nav-tab" data-tab="tab-finance" type="button"><span class="nt-ico">💼</span><span class="nt-lbl">财务</span></button>
         </div>
-        <button id="btn-close-terminal" class="chip-btn danger" type="button">返回3D [Esc/Tab]</button>
+        <button id="btn-close-terminal" class="chip-btn danger" type="button">✕ 返回<span class="desktop-only">3D [Esc/Tab]</span></button>
       </nav>
       <div id="terminal-body"></div>
     </div>
