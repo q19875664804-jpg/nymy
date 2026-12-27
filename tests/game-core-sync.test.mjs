@@ -33,18 +33,22 @@ const defaultSub = {
   activeTab: 'tab-farm'
 };
 
-test('1. Initial state has exact 17 crops, 32/1000 unlocked plots, ¥5000 cash, 240 NPC traders (12 roles)', () => {
+test('1. Initial state has exact 17 crops, 32/1000 unlocked plots, ¥500 cash, 240 NPC traders (12 roles, all ¥500)', () => {
   const core = new AuthoritativeGameCore();
-  assert.strictEqual(core.state.cash, 5000);
+  assert.strictEqual(core.state.cash, 500);
+  assert.strictEqual(core.state.playerCanPlant, true);
+  assert.strictEqual(core.state.simConfig.futuresDeliveryCycleDays, 30);
   assert.strictEqual(core.state.plots.length, 1000);
   assert.strictEqual(core.state.plots.filter(p => p.unlocked).length, 32);
   assert.strictEqual(core.multiAgentMarket.agents.length, 240);
+  assert.ok(core.multiAgentMarket.agents.every(a => a.initialCapital === 500), 'All 240 agents must start at ¥500');
   assert.strictEqual(core.state.orders.length, 8);
   assert.strictEqual(Object.keys(core.state.futures.quotes).length, 36);
 });
 
 test('2. Full farming lifecycle: plant -> water -> grow -> harvest -> XP & warehouse', () => {
   const core = new AuthoritativeGameCore();
+  core.adminAction('715202', 'update_sim_config', { config: { cropDeathBaseProb: 0, cropDeathStressBonus: 0, seedDropProb0: 0, seedDropProb1: 0, seedDropProb2: 1 } });
   assert.ok(core.plantCropInternal(0, 'wheat').ok);
   assert.strictEqual(core.state.plots[0].crop.cropId, 'wheat');
   assert.ok(core.waterPlot(0).ok);
@@ -53,6 +57,7 @@ test('2. Full farming lifecycle: plant -> water -> grow -> harvest -> XP & wareh
   assert.strictEqual(core.state.plots[0].crop.stage, 'mature');
   const h = core.harvestPlot(0);
   assert.ok(h.ok && h.yield > 0);
+  assert.strictEqual(h.seedDropped, 2, 'Seed drop must honor configured 0-2 probability');
   assert.strictEqual(core.state.plots[0].crop, null);
   assert.ok(core.state.progression.xp > 0 || core.state.progression.level > 1);
 });
@@ -99,9 +104,9 @@ test('4. Interest-filtered terminal subscription & book_snapshot support up to 5
 test('5. Admin password 715202 unlocks cash/items, rejects wrong password', () => {
   const core = new AuthoritativeGameCore();
   assert.strictEqual(core.adminAction('000000', 'cash').ok, false);
-  assert.strictEqual(core.state.cash, 5000);
+  assert.strictEqual(core.state.cash, 500);
   assert.ok(core.adminAction('715202', 'cash').ok);
-  assert.strictEqual(core.state.cash, 105000);
+  assert.strictEqual(core.state.cash, 100500);
   assert.ok(core.buyUpgrade('cold_storage').ok);
   assert.ok(core.buyUpgrade('greenhouse').ok);
   assert.ok(core.buyUpgrade('auto_water').ok);
@@ -254,12 +259,12 @@ test('10. K-line sync returns >=60 daily bars on full subscribe, <=4 bars on del
 test('11. Admin set_cash sets exact cash (including 0) and rejects invalid amounts or wrong password', () => {
   const core = new AuthoritativeGameCore();
   assert.strictEqual(core.adminAction('wrongpw', 'set_cash', { amount: 888888 }).ok, false);
-  assert.strictEqual(core.state.cash, 5000);
+  assert.strictEqual(core.state.cash, 500);
   assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: -10 }).ok, false);
   assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: Number.NaN }).ok, false);
   assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: 1e13 }).ok, false);
   assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: '' }).ok, false);
-  assert.strictEqual(core.state.cash, 5000);
+  assert.strictEqual(core.state.cash, 500);
 
   const okSet = core.executeAction('admin', { password: '715202', op: 'set_cash', amount: 888888 });
   assert.strictEqual(okSet.ok, true);
@@ -355,6 +360,170 @@ test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arri
   const lastLiqFill = core.state.futures.fills[0];
   assert.strictEqual(lastLiqFill.action, 'liquidation');
   assert.ok(lastLiqFill.counterparty && lastLiqFill.counterpartyRole);
+});
+
+test('13. Admin backend manages simConfig, real player, single/batch simulated agents & market makers, and rejects wrong password', () => {
+  const core = new AuthoritativeGameCore();
+  assert.strictEqual(core.executeQuery('admin_get_config', { password: 'wrong' }).ok, false);
+  assert.strictEqual(core.executeQuery('admin_list_agents', { password: 'wrong' }).ok, false);
+  assert.strictEqual(core.executeQuery('admin_get_agent', { password: 'wrong', agentId: 'x' }).ok, false);
+
+  const listAll = core.executeQuery('admin_list_agents', { password: '715202', page: 0, pageSize: 100 });
+  assert.strictEqual(listAll.ok, true);
+  assert.strictEqual(listAll.data.total, 240);
+
+  const mmList = core.executeQuery('admin_list_agents', { password: '715202', role: 'market_maker', pageSize: 50 });
+  assert.ok(mmList.ok && mmList.data.total >= 8);
+  const mmId = mmList.data.items[0].agentId;
+
+  const updMm = core.adminAction('715202', 'update_agent', {
+    agentId: mmId,
+    patch: {
+      cash: 8888,
+      loanBalance: 123,
+      canPlant: true,
+      farmPlots: 15,
+      riskAppetite: 0.77,
+      inventorySet: { wheat: 66, seed_wheat: 12 },
+      status: 'ACTIVE'
+    }
+  });
+  assert.strictEqual(updMm.ok, true);
+
+  const gotMm = core.executeQuery('admin_get_agent', { password: '715202', agentId: mmId });
+  assert.strictEqual(gotMm.ok, true);
+  assert.strictEqual(gotMm.data.cash, 8888);
+  assert.strictEqual(gotMm.data.loanBalance, 123);
+  assert.strictEqual(gotMm.data.canPlant, true);
+  assert.strictEqual(gotMm.data.farmPlots, 15);
+  assert.strictEqual(gotMm.data.riskAppetite, 0.77);
+  assert.strictEqual(gotMm.data.inventory.wheat, 66);
+  assert.strictEqual(gotMm.data.inventory.seed_wheat, 12);
+
+  // Batch update market makers
+  const batchRes = core.adminAction('715202', 'batch_update_agents', {
+    role: 'market_maker',
+    patch: { cash: 1234, canPlant: false }
+  });
+  assert.strictEqual(batchRes.ok, true);
+  assert.strictEqual(batchRes.data.updated, mmList.data.total);
+  const gotMm2 = core.executeQuery('admin_get_agent', { password: '715202', agentId: mmId });
+  assert.strictEqual(gotMm2.data.cash, 1234);
+  assert.strictEqual(gotMm2.data.canPlant, false);
+
+  // Real player update: disable planting blocks plantCropInternal
+  const updP = core.adminAction('715202', 'update_player', {
+    patch: { cash: 777, playerCanPlant: false, unlockedPlots: 40, inventorySet: { seed_wheat: 5, wheat: 20 } }
+  });
+  assert.strictEqual(updP.ok, true);
+  assert.strictEqual(core.state.cash, 777);
+  assert.strictEqual(core.state.playerCanPlant, false);
+  assert.strictEqual(core.state.plots.filter(p => p.unlocked).length, 40);
+  const blockedPlant = core.plantCropInternal(0, 'wheat');
+  assert.strictEqual(blockedPlant.ok, false);
+  core.adminAction('715202', 'update_player', { patch: { playerCanPlant: true } });
+
+  // update_sim_config enforces fixed futuresDeliveryCycleDays === 30 even if payload tries custom days
+  const cfgRes = core.adminAction('715202', 'update_sim_config', {
+    config: { seedDropProb0: 0.1, seedDropProb1: 0.2, seedDropProb2: 0.7, cropDeathBaseProb: 0.15, cropDeathStressBonus: 0.2, cropDeathMaxProb: 0.6, futuresDeliveryCycleDays: 7 }
+  });
+  assert.strictEqual(cfgRes.ok, true);
+  assert.strictEqual(cfgRes.data.simConfig.futuresDeliveryCycleDays, 30);
+  assert.strictEqual(core.executeQuery('admin_get_config', { password: '715202' }).data.simConfig.cropDeathBaseProb, 0.15);
+
+  // reset_all_funds_500 resets player & all 240 agents to ¥500
+  const rst = core.adminAction('715202', 'reset_all_funds_500');
+  assert.strictEqual(rst.ok, true);
+  assert.strictEqual(core.state.cash, 500);
+  assert.strictEqual(rst.data.agentsReset, 240);
+  assert.ok(core.multiAgentMarket.agents.every(a => a.cash === 500 && a.initialCapital === 500));
+});
+
+test('14. Player harvest drops 0-2 seeds per simConfig and crop death kills crops when probability is 1.0', () => {
+  const core = new AuthoritativeGameCore();
+  core.adminAction('715202', 'update_player', { patch: { inventorySet: { seed_wheat: 3 } } });
+  // Zero death, guaranteed 2 seed drops
+  core.adminAction('715202', 'update_sim_config', {
+    config: { seedDropProb0: 0, seedDropProb1: 0, seedDropProb2: 1, cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0 }
+  });
+  assert.strictEqual(core.plantCropInternal(0, 'wheat').ok, true);
+  core.adminAction('715202', 'mature');
+  const h2 = core.harvestPlot(0);
+  assert.strictEqual(h2.ok, true);
+  assert.strictEqual(h2.seedDropped, 2);
+
+  // Guaranteed 0 seed drops
+  core.adminAction('715202', 'update_sim_config', {
+    config: { seedDropProb0: 1, seedDropProb1: 0, seedDropProb2: 0, cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0 }
+  });
+  assert.strictEqual(core.plantCropInternal(1, 'wheat').ok, true);
+  core.adminAction('715202', 'mature');
+  const h0 = core.harvestPlot(1);
+  assert.strictEqual(h0.ok, true);
+  assert.strictEqual(h0.seedDropped, 0);
+
+  // Guaranteed 100% crop death on daily reset
+  core.adminAction('715202', 'update_sim_config', {
+    config: { cropDeathBaseProb: 1, cropDeathStressBonus: 0, cropDeathMaxProb: 1 }
+  });
+  assert.strictEqual(core.plantCropInternal(2, 'wheat').ok, true);
+  assert.ok(core.state.plots[2].crop);
+  core.progressNewDay(true);
+  assert.strictEqual(core.state.plots[2].crop, null, '100% death probability must kill planted crop on new day');
+});
+
+test('15. Fixed 30-day delivery cycle ignores custom days; T-3/T-2/T-1 reduces excess; T-0 partial physical delivery & force-close', () => {
+  const core = new AuthoritativeGameCore();
+  core.adminAction('715202', 'cash');
+  const mkt = core.multiAgentMarket;
+  const fBook = mkt.futBooks.wheat;
+
+  // Prepare deep real opposing book so opens and forced reductions fill immediately
+  fBook.bids = [];
+  fBook.asks = [];
+  fBook.pendingMarketOrders = [];
+  fBook.lastTradePrice = 10.00;
+  mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
+  const buyer = mkt.activeFunds[0];
+  const seller = mkt.activeFunds[1];
+  buyer.cash = 500000;
+  seller.cash = 500000;
+  mkt._submitAgentFutOrder(seller, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 500, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+  mkt._submitAgentFutOrder(buyer, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.90, qty: 500, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+  // Attempt custom deliveryDays: 7 -> MUST lock to D30!
+  const openRes = core.submitFuturesOrder({ productId: 'wheat', side: 'buy', type: 'LIMIT', price: 10.00, qty: 100, marginRate: 0.20, deliveryDays: 7 });
+  assert.strictEqual(openRes.ok, true);
+  assert.strictEqual(core.state.futures.positions.length, 1);
+  const pos = core.state.futures.positions[0];
+  assert.strictEqual(pos.deliveryDay, 30, 'Player futures delivery must ignore custom deliveryDays and lock to 30-day cycle');
+
+  // Set player cash to ¥160 (tail per unit = ¥8 -> max deliverable = 20kg out of 100kg, excess = 80kg)
+  core.state.cash = 160;
+  core.state.time.totalDaysPassed = 27; // T-3 -> reduce ceil(80 * 0.35) = 28kg -> 72kg left
+  core.processFuturesDailyCheck();
+  assert.strictEqual(pos.contracts, 72, `Expected T-3 forced reduction to 72kg, got ${pos.contracts}`);
+
+  // Set player cash to ¥160 (max deliverable = 20kg, excess = 52kg) at T-2 -> reduce ceil(52 * 0.50) = 26kg -> 46kg left
+  core.state.cash = 160;
+  core.state.time.totalDaysPassed = 28;
+  core.processFuturesDailyCheck();
+  assert.strictEqual(pos.contracts, 46, `Expected T-2 forced reduction to 46kg, got ${pos.contracts}`);
+
+  // T-1 with ¥160 (max deliverable = 20kg, excess = 26kg) -> reduce ceil(26 * 0.75) = 20kg -> 26kg left
+  core.state.cash = 160;
+  core.state.time.totalDaysPassed = 29;
+  core.processFuturesDailyCheck();
+  assert.strictEqual(pos.contracts, 26, `Expected T-1 forced reduction to 26kg, got ${pos.contracts}`);
+
+  // T-0 with ¥80 (tail = ¥8/kg -> max deliverable = 10kg), so 10kg physically delivered to warehouse & 16kg force-closed!
+  const whWheat = () => core.state.warehouse.items.filter(x => x.cropId === 'wheat').reduce((s, x) => s + x.quantity, 0);
+  core.state.cash = 80;
+  const whBefore = whWheat();
+  core.state.time.totalDaysPassed = 30;
+  core.processFuturesDailyCheck();
+  assert.strictEqual(whWheat(), whBefore + 10, 'T-0 must physically deliver deliverable portion (10kg)');
+  assert.strictEqual(core.state.futures.positions.length, 0, 'T-0 must force-liquidate remaining non-deliverable excess (16kg)');
 });
 
 console.log(`\nALL ${passed} CLOUD CORE & DELTA-SYNC TESTS PASSED!`);

@@ -253,6 +253,8 @@ test('4. Combined mobile layout shows chart/book/order/ledger together with live
   ui.futBook = { ...ui.spotBook, key: 'FUT|wheat', last: 12.00, markPrice: 12.00, indexPrice: 11.95, oi: 200, basis: 0.004, limitUp: null, limitDown: null };
   ui.render();
   assert.ok(!bodyEl.innerHTML.includes('mobile-subtabs'), 'Mobile Futures view must NOT split chart/book/order/ledger into separate subtabs');
+  assert.ok(!bodyEl.innerHTML.includes('id="fut-days"'), 'Custom delivery days selector #fut-days must be removed');
+  assert.ok(bodyEl.innerHTML.includes('固定 30 天'), 'Futures UI must show locked 30-day unified delivery');
   assert.ok(bodyEl.innerHTML.includes('浮动盈亏') && bodyEl.innerHTML.includes('400') && bodyEl.innerHTML.includes('+200.0%'), 'Futures positions must render live PnL and ROE%');
   ui.futLedgerTab = 'orders';
   const ordHtml = ui._renderFutLedger(state);

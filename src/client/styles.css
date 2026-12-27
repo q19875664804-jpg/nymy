@@ -1248,6 +1248,92 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; }
   padding-top: 8px;
   border-top: 1px dashed rgba(116, 198, 157, 0.2);
 }
+.fixed-delivery-pill {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: rgba(255, 209, 102, 0.14);
+  border: 1px solid rgba(255, 209, 102, 0.35);
+  color: #ffd166;
+  text-align: right;
+}
+.admin-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(116, 198, 157, 0.2);
+}
+.admin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: #b7d5c6;
+}
+.admin-field input,
+.admin-field select {
+  width: 100%;
+}
+.admin-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(16, 40, 29, 0.65);
+  border: 1px solid rgba(116, 198, 157, 0.22);
+}
+.admin-danger-zone {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(231, 111, 81, 0.12);
+  border: 1px solid rgba(231, 111, 81, 0.45);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.admin-inv-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+  padding: 6px;
+  border-radius: 8px;
+  background: rgba(10, 24, 18, 0.55);
+  border: 1px solid rgba(116, 198, 157, 0.18);
+}
+.admin-inv-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+.admin-inv-item input {
+  width: 68px;
+  padding: 3px 5px;
+  font-size: 11px;
+}
+.admin-modal-wide {
+  width: min(760px, 96vw) !important;
+  max-height: 90vh;
+  overflow-y: auto;
+}
 [data-device="mobile"][data-orientation="landscape"] #auth-overlay {
   padding: 6px 12px;
 }

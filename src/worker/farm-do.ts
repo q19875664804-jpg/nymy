@@ -12,8 +12,11 @@ import {
   validatePassword,
   verifyPassword
 } from '../shared/auth-utils.js';
+import { ADMIN_PASSWORD } from '../shared/config.js';
 import { AuthoritativeGameCore } from '../shared/game-core.js';
 import type { ClientMessage, ServerMessage, SubscriptionState } from '../shared/protocol.js';
+
+export const SERVER_RESET_EPOCH = 2;
 
 export interface Env {
   FARM_DO: DurableObjectNamespace<FarmRoomDO>;
@@ -89,14 +92,14 @@ export class FarmRoomDO extends DurableObject<Env> {
 
   private _ensureCore(): AuthoritativeGameCore {
     if (this.core) return this.core;
-    const saved = this._loadStateFromSql();
-    this.core = new AuthoritativeGameCore(saved);
+    const loaded = this._loadStateFromSql();
+    this.core = new AuthoritativeGameCore(loaded?.state || null, { agentsState: loaded?.agentsState || null });
     const offlineDays = this.core.checkOfflineProgress(Date.now());
-    if (offlineDays > 0 || !saved) this._persistState(true);
+    if (offlineDays > 0 || !loaded) this._persistState(true);
     return this.core;
   }
 
-  private _loadStateFromSql(): Record<string, any> | null {
+  private _loadStateFromSql(): { state: Record<string, any>; agentsState: any[] | null } | null {
     const rows = this.ctx.storage.sql
       .exec<{ k: string; v: string }>('SELECT k, v FROM farm_kv')
       .toArray();
@@ -106,6 +109,10 @@ export class FarmRoomDO extends DurableObject<Env> {
     if (!metaRaw) return null;
     try {
       const state = JSON.parse(metaRaw);
+      if (Number(state.resetEpoch || 1) < SERVER_RESET_EPOCH) {
+        this.ctx.storage.sql.exec('DELETE FROM farm_kv');
+        return null;
+      }
       const plotsRaw = map.get('plots');
       if (plotsRaw) state.plots = JSON.parse(plotsRaw);
       const marketsRaw = map.get('markets');
@@ -118,7 +125,12 @@ export class FarmRoomDO extends DurableObject<Env> {
         state.logs = ln.logs || [];
         state.news = ln.news || [];
       }
-      return state;
+      let agentsState: any[] | null = null;
+      const agentsRaw = map.get('agents');
+      if (agentsRaw) {
+        try { agentsState = JSON.parse(agentsRaw); } catch {}
+      }
+      return { state, agentsState };
     } catch (e) {
       console.error(JSON.stringify({ event: 'sql_load_error', farmId: this.farmId, error: String(e) }));
       return null;
@@ -131,8 +143,11 @@ export class FarmRoomDO extends DurableObject<Env> {
     if (!force && !this.core.storageDirty && now - this.lastPersistAt < 12_000) return;
     const s = this.core.state;
     const meta = {
+      resetEpoch: SERVER_RESET_EPOCH,
       time: s.time,
       cash: s.cash,
+      playerCanPlant: s.playerCanPlant !== false,
+      simConfig: s.simConfig,
       weather: s.weather,
       weatherForecast: s.weatherForecast,
       warehouse: s.warehouse,
@@ -154,6 +169,10 @@ export class FarmRoomDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec(stmt, 'markets', JSON.stringify(s.markets), now);
     this.ctx.storage.sql.exec(stmt, 'futures', JSON.stringify(s.futures), now);
     this.ctx.storage.sql.exec(stmt, 'logs', JSON.stringify({ logs: s.logs, news: s.news }), now);
+    const agentsState = this.core.multiAgentMarket?.exportAgentsState?.();
+    if (Array.isArray(agentsState) && agentsState.length > 0) {
+      this.ctx.storage.sql.exec(stmt, 'agents', JSON.stringify(agentsState), now);
+    }
     this.core.storageDirty = false;
     this.core.heavyDirty = false;
     this.lastPersistAt = now;
@@ -481,6 +500,53 @@ export class FarmRoomDO extends DurableObject<Env> {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/auth/')) {
       return this._handleAuthRequest(request, url);
+    }
+    if (url.pathname === '/api/admin/reset-all' && request.method === 'POST') {
+      let body: Record<string, any> = {};
+      try { body = (await request.json()) as Record<string, any>; } catch {}
+      if (String(body.password || '') !== ADMIN_PASSWORD) {
+        return this._authJson({ ok: false, error: '管理密码错误' }, 403);
+      }
+      const rows = this.ctx.storage.sql
+        .exec<{ farm_id: string }>('SELECT DISTINCT farm_id FROM auth_users')
+        .toArray();
+      const targets = new Set<string>(['default-farm']);
+      for (const r of rows) {
+        if (r.farm_id && /^[a-zA-Z0-9_-]{3,48}$/.test(r.farm_id)) targets.add(r.farm_id);
+      }
+      if (Array.isArray(body.extraFarmIds)) {
+        for (const f of body.extraFarmIds) {
+          const s = String(f || '');
+          if (/^[a-zA-Z0-9_-]{3,48}$/.test(s)) targets.add(s);
+        }
+      }
+      const results: Array<{ farmId: string; ok: boolean }> = [];
+      for (const fid of targets) {
+        try {
+          const stub = this.env.FARM_DO.getByName(fid);
+          const r = await stub.fetch(new Request(`https://internal/__internal/reset-farm?farmId=${encodeURIComponent(fid)}`, { method: 'POST' }));
+          results.push({ farmId: fid, ok: r.ok });
+        } catch {
+          results.push({ farmId: fid, ok: false });
+        }
+      }
+      return this._authJson({
+        ok: true,
+        resetCount: results.filter(x => x.ok).length,
+        totalTargets: results.length,
+        targetCash: 500,
+        resetEpoch: SERVER_RESET_EPOCH
+      });
+    }
+    if (url.pathname === '/__internal/reset-farm' && request.method === 'POST') {
+      this.farmId = url.searchParams.get('farmId') || this.farmId;
+      this.ctx.storage.sql.exec('DELETE FROM farm_kv');
+      this.core = new AuthoritativeGameCore(null);
+      this._persistState(true);
+      for (const [ws, att] of this.sessions.entries()) {
+        try { this._sendSnapshot(ws, att.sub); } catch { this.sessions.delete(ws); }
+      }
+      return Response.json({ ok: true, farmId: this.farmId, cash: 500, resetEpoch: SERVER_RESET_EPOCH });
     }
     this.farmId = url.searchParams.get('farmId') || this.farmId;
 

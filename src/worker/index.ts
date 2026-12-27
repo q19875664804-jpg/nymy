@@ -91,6 +91,17 @@ export default {
       return stub.fetch(new Request(fwdUrl.toString(), request));
     }
 
+    // Reject internal DO routes from public edge traffic
+    if (url.pathname.startsWith('/__internal/')) {
+      return new Response('Not Found', { status: 404 });
+    }
+
+    // Global server reset endpoint (admin-password protected) -> __auth_registry__ DO
+    if (url.pathname === '/api/admin/reset-all' && request.method === 'POST') {
+      const authStub = env.FARM_DO.getByName('__auth_registry__');
+      return authStub.fetch(request);
+    }
+
     // Authentication & sliding session registry -> singleton SQLite Durable Object
     if (/^\/api\/auth\/(register|login|me|logout)$/.test(url.pathname)) {
       const authStub = env.FARM_DO.getByName('__auth_registry__');

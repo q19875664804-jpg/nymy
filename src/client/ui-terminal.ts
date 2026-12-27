@@ -8,6 +8,7 @@ import {
   SUPPLIES_CONFIG,
   TOTAL_PLOTS,
   getAllFuturesProductIds,
+  getAllMarketProductIds,
   getItemUnitWeight,
   getMarketUnit,
   getProductConfig,
@@ -89,6 +90,12 @@ export class TerminalUI {
 
   private adminUnlocked = false;
   private adminPass = '';
+  private adminSubTab: 'player' | 'probs' | 'agents' = 'player';
+  private adminRoleFilter = 'all';
+  private adminSearch = '';
+  private adminPage = 0;
+  private adminAgentsData: { total: number; items: any[] } = { total: 0, items: [] };
+  private adminAgentsLoading = false;
   private modalRoot: HTMLElement;
   private bodyEl: HTMLElement;
   private backdropEl: HTMLElement;
@@ -1077,7 +1084,7 @@ export class TerminalUI {
           </div>
         </div>
         <canvas id="fut-kline-canvas" class="kline-canvas"></canvas>
-        <div class="muted" style="font-size:10px;margin-top:5px">滚轮/双指缩放，拖拽查看历史 · 强平费 0.50% · 违约强平费 <b class="red">5.00%</b> · 市价单与强平单均以对手价1挂限价单持续追价直至全部成交</div>
+        <div class="muted" style="font-size:10px;margin-top:5px">滚轮/双指缩放，拖拽查看历史 · 固定 30 天统一实物交割 · 交割前 3 天检测资金/现货不足强制减仓 · 交割日超额强平费 <b class="red">5.00%</b> · 市价单与强平单以对手价1限价单持续追价</div>
       </div>
     `;
 
@@ -1086,8 +1093,10 @@ export class TerminalUI {
     const futTrigVal = this.futDraft.trigger ?? myPrice.toFixed(2);
     const futLotsVal = this.futDraft.lots ?? '1';
     const futMarginVal = this.futDraft.margin ?? '0.1';
-    const futDaysVal = this.futDraft.days ?? '14';
     const futTrigSrcVal = this.futDraft.trigSrc ?? 'mark';
+    const todayDay = Math.max(1, Math.floor(Number(st.time?.totalDaysPassed) || 1));
+    const nextDelivDay = (Math.floor(todayDay / 30) + 1) * 30;
+    const delivLeft = Math.max(1, nextDelivDay - todayDay);
 
     const orderPanelHtml = `
       <div class="panel trade-order-panel">
@@ -1095,9 +1104,9 @@ export class TerminalUI {
           ${(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] as const).map(t => `<button class="btn sm ${this.futOrderType === t ? 'active' : ''}" data-fut-ot="${t}">${{ MARKET: '市价', LIMIT: '限价', STOP_MARKET: '条件市', STOP_LIMIT: '条件限' }[t]}</button>`).join('')}
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
-          <div class="short-stock-hint">🔓 双向自由交易：开空无需预先持有现货（当前仓库 <b id="fut-stock-val">${availStock}kg</b>）</div>
+          <div class="short-stock-hint">🔓 双向自由交易：开空无需预先持有现货，但到期必须实物交割（当前仓库 <b id="fut-stock-val">${availStock}kg</b>）</div>
           <label class="row-between"><span>杠杆保证金</span><select id="fut-margin"><option value="0.5" ${futMarginVal === '0.5' ? 'selected' : ''}>50% (2x)</option><option value="0.2" ${futMarginVal === '0.2' ? 'selected' : ''}>20% (5x)</option><option value="0.1" ${futMarginVal === '0.1' ? 'selected' : ''}>10% (10x)</option><option value="0.05" ${futMarginVal === '0.05' ? 'selected' : ''}>5% (20x)</option><option value="0.03" ${futMarginVal === '0.03' ? 'selected' : ''}>3% (33x)</option></select></label>
-          <label class="row-between"><span>交割周期</span><select id="fut-days"><option value="7" ${futDaysVal === '7' ? 'selected' : ''}>7 天</option><option value="14" ${futDaysVal === '14' ? 'selected' : ''}>14 天</option><option value="30" ${futDaysVal === '30' ? 'selected' : ''}>30 天</option></select></label>
+          <div class="row-between"><span>统一交割日</span><span class="fixed-delivery-pill mono">固定 30 天 · 下次 D${nextDelivDay} (剩 ${delivLeft} 天)</span></div>
           ${this.futOrderType === 'LIMIT' || this.futOrderType === 'STOP_LIMIT' ? `<label class="row-between"><span>限价</span><input id="fut-price" type="number" step="0.01" value="${esc(futPxVal)}"/></label>` : ''}
           ${this.futOrderType.startsWith('STOP') ? `<label class="row-between"><span>触发价</span><input id="fut-trigger" type="number" step="0.01" value="${esc(futTrigVal)}"/></label>
           <label class="row-between"><span>触发源</span><select id="fut-trig-src"><option value="mark" ${futTrigSrcVal === 'mark' ? 'selected' : ''}>标记价</option><option value="last" ${futTrigSrcVal === 'last' ? 'selected' : ''}>最新价</option></select></label>` : ''}
@@ -1287,12 +1296,10 @@ export class TerminalUI {
     });
     const send = (side: 'buy' | 'sell') => {
       const marginEl = document.getElementById('fut-margin') as HTMLSelectElement | null;
-      const daysEl = document.getElementById('fut-days') as HTMLSelectElement | null;
       const payload: Record<string, any> = {
         productId: this.futProductId, side, type: this.futOrderType, positionAction: 'open',
         qty: Math.max(1, Number(lotsEl?.value || 1)) * 100,
-        marginRate: Number(marginEl?.value || 0.1),
-        deliveryDays: Number(daysEl?.value || 14)
+        marginRate: Number(marginEl?.value || 0.1)
       };
       const pEl = document.getElementById('fut-price') as HTMLInputElement | null;
       if (pEl) payload.price = Number(pEl.value);
@@ -1469,21 +1476,13 @@ export class TerminalUI {
         </div>
       </div>
       <div class="panel">
-        <strong>🔐 管理员调试台</strong>
+        <div class="row-between">
+          <strong>🔐 管理员后台</strong>
+          ${this.adminUnlocked ? `<button class="btn sm" id="btn-admin-lock" type="button">锁定退出</button>` : ''}
+        </div>
         ${!this.adminUnlocked
-          ? `<div class="row" style="margin-top:6px"><input id="inp-admin-pw" type="password" placeholder="输入管理密码"/><button class="btn sm accent" id="btn-admin-unlock">解锁</button></div>`
-          : `<div class="row" style="margin-top:6px">
-              <button class="btn sm accent" data-adm="cash">+¥100,000</button>
-              <button class="btn sm primary" data-adm="items">全农资+50</button>
-              <button class="btn sm" data-adm="mature">一键催熟</button>
-              <button class="btn sm danger" data-adm="spoil">灾情测试</button>
-              <button class="btn sm" id="btn-admin-lock">锁定</button>
-            </div>
-            <div class="admin-cash-row">
-              <span class="muted" style="font-size:12px">自定义账户现金 (¥):</span>
-              <input id="inp-admin-cash" type="number" min="0" max="1000000000000" step="any" value="${Math.round(Number(st.cash) || 0)}" placeholder="输入目标金额" style="width:150px"/>
-              <button class="btn sm accent" id="btn-admin-set-cash" type="button">修改金额</button>
-            </div>`}
+          ? `<div class="row" style="margin-top:6px"><input id="inp-admin-pw" type="password" placeholder="输入管理密码"/><button class="btn sm accent" id="btn-admin-unlock">解锁后台</button></div>`
+          : this._renderAdminBackendPanel(st)}
       </div>
       <div class="panel"><strong>📜 最近操作日志</strong><div style="max-height:200px;overflow-y:auto;margin-top:6px;font-size:11px">${(st.logs || []).slice(0, 30).map((l: any) => `<div><span class="muted">[${esc(l.time)}]</span> ${esc(l.text)}</div>`).join('')}</div></div>
     `;
@@ -1518,24 +1517,413 @@ export class TerminalUI {
       const pw = (document.getElementById('inp-admin-pw') as HTMLInputElement).value;
       try {
         await this.net.action('admin', { password: pw, op: 'unlock' });
-        this.adminUnlocked = true; this.adminPass = pw; this.render();
+        this.adminUnlocked = true;
+        this.adminPass = pw;
+        this.render();
+        if (this.adminSubTab === 'agents') this._loadAdminAgents();
       } catch {}
     });
-    const submitAdminCash = () => {
-      const raw = (document.getElementById('inp-admin-cash') as HTMLInputElement | null)?.value ?? '';
-      const val = Number(raw);
-      if (raw.trim() === '' || !Number.isFinite(val) || val < 0 || val > 1e12) {
-        alert('请输入 0 ~ 1,000,000,000,000 之间的有效金额');
-        return;
-      }
-      this.net.action('admin', { password: this.adminPass, op: 'set_cash', amount: val }).catch(() => {});
+    if (this.adminUnlocked) {
+      this._bindAdminBackendEvents(st);
+    }
+  }
+
+  private _renderAdminBackendPanel(st: Record<string, any>): string {
+    const sc = st.simConfig || {
+      seedDropProb0: 0.35, seedDropProb1: 0.45, seedDropProb2: 0.20,
+      cropDeathBaseProb: 0.03, cropDeathStressBonus: 0.06, cropDeathMaxProb: 0.35
     };
-    document.getElementById('btn-admin-set-cash')?.addEventListener('click', submitAdminCash);
-    document.getElementById('inp-admin-cash')?.addEventListener('keydown', e => {
-      if ((e as KeyboardEvent).key === 'Enter') submitAdminCash();
+    const allProds = getAllMarketProductIds();
+    const unlockedCount = (st.plots || []).filter((p: PlotState) => p.unlocked).length || 32;
+    const canPlant = st.playerCanPlant !== false;
+    const roles: Array<[string, string]> = [
+      ['all', '全部角色'], ['farmer', '农场主'], ['market_maker', '合规做市商'],
+      ['merchant', '区域粮商'], ['arbitrageur', '市场套利者'], ['processor', '食品加工厂'],
+      ['fund', '期货基金'], ['retail', '散户游资'], ['hft', '高频量化机构'],
+      ['cta', 'CTA趋势基金'], ['hedge_fund', '宏观对冲基金'], ['bank_desk', '投行大宗柜台'],
+      ['pension', '养老/指数基金'], ['bankrupt', '已破产账户']
+    ];
+
+    const tabsHtml = `
+      <div class="admin-tabs">
+        <button class="btn sm ${this.adminSubTab === 'player' ? 'active' : ''}" data-adm-tab="player" type="button">玩家与全服</button>
+        <button class="btn sm ${this.adminSubTab === 'probs' ? 'active' : ''}" data-adm-tab="probs" type="button">种植概率配置</button>
+        <button class="btn sm ${this.adminSubTab === 'agents' ? 'active' : ''}" data-adm-tab="agents" type="button">模拟账户与做市商</button>
+      </div>
+    `;
+
+    if (this.adminSubTab === 'player') {
+      return `
+        ${tabsHtml}
+        <div class="row" style="margin-bottom:8px">
+          <button class="btn sm accent" data-adm="cash">+¥100,000</button>
+          <button class="btn sm primary" data-adm="items">全农资+50</button>
+          <button class="btn sm" data-adm="mature">一键催熟</button>
+          <button class="btn sm danger" data-adm="spoil">灾情测试</button>
+        </div>
+        <div class="admin-grid">
+          <label class="admin-field"><span>真实玩家资金 (¥)</span><input id="inp-adm-p-cash" type="number" min="0" max="1000000000000" step="any" value="${Math.round(Number(st.cash) || 0)}"/></label>
+          <label class="admin-field"><span>已解锁地块数 (1~1000)</span><input id="inp-adm-p-plots" type="number" min="1" max="1000" value="${unlockedCount}"/></label>
+          <label class="admin-field"><span>是否允许玩家种植</span>
+            <select id="sel-adm-p-plant">
+              <option value="1" ${canPlant ? 'selected' : ''}>允许种植</option>
+              <option value="0" ${!canPlant ? 'selected' : ''}>禁止种植</option>
+            </select>
+          </label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn sm accent" id="btn-adm-save-player" type="button">保存玩家设置</button>
+        </div>
+        <div class="admin-cash-row">
+          <span class="muted" style="font-size:12px">修改玩家任意货物数量:</span>
+          <select id="sel-adm-p-prod" style="max-width:170px">${allProds.map(pid => `<option value="${pid}">${esc(getProductName(pid))} (${pid})</option>`).join('')}</select>
+          <input id="inp-adm-p-qty" type="number" min="0" value="100" style="width:90px"/>
+          <button class="btn sm primary" id="btn-adm-set-p-inv" type="button">设为该数量</button>
+        </div>
+        <div class="admin-danger-zone">
+          <div>
+            <b class="red">⚠️ 全服资金重置 (¥500)</b>
+            <div class="muted" style="font-size:11px">将所有已注册真实玩家及全部模拟玩家/做市商资金重置为 ¥500（立即清除旧存档并生效）</div>
+          </div>
+          <button class="btn sm danger" id="btn-adm-reset-all-500" type="button">重置全服为 ¥500</button>
+        </div>
+      `;
+    }
+
+    if (this.adminSubTab === 'probs') {
+      return `
+        ${tabsHtml}
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px">
+          修改后对<b>真实玩家</b>与<b>所有模拟农户/开启种植的模拟账户</b>同步生效。收获种子按三项权重归一化抽样（0~2 粒）。
+        </div>
+        <div class="admin-grid">
+          <label class="admin-field"><span>收获 0 粒种子权重 (%)</span><input id="inp-prob-s0" type="number" min="0" max="100" step="1" value="${Math.round((sc.seedDropProb0 ?? 0.35) * 100)}"/></label>
+          <label class="admin-field"><span>收获 1 粒种子权重 (%)</span><input id="inp-prob-s1" type="number" min="0" max="100" step="1" value="${Math.round((sc.seedDropProb1 ?? 0.45) * 100)}"/></label>
+          <label class="admin-field"><span>收获 2 粒种子权重 (%)</span><input id="inp-prob-s2" type="number" min="0" max="100" step="1" value="${Math.round((sc.seedDropProb2 ?? 0.20) * 100)}"/></label>
+          <label class="admin-field"><span>作物每日基础死亡率 (%)</span><input id="inp-prob-dbase" type="number" min="0" max="100" step="0.5" value="${+((sc.cropDeathBaseProb ?? 0.03) * 100).toFixed(1)}"/></label>
+          <label class="admin-field"><span>缺水/虫害/恶劣天气加成 (%)</span><input id="inp-prob-dstress" type="number" min="0" max="100" step="0.5" value="${+((sc.cropDeathStressBonus ?? 0.06) * 100).toFixed(1)}"/></label>
+          <label class="admin-field"><span>单日死亡率上限 (%)</span><input id="inp-prob-dmax" type="number" min="0" max="100" step="1" value="${Math.round((sc.cropDeathMaxProb ?? 0.35) * 100)}"/></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn sm accent" id="btn-adm-save-probs" type="button">保存概率配置</button>
+        </div>
+      `;
+    }
+
+    const totalPages = Math.max(1, Math.ceil((this.adminAgentsData.total || 0) / 15));
+    const items = this.adminAgentsData.items || [];
+    return `
+      ${tabsHtml}
+      <div class="row" style="margin-bottom:6px">
+        <select id="sel-adm-role">${roles.map(([v, l]) => `<option value="${v}" ${this.adminRoleFilter === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <input id="inp-adm-search" type="text" value="${esc(this.adminSearch)}" placeholder="搜索名称 / ID / 角色" style="flex:1;min-width:130px"/>
+        <button class="btn sm primary" id="btn-adm-refresh-agents" type="button">查询</button>
+      </div>
+      <div class="admin-batch-bar">
+        <span class="muted" style="font-size:11px">对当前筛选角色批量修改:</span>
+        <input id="inp-adm-batch-cash" type="number" min="0" placeholder="资金¥" style="width:86px"/>
+        <button class="btn sm accent" id="btn-adm-batch-cash" type="button">设资金</button>
+        <button class="btn sm" id="btn-adm-batch-plant-on" type="button">全开种植</button>
+        <button class="btn sm danger" id="btn-adm-batch-plant-off" type="button">全关种植</button>
+        <button class="btn sm primary" id="btn-adm-batch-revive" type="button">全复活</button>
+      </div>
+      ${this.adminAgentsLoading
+        ? '<div class="muted" style="padding:10px">正在读取模拟账户列表...</div>'
+        : `<div class="table-wrap"><table>
+            <tr><th>账户 / 角色 / 市场</th><th>状态</th><th>资金 / 权益</th><th>可种植 / 地块</th><th>库存 / 持仓</th><th>操作</th></tr>
+            ${items.length ? items.map(a => `
+              <tr>
+                <td><b>${esc(a.name)}</b><br/><small class="muted">${esc(a.typeLabel)} · ${esc(a.homeMarket)} · ${esc(a.agentId)}</small></td>
+                <td>${a.status === 'ACTIVE' ? '<span class="badge green">活跃</span>' : '<span class="badge red">破产</span>'}</td>
+                <td class="mono">${fmtMoney(a.cash)}<br/><small class="muted">权益 ${fmtMoney(a.equity)}</small></td>
+                <td>${a.canPlant ? `<span class="green">✅ 可种</span> (${a.plantedPlots}/${a.farmPlots})` : `<span class="muted">⛔ 不可种</span> (${a.farmPlots})`}</td>
+                <td class="mono">${a.invCount}种 / ${a.invQtyTotal}<br/><small class="muted">期仓 ${a.futPosCount}</small></td>
+                <td><button class="btn sm accent" data-adm-edit="${esc(a.agentId)}" type="button">编辑</button></td>
+              </tr>
+            `).join('') : '<tr><td colspan="6" class="muted">暂无匹配账户，点击「查询」加载</td></tr>'}
+          </table></div>
+          <div class="row-between" style="margin-top:6px">
+            <span class="muted" style="font-size:11px">共 ${this.adminAgentsData.total || 0} 个账户 · 第 ${this.adminPage + 1}/${totalPages} 页</span>
+            <div class="row">
+              <button class="btn sm" id="btn-adm-prev" ${this.adminPage <= 0 ? 'disabled' : ''} type="button">上一页</button>
+              <button class="btn sm" id="btn-adm-next" ${this.adminPage + 1 >= totalPages ? 'disabled' : ''} type="button">下一页</button>
+            </div>
+          </div>`}
+    `;
+  }
+
+  private _bindAdminBackendEvents(_st: Record<string, any>): void {
+    document.getElementById('btn-admin-lock')?.addEventListener('click', () => {
+      this.adminUnlocked = false;
+      this.adminPass = '';
+      this.render();
     });
-    document.getElementById('btn-admin-lock')?.addEventListener('click', () => { this.adminUnlocked = false; this.adminPass = ''; this.render(); });
-    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm]').forEach(b => b.onclick = () => this.net.action('admin', { password: this.adminPass, op: b.dataset.adm }).catch(() => {}));
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm-tab]').forEach(b => b.onclick = () => {
+      this.adminSubTab = b.dataset.admTab as any;
+      this.render();
+      if (this.adminSubTab === 'agents') this._loadAdminAgents();
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm]').forEach(b => b.onclick = () => {
+      this.net.action('admin', { password: this.adminPass, op: b.dataset.adm }).catch(() => {});
+    });
+
+    document.getElementById('btn-adm-save-player')?.addEventListener('click', () => {
+      const cash = Number((document.getElementById('inp-adm-p-cash') as HTMLInputElement)?.value);
+      const unlockedPlots = Number((document.getElementById('inp-adm-p-plots') as HTMLInputElement)?.value);
+      const playerCanPlant = (document.getElementById('sel-adm-p-plant') as HTMLSelectElement)?.value === '1';
+      this.net.action('admin', {
+        password: this.adminPass,
+        op: 'update_player',
+        patch: { cash, unlockedPlots, playerCanPlant }
+      }).catch(() => {});
+    });
+    document.getElementById('btn-adm-set-p-inv')?.addEventListener('click', () => {
+      const pid = (document.getElementById('sel-adm-p-prod') as HTMLSelectElement)?.value;
+      const qty = Math.max(0, Math.floor(Number((document.getElementById('inp-adm-p-qty') as HTMLInputElement)?.value || 0)));
+      if (!pid) return;
+      this.net.action('admin', {
+        password: this.adminPass,
+        op: 'update_player',
+        patch: { inventorySet: { [pid]: qty } }
+      }).catch(() => {});
+    });
+    document.getElementById('btn-adm-reset-all-500')?.addEventListener('click', async () => {
+      if (!confirm('确认重置全服？所有真实玩家和所有模拟玩家/做市商资金都将重置为 ¥500，旧存档将被清空！')) return;
+      try {
+        const res = await fetch('/api/admin/reset-all', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: this.adminPass, extraFarmIds: [this.net.farmId] })
+        });
+        const data = await res.json() as any;
+        if (!res.ok || !data.ok) {
+          alert(data.error || '全服重置失败');
+          return;
+        }
+        alert(`全服重置完成：已重置 ${data.resetCount} 个农场空间，所有账户初始资金已设为 ¥500。即将刷新页面。`);
+        location.reload();
+      } catch (e: any) {
+        alert(e?.message || '网络请求失败');
+      }
+    });
+
+    document.getElementById('btn-adm-save-probs')?.addEventListener('click', () => {
+      const pct = (id: string) => Math.max(0, Math.min(100, Number((document.getElementById(id) as HTMLInputElement)?.value || 0))) / 100;
+      this.net.action('admin', {
+        password: this.adminPass,
+        op: 'update_sim_config',
+        config: {
+          seedDropProb0: pct('inp-prob-s0'),
+          seedDropProb1: pct('inp-prob-s1'),
+          seedDropProb2: pct('inp-prob-s2'),
+          cropDeathBaseProb: pct('inp-prob-dbase'),
+          cropDeathStressBonus: pct('inp-prob-dstress'),
+          cropDeathMaxProb: pct('inp-prob-dmax')
+        }
+      }).catch(() => {});
+    });
+
+    document.getElementById('sel-adm-role')?.addEventListener('change', e => {
+      this.adminRoleFilter = (e.target as HTMLSelectElement).value;
+      this.adminPage = 0;
+      this._loadAdminAgents();
+    });
+    document.getElementById('btn-adm-refresh-agents')?.addEventListener('click', () => {
+      this.adminSearch = (document.getElementById('inp-adm-search') as HTMLInputElement)?.value || '';
+      this.adminPage = 0;
+      this._loadAdminAgents();
+    });
+    document.getElementById('inp-adm-search')?.addEventListener('keydown', e => {
+      if ((e as KeyboardEvent).key === 'Enter') {
+        this.adminSearch = (document.getElementById('inp-adm-search') as HTMLInputElement)?.value || '';
+        this.adminPage = 0;
+        this._loadAdminAgents();
+      }
+    });
+    document.getElementById('btn-adm-prev')?.addEventListener('click', () => {
+      if (this.adminPage > 0) { this.adminPage--; this._loadAdminAgents(); }
+    });
+    document.getElementById('btn-adm-next')?.addEventListener('click', () => {
+      this.adminPage++;
+      this._loadAdminAgents();
+    });
+
+    const batchApply = async (patch: Record<string, any>) => {
+      try {
+        await this.net.action('admin', {
+          password: this.adminPass,
+          op: 'batch_update_agents',
+          role: this.adminRoleFilter,
+          patch
+        });
+        this._loadAdminAgents();
+      } catch {}
+    };
+    document.getElementById('btn-adm-batch-cash')?.addEventListener('click', () => {
+      const raw = (document.getElementById('inp-adm-batch-cash') as HTMLInputElement)?.value ?? '';
+      if (raw.trim() === '' || !Number.isFinite(Number(raw)) || Number(raw) < 0) return;
+      batchApply({ cash: Number(raw) });
+    });
+    document.getElementById('btn-adm-batch-plant-on')?.addEventListener('click', () => batchApply({ canPlant: true }));
+    document.getElementById('btn-adm-batch-plant-off')?.addEventListener('click', () => batchApply({ canPlant: false }));
+    document.getElementById('btn-adm-batch-revive')?.addEventListener('click', () => batchApply({ status: 'ACTIVE' }));
+
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm-edit]').forEach(b => b.onclick = async () => {
+      try {
+        const detail = await this.net.query('admin_get_agent', { password: this.adminPass, agentId: b.dataset.admEdit });
+        if (detail) this._openAdminAgentModal(detail);
+      } catch {}
+    });
+  }
+
+  private async _loadAdminAgents(): Promise<void> {
+    if (!this.adminUnlocked || this.adminSubTab !== 'agents') return;
+    this.adminAgentsLoading = true;
+    this.render();
+    try {
+      const data = await this.net.query('admin_list_agents', {
+        password: this.adminPass,
+        role: this.adminRoleFilter,
+        search: this.adminSearch,
+        page: this.adminPage,
+        pageSize: 15
+      });
+      this.adminAgentsData = data || { total: 0, items: [] };
+    } catch {}
+    this.adminAgentsLoading = false;
+    if (this.isOpen && this.activeTab === 'tab-finance' && this.adminSubTab === 'agents') this.render();
+  }
+
+  private _openAdminAgentModal(a: Record<string, any>): void {
+    const allProds = getAllMarketProductIds();
+    const invEntries = Object.entries(a.inventory || {}).sort((x, y) => Number(y[1]) - Number(x[1]));
+    const lev = Array.isArray(a.leverageRange) ? a.leverageRange : [0.1, 0.2];
+    const cropsStr = Array.isArray(a.specialtyCrops) ? a.specialtyCrops.join(',') : '';
+
+    this._showModal(`
+      <div class="row-between">
+        <h3>编辑模拟账户 · ${esc(a.name)} <small class="muted">(${esc(a.typeLabel)} / ${esc(a.agentId)})</small></h3>
+        <button class="btn sm" data-close-modal type="button">关闭</button>
+      </div>
+      <div class="admin-grid">
+        <label class="admin-field"><span>账户名称</span><input id="adm-ed-name" value="${esc(a.name)}"/></label>
+        <label class="admin-field"><span>状态</span>
+          <select id="adm-ed-status">
+            <option value="ACTIVE" ${a.status === 'ACTIVE' ? 'selected' : ''}>ACTIVE (活跃)</option>
+            <option value="BANKRUPT" ${a.status === 'BANKRUPT' ? 'selected' : ''}>BANKRUPT (破产)</option>
+          </select>
+        </label>
+        <label class="admin-field"><span>所在市场</span>
+          <select id="adm-ed-market">
+            ${['local', 'city', 'port', 'factory'].map(m => `<option value="${m}" ${a.homeMarket === m ? 'selected' : ''}>${m}</option>`).join('')}
+          </select>
+        </label>
+        <label class="admin-field"><span>可用资金 (¥)</span><input id="adm-ed-cash" type="number" min="0" step="any" value="${a.cash}"/></label>
+        <label class="admin-field"><span>初始本金基准 (¥)</span><input id="adm-ed-initcap" type="number" min="0" step="any" value="${a.initialCapital}"/></label>
+        <label class="admin-field"><span>贷款余额 (¥)</span><input id="adm-ed-loan" type="number" min="0" step="any" value="${a.loanBalance || 0}"/></label>
+        <label class="admin-field"><span>是否允许种植</span>
+          <select id="adm-ed-canplant">
+            <option value="1" ${a.canPlant ? 'selected' : ''}>允许种植</option>
+            <option value="0" ${!a.canPlant ? 'selected' : ''}>禁止种植</option>
+          </select>
+        </label>
+        <label class="admin-field"><span>地块数量 (0~500)</span><input id="adm-ed-plots" type="number" min="0" max="500" value="${a.farmPlots || 0}"/></label>
+        <label class="admin-field"><span>主种作物 (逗号分隔ID)</span><input id="adm-ed-crops" value="${esc(cropsStr)}" placeholder="wheat,corn"/></label>
+        <label class="admin-field"><span>风险偏好 (0.01~1)</span><input id="adm-ed-risk" type="number" min="0.01" max="1" step="0.01" value="${a.riskAppetite ?? 0.3}"/></label>
+        <label class="admin-field"><span>杠杆保证金下限/上限</span>
+          <div class="row">
+            <input id="adm-ed-lev0" type="number" min="0.02" max="0.9" step="0.01" value="${lev[0]}"/>
+            <input id="adm-ed-lev1" type="number" min="0.02" max="0.95" step="0.01" value="${lev[1]}"/>
+          </div>
+        </label>
+        <label class="admin-field"><span>决策延迟 (ms) / 策略流派</span>
+          <div class="row">
+            <input id="adm-ed-react" type="number" min="50" max="10000" value="${a.reactionMs ?? 400}"/>
+            <select id="adm-ed-sub">
+              ${['fundamental', 'trend', 'mean_reversion', 'noise'].map(s => `<option value="${s}" ${a.specSubtype === s ? 'selected' : ''}>${s}</option>`).join('')}
+            </select>
+          </div>
+        </label>
+      </div>
+      <div style="margin-top:10px">
+        <div class="row-between">
+          <strong>现货库存（设为 0 删除该商品）</strong>
+          <div class="row">
+            <select id="adm-ed-add-prod" style="max-width:155px">${allProds.map(pid => `<option value="${pid}">${esc(getProductName(pid))} (${pid})</option>`).join('')}</select>
+            <input id="adm-ed-add-qty" type="number" min="0" value="50" style="width:70px"/>
+            <button class="btn sm primary" id="btn-adm-ed-add-inv" type="button">加入修改</button>
+          </div>
+        </div>
+        <div class="admin-inv-list" id="adm-ed-inv-list">
+          ${invEntries.map(([pid, q]) => `<label class="admin-inv-item"><span>${esc(getProductName(pid))} <small class="muted">${esc(pid)}</small></span><input type="number" min="0" data-adm-inv="${esc(pid)}" value="${q}"/></label>`).join('') || '<span class="muted">当前无库存</span>'}
+        </div>
+      </div>
+      <div class="row-between" style="margin-top:10px">
+        <div class="row">
+          <label class="muted" style="font-size:11px"><input type="checkbox" id="adm-ed-clear-plots"/> 清空在田作物</label>
+          <label class="muted" style="font-size:11px"><input type="checkbox" id="adm-ed-clear-fut"/> 清空期货持仓</label>
+        </div>
+        <button class="btn accent" id="btn-adm-ed-save" type="button">保存全部修改</button>
+      </div>
+    `, false, 'admin-modal-wide');
+
+    document.getElementById('btn-adm-ed-add-inv')?.addEventListener('click', () => {
+      const pid = (document.getElementById('adm-ed-add-prod') as HTMLSelectElement)?.value;
+      const qty = Math.max(0, Math.floor(Number((document.getElementById('adm-ed-add-qty') as HTMLInputElement)?.value || 0)));
+      const listEl = document.getElementById('adm-ed-inv-list');
+      if (!pid || !listEl) return;
+      const existing = listEl.querySelector(`[data-adm-inv="${pid}"]`) as HTMLInputElement | null;
+      if (existing) {
+        existing.value = String(qty);
+      } else {
+        if (listEl.querySelector('.muted') && !listEl.querySelector('label')) listEl.innerHTML = '';
+        const lbl = document.createElement('label');
+        lbl.className = 'admin-inv-item';
+        lbl.innerHTML = `<span>${esc(getProductName(pid))} <small class="muted">${esc(pid)}</small></span><input type="number" min="0" data-adm-inv="${esc(pid)}" value="${qty}"/>`;
+        listEl.prepend(lbl);
+      }
+    });
+
+    document.getElementById('btn-adm-ed-save')?.addEventListener('click', async () => {
+      const inventorySet: Record<string, number> = {};
+      document.querySelectorAll<HTMLInputElement>('[data-adm-inv]').forEach(inp => {
+        const pid = inp.dataset.admInv!;
+        const q = Math.floor(Number(inp.value));
+        if (Number.isFinite(q) && q >= 0) inventorySet[pid] = q;
+      });
+      const cropsRaw = (document.getElementById('adm-ed-crops') as HTMLInputElement)?.value || '';
+      const patch: Record<string, any> = {
+        name: (document.getElementById('adm-ed-name') as HTMLInputElement)?.value,
+        status: (document.getElementById('adm-ed-status') as HTMLSelectElement)?.value,
+        homeMarket: (document.getElementById('adm-ed-market') as HTMLSelectElement)?.value,
+        cash: Number((document.getElementById('adm-ed-cash') as HTMLInputElement)?.value),
+        initialCapital: Number((document.getElementById('adm-ed-initcap') as HTMLInputElement)?.value),
+        loanBalance: Number((document.getElementById('adm-ed-loan') as HTMLInputElement)?.value),
+        canPlant: (document.getElementById('adm-ed-canplant') as HTMLSelectElement)?.value === '1',
+        farmPlots: Number((document.getElementById('adm-ed-plots') as HTMLInputElement)?.value),
+        specialtyCrops: cropsRaw.split(',').map(s => s.trim()).filter(Boolean),
+        riskAppetite: Number((document.getElementById('adm-ed-risk') as HTMLInputElement)?.value),
+        leverageRange: [
+          Number((document.getElementById('adm-ed-lev0') as HTMLInputElement)?.value),
+          Number((document.getElementById('adm-ed-lev1') as HTMLInputElement)?.value)
+        ],
+        reactionMs: Number((document.getElementById('adm-ed-react') as HTMLInputElement)?.value),
+        specSubtype: (document.getElementById('adm-ed-sub') as HTMLSelectElement)?.value,
+        clearPlots: !!(document.getElementById('adm-ed-clear-plots') as HTMLInputElement)?.checked,
+        clearFutPositions: !!(document.getElementById('adm-ed-clear-fut') as HTMLInputElement)?.checked,
+        inventorySet
+      };
+      try {
+        await this.net.action('admin', {
+          password: this.adminPass,
+          op: 'update_agent',
+          agentId: a.agentId,
+          patch
+        });
+        this.closeModal();
+        this._loadAdminAgents();
+      } catch {}
+    });
   }
 
   // ==================== MODALS ====================

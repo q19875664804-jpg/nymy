@@ -55,6 +55,20 @@ g.SEASONS = SEASONS;
 
 const MultiAgentMarketCtor = g.MultiAgentMarket;
 const EXCHANGE_FEES = g.EXCHANGE_FEES;
+const FUTURES_DELIVERY_CYCLE_DAYS: number = Number(g.FUTURES_DELIVERY_CYCLE_DAYS) || 30;
+const DEFAULT_SIM_CONFIG = g.DEFAULT_SIM_CONFIG || {
+  seedDropProb0: 0.35,
+  seedDropProb1: 0.45,
+  seedDropProb2: 0.20,
+  cropDeathBaseProb: 0.03,
+  cropDeathStressBonus: 0.06,
+  cropDeathMaxProb: 0.35,
+  futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS
+};
+const getNextUnifiedDeliveryDayFn: (today: number) => number =
+  typeof g.getNextUnifiedDeliveryDay === 'function'
+    ? g.getNextUnifiedDeliveryDay
+    : (today: number) => (Math.floor(Math.max(1, Math.floor(Number(today) || 1)) / 30) + 1) * 30;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -100,7 +114,7 @@ export class AuthoritativeGameCore {
   storageDirty = false;
   heavyDirty = false; // triggers SQLite full checkpoint
 
-  constructor(savedState?: Record<string, any> | null, opts?: { skipMarketBootstrap?: boolean }) {
+  constructor(savedState?: Record<string, any> | null, opts?: { skipMarketBootstrap?: boolean; agentsState?: any[] | null }) {
     this.state = savedState ? this.migrateState(savedState) : this.getInitialState();
     this.ensureProgression();
     if (!this.state.orders?.length) this.generateDailyOrders();
@@ -109,19 +123,53 @@ export class AuthoritativeGameCore {
     }
     this.rebuildWorkers();
     if (!opts?.skipMarketBootstrap && MultiAgentMarketCtor) {
-      this.initMarket();
+      this.initMarket(opts?.agentsState || null);
     }
   }
 
-  initMarket(): void {
+  initMarket(agentsState?: any[] | null): void {
     if (!MultiAgentMarketCtor) return;
     try {
       this.multiAgentMarket = new MultiAgentMarketCtor(this);
       this.multiAgentMarket.bootstrap(16);
+      if (Array.isArray(agentsState) && agentsState.length > 0) {
+        this.multiAgentMarket.importAgentsState?.(agentsState);
+      }
       this.addLog(`云端多智能体撮合引擎已启动：240 位真实金融交易者（12类角色）· ${getAllMarketProductIds().length} 种商品 · 4 大区域市场 · 最高500档深度。`);
     } catch (e) {
       console.error('MultiAgentMarket init failed:', e);
     }
+  }
+
+  getNextUnifiedDeliveryDay(today?: number): number {
+    return getNextUnifiedDeliveryDayFn(today != null ? today : (this.state?.time?.totalDaysPassed || 1));
+  }
+
+  rollHarvestSeedDrop(): number {
+    const cfg = this.state?.simConfig || DEFAULT_SIM_CONFIG;
+    const p0 = Math.max(0, Number(cfg.seedDropProb0) || 0);
+    const p1 = Math.max(0, Number(cfg.seedDropProb1) || 0);
+    const p2 = Math.max(0, Number(cfg.seedDropProb2) || 0);
+    const sum = p0 + p1 + p2;
+    if (sum <= 0) return 0;
+    const r = Math.random() * sum;
+    if (r < p0) return 0;
+    if (r < p0 + p1) return 1;
+    return 2;
+  }
+
+  calcDailyCropDeathProb(plot: PlotState, weather: WeatherDef): number {
+    const cfg = this.state?.simConfig || DEFAULT_SIM_CONFIG;
+    const base = clamp(Number(cfg.cropDeathBaseProb ?? 0.03), 0, 1);
+    const stress = clamp(Number(cfg.cropDeathStressBonus ?? 0.06), 0, 1);
+    const maxP = clamp(Math.max(base, Number(cfg.cropDeathMaxProb ?? 0.35)), 0, 1);
+    if (base <= 0 && stress <= 0) return 0;
+    let p = base;
+    if ((plot?.soilWater ?? 50) < 15) p += stress;
+    if ((plot?.pests ?? 0) > 60) p += stress;
+    const wName = String(weather?.name || '');
+    if (wName.includes('干旱') || wName.includes('暴雨')) p += stress * 0.5;
+    return clamp(p, 0, maxP);
   }
 
   // Compatibility helpers called by js/matching-engine.js
@@ -293,7 +341,8 @@ export class AuthoritativeGameCore {
     const fee = notional * feeRate;
     const marginRate = clamp(Number(order.marginRate) || 0.1, 0.03, 0.5);
     const maintRate = Math.max(0.03, +(marginRate * 0.65).toFixed(4));
-    const deliveryDays = Number(order.deliveryDays) || 14;
+    const deliveryDay = this.getNextUnifiedDeliveryDay(this.state.time.totalDaysPassed);
+    const deliveryDays = Math.max(1, deliveryDay - this.state.time.totalDaysPassed);
 
     if (order.positionAction === 'close') {
       this._applyFuturesCloseFill(
@@ -317,7 +366,6 @@ export class AuthoritativeGameCore {
         order.remainingFrozenCash = 0;
       }
 
-      const deliveryDay = this.state.time.totalDaysPassed + deliveryDays;
       const side: 'long' | 'short' = order.side === 'buy' ? 'long' : 'short';
       const transferStock = side === 'short' ? Math.min(qty, order.reservedStockQty || 0) : 0;
       if (transferStock > 0) {
@@ -504,7 +552,9 @@ export class AuthoritativeGameCore {
   getInitialState(): Record<string, any> {
     return {
       time: { year: 1, seasonIndex: 0, day: 1, hour: 8, minute: 0, totalDaysPassed: 1, lastRealTimestamp: Date.now() },
-      cash: 5000,
+      cash: 500,
+      playerCanPlant: true,
+      simConfig: { ...DEFAULT_SIM_CONFIG, futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS },
       weather: { ...WEATHERS[0] },
       weatherForecast: [{ ...WEATHERS[0] }, { ...WEATHERS[1] }, { ...WEATHERS[2] }],
       plots: this.createInitialPlots(TOTAL_PLOTS, INITIAL_UNLOCKED_PLOTS),
@@ -646,6 +696,8 @@ export class AuthoritativeGameCore {
     s.finance = { ...base.finance, ...(raw.finance || {}) };
     s.progression = { ...base.progression, ...(raw.progression || {}) };
     s.workerUpgrades = { ...base.workerUpgrades, ...(raw.workerUpgrades || {}) };
+    s.simConfig = { ...base.simConfig, ...(raw.simConfig || {}), futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS };
+    s.playerCanPlant = raw.playerCanPlant !== false;
     if (!Array.isArray(s.plots) || s.plots.length < TOTAL_PLOTS) {
       const plots = Array.isArray(s.plots) ? [...s.plots] : [];
       for (let i = plots.length; i < TOTAL_PLOTS; i++) {
@@ -959,6 +1011,7 @@ export class AuthoritativeGameCore {
     const weather: WeatherDef = this.state.weather;
     const season = SEASONS[this.state.time.seasonIndex];
     const hasGreenhouse = this.state.upgrades.some((u: UpgradeConfig) => u.id === 'greenhouse' && u.unlocked);
+    let deadCount = 0;
 
     for (const p of this.state.plots as PlotState[]) {
       if (!p.unlocked) continue;
@@ -969,6 +1022,13 @@ export class AuthoritativeGameCore {
       if (Math.random() < weather.pestRisk) { p.pests = Math.min(100, p.pests + randInt(8, 27)); changed = true; }
 
       if (p.crop) {
+        const deathProb = this.calcDailyCropDeathProb(p, weather);
+        if (deathProb > 0 && Math.random() < deathProb) {
+          p.crop = null;
+          deadCount += 1;
+          this.dirtyPlots.add(p.id);
+          continue;
+        }
         const cfg = CROPS_CONFIG[p.crop.cropId];
         if (cfg) {
           const waterMod = p.soilWater >= cfg.waterNeed ? 1.2 : p.soilWater < 20 ? 0.75 : 0.9;
@@ -1002,6 +1062,10 @@ export class AuthoritativeGameCore {
       }
 
       if (changed) this.dirtyPlots.add(p.id);
+    }
+    if (deadCount > 0) {
+      this.addLog(`今日农田有 ${deadCount} 块作物枯萎死亡（可通过管理员后台调整死亡概率）`);
+      this.notify(`今日有 ${deadCount} 块作物枯萎死亡，请及时照料或补种`, 'warn', 'error');
     }
   }
 
@@ -1060,6 +1124,10 @@ export class AuthoritativeGameCore {
   }
 
   plantCropInternal(plotId: number, cropId: string, silent = false): { ok: boolean; error?: string } {
+    if (this.state.playerCanPlant === false) {
+      if (!silent) this.notify('当前账户已被管理员关闭种植权限', 'error', 'error');
+      return { ok: false, error: '当前账户已被管理员关闭种植权限' };
+    }
     const p = this._getPlot(plotId);
     if (!p || !p.unlocked) return { ok: false, error: '该地块尚未解锁' };
     if (p.crop) return { ok: false, error: '该地块已有作物' };
@@ -1142,29 +1210,37 @@ export class AuthoritativeGameCore {
     return { ok: true };
   }
 
-  harvestPlot(plotId: number, silent = false): { ok: boolean; error?: string; yield?: number } {
+  harvestPlot(plotId: number, silent = false): { ok: boolean; error?: string; yield?: number; seedDropped?: number } {
     const p = this._getPlot(plotId);
     if (!p || !p.unlocked || !p.crop) return { ok: false, error: '无可采收作物' };
     if (p.crop.stage !== 'mature') return { ok: false, error: '作物尚未成熟' };
-    const cfg = CROPS_CONFIG[p.crop.cropId];
+    const cropId = p.crop.cropId;
+    const cfg = CROPS_CONFIG[cropId];
     const finalYield = Math.max(
       1,
       Math.round(cfg.baseYield * (0.7 + (p.soilFertility / 100) * 0.5) * (0.8 + (p.crop.careScore / 100) * 0.4) * (0.95 + Math.random() * 0.1))
     );
     const { grade } = getQualityGrade(p.crop.careScore);
-    if (!this.canAddWarehouseItem(p.crop.cropId, finalYield, grade)) {
+    if (!this.canAddWarehouseItem(cropId, finalYield, grade)) {
       if (!silent) this.notify('仓库容量不足，请扩容或先出售库存', 'error', 'error');
       return { ok: false, error: '仓库容量不足' };
     }
-    this.addWarehouseItem(p.crop.cropId, finalYield, Math.round(p.crop.careScore), grade);
-    p.lastHarvestedCropId = p.crop.cropId;
+    this.addWarehouseItem(cropId, finalYield, Math.round(p.crop.careScore), grade);
+    const seedDropped = this.rollHarvestSeedDrop();
+    if (seedDropped > 0) {
+      this.addWarehouseItem(`seed_${cropId}`, seedDropped, 80, '标准', true);
+    }
+    p.lastHarvestedCropId = cropId;
     p.crop = null;
     this.dirtyPlots.add(p.id);
     this.recordProgress('harvested', finalYield);
     this.gainXP(Math.round(finalYield * 0.8));
     this.markDirty('warehouse');
-    if (!silent) this.notify(`收获 ${cfg.name} ${finalYield}kg (${grade})`, 'success', 'harvest', p.id);
-    return { ok: true, yield: finalYield };
+    if (!silent) {
+      const seedHint = seedDropped > 0 ? ` · 获得良种 ×${seedDropped}` : '';
+      this.notify(`收获 ${cfg.name} ${finalYield}kg (${grade})${seedHint}`, 'success', 'harvest', p.id);
+    }
+    return { ok: true, yield: finalYield, seedDropped };
   }
 
   batchPageAction(page: number, action: 'water' | 'fertilize' | 'weed' | 'pest' | 'harvest'): { ok: boolean; count: number } {
@@ -1743,7 +1819,7 @@ export class AuthoritativeGameCore {
       history[history.length - 1].close = round2(spotAnchor);
       f.quotes[prodId] = {
         id: `FUT_${prodId}`, productId: prodId, contractSize: 100, price: round2(spotAnchor), previousPrice: history[history.length - 2].close,
-        dayOpenPrice: round2(spotAnchor), deliveryDay: this.state.time.totalDaysPassed + 14, marginRate: 0.1, maintenanceMarginRate: 0.065,
+        dayOpenPrice: round2(spotAnchor), deliveryDay: this.getNextUnifiedDeliveryDay(this.state.time.totalDaysPassed), marginRate: 0.1, maintenanceMarginRate: 0.065,
         volume: 0, openInterest: 0, tick: 0.01, history, markPrice: round2(spotAnchor), indexPrice: round2(spotAnchor), limitUp: null, limitDown: null, basis: 0
       };
     }
@@ -1831,7 +1907,8 @@ export class AuthoritativeGameCore {
     const dynFloor = Number(this.state.futures.quotes?.[prodId]?.dynamicMarginRate || this.multiAgentMarket.futuresState?.[prodId]?.dynamicMarginRate || 0);
     const marginRate = action === 'open' && dynFloor > reqMarginRate ? dynFloor : reqMarginRate;
     const maintRate = Math.max(0.03, +(marginRate * 0.65).toFixed(4));
-    const deliveryDays = [7, 14, 30].includes(Number(payload.deliveryDays)) ? Number(payload.deliveryDays) : 14;
+    const deliveryDay = this.getNextUnifiedDeliveryDay(this.state.time.totalDaysPassed);
+    const deliveryDays = Math.max(1, deliveryDay - this.state.time.totalDaysPassed);
     if (qty <= 0) return { ok: false, error: '数量必须大于 0' };
 
     let frozenCash = 0;
@@ -2034,67 +2111,48 @@ export class AuthoritativeGameCore {
     }
   }
 
-  processFuturesDailyCheck(): void {
-    const f = this.state.futures;
-    const today = this.state.time.totalDaysPassed;
-    const list = [...f.positions];
-    for (const pos of list) {
-      if (pos.liquidating) continue;
-      const left = pos.deliveryDay - today;
-      if (left === 3 || left === 1) {
-        this.notify(`交割提醒：${getProductName(pos.productId)} ${pos.contracts}kg 还剩 ${left} 天交割`, 'warn');
-        continue;
-      }
-      if (left > 0) continue;
-
-      // Forced delivery day settlement
-      const notional = pos.entryPrice * pos.contracts;
-      if (pos.side === 'long') {
-        const tail = Math.max(0, notional - pos.margin);
-        if (this.state.cash >= tail && this.canAddWarehouseItem(pos.productId, pos.contracts, '优质')) {
-          this.state.cash -= tail;
-          this.addWarehouseItem(pos.productId, pos.contracts, 85, '优质', true);
-          f.positions = f.positions.filter((p: any) => p.id !== pos.id);
-          this.addLog(`期货多头实物交割成功：${getProductName(pos.productId)} ${pos.contracts}kg 入库，补缴尾款 ¥${round2(tail)}`);
-          this.notify(`交割成功：收到 ${getProductName(pos.productId)} ${pos.contracts}kg`, 'success', 'coin');
-        } else {
-          this._deliveryDefaultForceClose(pos);
+  private _calcPlayerDeliverableQty(pos: any): number {
+    if (!pos || pos.contracts <= 0) return 0;
+    if (pos.side === 'long') {
+      const mPerUnit = pos.margin / Math.max(1, pos.contracts);
+      const tailPerUnit = Math.max(0, pos.entryPrice - mPerUnit);
+      let byCash = tailPerUnit <= 0 ? pos.contracts : Math.min(pos.contracts, Math.floor(Math.max(0, this.state.cash) / tailPerUnit));
+      if (byCash > 0 && !this.canAddWarehouseItem(pos.productId, byCash, '优质')) {
+        // Binary search max warehouse-fittable qty for partial physical delivery
+        let lo = 0, hi = byCash;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >>> 1;
+          if (this.canAddWarehouseItem(pos.productId, mid, '优质')) lo = mid;
+          else hi = mid - 1;
         }
-      } else {
-        const lockedForThis = Number(pos.reservedStockQty) || 0;
-        if (this.getWarehouseItemCount(pos.productId, true) + lockedForThis >= pos.contracts) {
-          if (lockedForThis > 0) {
-            this._unreserveWarehouseItem(pos.productId, lockedForThis);
-            pos.reservedStockQty = 0;
-          }
-          this.consumeWarehouseItem(pos.productId, pos.contracts, true);
-          this.state.cash += notional + pos.margin;
-          this.state.finance.totalRevenue += notional;
-          f.positions = f.positions.filter((p: any) => p.id !== pos.id);
-          this.addLog(`期货空头实物交割成功：交付 ${getProductName(pos.productId)} ${pos.contracts}kg，收回 ¥${round2(notional + pos.margin)}`);
-          this.notify(`交割成功：交付 ${getProductName(pos.productId)} ${pos.contracts}kg`, 'success', 'coin');
-        } else {
-          if (lockedForThis > 0) {
-            this._unreserveWarehouseItem(pos.productId, lockedForThis);
-            pos.reservedStockQty = 0;
-          }
-          this._deliveryDefaultForceClose(pos);
-        }
+        byCash = lo;
       }
+      return byCash;
     }
+    const locked = Number(pos.reservedStockQty) || 0;
+    return Math.min(pos.contracts, Math.floor(this.getWarehouseItemCount(pos.productId, true) + locked));
   }
 
-  private _deliveryDefaultForceClose(pos: any): void {
+  private _deliveryForceCloseQty(pos: any, closeQty: number, reasonPrefix: string, isPartial: boolean): void {
     const f = this.state.futures;
     const mark = f.quotes[pos.productId]?.markPrice || f.quotes[pos.productId]?.indexPrice || pos.entryPrice;
     const closeSide: 'buy' | 'sell' = pos.side === 'long' ? 'sell' : 'buy';
-    const cancelIds = (this.multiAgentMarket?.playerFutOrders || [])
-      .filter((o: any) => !o.isLiquidation && o.targetPositionId === pos.id)
-      .map((o: any) => o.orderId);
-    for (const oid of cancelIds) this.multiAgentMarket?.cancelPlayerFuturesOrder(oid);
-    pos.liquidating = true;
-    pos.lockedContracts = pos.contracts;
-    const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, closeSide, pos.contracts, 'PLAYER', {
+    const qtyToClose = Math.max(0, Math.min(pos.contracts - (isPartial ? (pos.lockedContracts || 0) : 0), Math.floor(closeQty)));
+    if (qtyToClose <= 0) return;
+
+    if (!isPartial) {
+      const cancelIds = (this.multiAgentMarket?.playerFutOrders || [])
+        .filter((o: any) => !o.isLiquidation && o.targetPositionId === pos.id)
+        .map((o: any) => o.orderId);
+      for (const oid of cancelIds) this.multiAgentMarket?.cancelPlayerFuturesOrder(oid);
+      pos.liquidating = true;
+      pos.lockedContracts = pos.contracts;
+    } else {
+      pos.lockedContracts = Math.min(pos.contracts, (pos.lockedContracts || 0) + qtyToClose);
+      if (pos.lockedContracts >= pos.contracts) pos.liquidating = true;
+    }
+
+    const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, closeSide, qtyToClose, 'PLAYER', {
       usePlayerCallback: true,
       targetPositionId: pos.id,
       isDeliveryLiquidation: true,
@@ -2103,14 +2161,88 @@ export class AuthoritativeGameCore {
     this._syncFuturesOrdersState();
     const statusDesc = (res?.remaining || 0) > 0
       ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓（扣 5% 强平费）`
-      : `强平完成 @ ¥${(res?.avgPrice || mark).toFixed(2)}（扣 5% 强平费）`;
-    this.addNews('交割违约强平', `${getProductName(pos.productId)} 交割不足触发持续强平：${statusDesc}`);
-    this.notify(`交割违约强平：${statusDesc}`, 'error', 'error');
+      : `强平 ${qtyToClose}kg @ ¥${(res?.avgPrice || mark).toFixed(2)}（扣 5% 强平费）`;
+    this.addNews(isPartial ? '交割前强制减仓' : '交割违约强平', `${getProductName(pos.productId)} ${reasonPrefix}：${statusDesc}`);
+    this.notify(`${reasonPrefix}：${getProductName(pos.productId)} ${statusDesc}`, 'error', 'error');
     this.markDirty('cash', 'futures', 'warehouse', 'news');
   }
 
+  processFuturesDailyCheck(): void {
+    const f = this.state.futures;
+    const today = this.state.time.totalDaysPassed;
+    const list = [...f.positions];
+    for (const pos of list) {
+      if (pos.liquidating) continue;
+      const dDay = pos.deliveryDay || this.getNextUnifiedDeliveryDay(today);
+      const left = dDay - today;
+
+      // T-3 / T-2 / T-1：检测资金/库存是否足够实物交割，不足则提前强制减仓
+      if (left === 3 || left === 2 || left === 1) {
+        const maxDeliv = this._calcPlayerDeliverableQty(pos);
+        const excess = pos.contracts - maxDeliv;
+        if (excess > 0) {
+          const ratio = left === 3 ? 0.35 : (left === 2 ? 0.50 : 0.75);
+          const availClose = Math.max(0, pos.contracts - (pos.lockedContracts || 0));
+          const reduceQty = Math.min(availClose, Math.max(1, Math.ceil(excess * ratio)));
+          if (reduceQty > 0) {
+            this._deliveryForceCloseQty(pos, reduceQty, `交割前D-${left}${pos.side === 'long' ? '资金' : '货物'}不足强制减仓`, true);
+          }
+        } else {
+          this.notify(`交割提醒：${getProductName(pos.productId)} ${pos.contracts}kg 还剩 ${left} 天统一实物交割（当前资金/库存充足）`, 'warn');
+        }
+        continue;
+      }
+      if (left > 0) continue;
+
+      // T-0 统一交割日：优先在自身交割能力内执行实物交割，超出部分强制平仓（5%违约费）
+      const lockedForThis = Number(pos.reservedStockQty) || 0;
+      const maxDeliv = this._calcPlayerDeliverableQty(pos);
+      if (maxDeliv > 0) {
+        const frac = maxDeliv / Math.max(1, pos.contracts);
+        const relMargin = round2(pos.margin * frac);
+        const notional = pos.entryPrice * maxDeliv;
+        if (pos.side === 'long') {
+          const tail = Math.max(0, notional - relMargin);
+          this.state.cash = Math.max(0, round2(this.state.cash - tail));
+          this.addWarehouseItem(pos.productId, maxDeliv, 85, '优质', true);
+          this.addLog(`期货多头实物交割成功：${getProductName(pos.productId)} ${maxDeliv}kg 入库，补缴尾款 ¥${round2(tail)}`);
+          this.notify(`交割成功：收到 ${getProductName(pos.productId)} ${maxDeliv}kg`, 'success', 'coin');
+        } else {
+          if (lockedForThis > 0) {
+            const takeLock = Math.min(lockedForThis, maxDeliv);
+            this._unreserveWarehouseItem(pos.productId, takeLock);
+            pos.reservedStockQty = Math.max(0, lockedForThis - takeLock);
+          }
+          this.consumeWarehouseItem(pos.productId, maxDeliv, true);
+          this.state.cash = round2(this.state.cash + notional + relMargin);
+          this.state.finance.totalRevenue += notional;
+          this.addLog(`期货空头实物交割成功：交付 ${getProductName(pos.productId)} ${maxDeliv}kg，收回 ¥${round2(notional + relMargin)}`);
+          this.notify(`交割成功：交付 ${getProductName(pos.productId)} ${maxDeliv}kg`, 'success', 'coin');
+        }
+        pos.contracts -= maxDeliv;
+        pos.margin = Math.max(0, round2(pos.margin - relMargin));
+        if (pos.contracts <= 0) {
+          f.positions = f.positions.filter((p: any) => p.id !== pos.id);
+        }
+        this.markDirty('cash', 'futures', 'warehouse', 'finance');
+      }
+
+      if (pos.contracts > 0) {
+        if (pos.side === 'short' && (pos.reservedStockQty || 0) > 0) {
+          this._unreserveWarehouseItem(pos.productId, pos.reservedStockQty);
+          pos.reservedStockQty = 0;
+        }
+        this._deliveryForceCloseQty(pos, pos.contracts, '交割日超出交割能力强制平仓', false);
+      }
+    }
+  }
+
+  private _deliveryDefaultForceClose(pos: any): void {
+    this._deliveryForceCloseQty(pos, pos.contracts, '交割违约强平', false);
+  }
+
   // ==========================================
-  // Admin Console (Password: 715202)
+  // Admin Console & Full Backend (Password: 715202)
   // ==========================================
   adminAction(password: string, op: string, payload?: Record<string, any>): { ok: boolean; error?: string; data?: any } {
     if (String(password) !== ADMIN_PASSWORD) {
@@ -2135,6 +2267,109 @@ export class AuthoritativeGameCore {
       this.addLog(`管理员将账户现金修改为 ¥${target.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`);
       this.notify(`已将账户金额修改为 ¥${target.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`, 'success', 'coin');
       return { ok: true, data: { cash: target } };
+    }
+    if (op === 'update_sim_config') {
+      const src = payload?.config || payload || {};
+      const cur = { ...DEFAULT_SIM_CONFIG, ...(this.state.simConfig || {}) };
+      const numOr = (v: any, fallback: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? clamp(Number(v), 0, 1) : fallback);
+      this.state.simConfig = {
+        seedDropProb0: numOr(src.seedDropProb0, cur.seedDropProb0),
+        seedDropProb1: numOr(src.seedDropProb1, cur.seedDropProb1),
+        seedDropProb2: numOr(src.seedDropProb2, cur.seedDropProb2),
+        cropDeathBaseProb: numOr(src.cropDeathBaseProb, cur.cropDeathBaseProb),
+        cropDeathStressBonus: numOr(src.cropDeathStressBonus, cur.cropDeathStressBonus),
+        cropDeathMaxProb: numOr(src.cropDeathMaxProb, cur.cropDeathMaxProb),
+        futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS
+      };
+      this.markDirty('simConfig');
+      this.addLog(`管理员更新种植概率配置：返种0/1/2=[${Math.round(this.state.simConfig.seedDropProb0 * 100)}%/${Math.round(this.state.simConfig.seedDropProb1 * 100)}%/${Math.round(this.state.simConfig.seedDropProb2 * 100)}%]，基础死亡率=${(this.state.simConfig.cropDeathBaseProb * 100).toFixed(1)}%`);
+      this.notify('已保存种植与种子掉落概率配置', 'success', 'click');
+      return { ok: true, data: { simConfig: this.state.simConfig } };
+    }
+    if (op === 'update_player') {
+      const patch = payload?.patch || payload || {};
+      if (patch.cash !== undefined && patch.cash !== '' && Number.isFinite(Number(patch.cash))) {
+        this.state.cash = Math.max(0, Math.min(1e12, round2(Number(patch.cash))));
+      }
+      if (patch.playerCanPlant !== undefined) {
+        this.state.playerCanPlant = !!patch.playerCanPlant;
+      }
+      if (patch.unlockedPlots !== undefined && Number.isFinite(Number(patch.unlockedPlots))) {
+        const count = clamp(Math.floor(Number(patch.unlockedPlots)), 1, TOTAL_PLOTS);
+        for (let i = 0; i < this.state.plots.length; i++) {
+          const want = i < count;
+          if (this.state.plots[i].unlocked !== want) {
+            this.state.plots[i].unlocked = want;
+            this.dirtyPlots.add(i);
+          }
+        }
+      }
+      if (patch.inventorySet && typeof patch.inventorySet === 'object') {
+        for (const [pid, rawQ] of Object.entries(patch.inventorySet)) {
+          const q = Math.floor(Number(rawQ));
+          if (!Number.isFinite(q) || q < 0) continue;
+          const items: WarehouseItem[] = this.state.warehouse.items || [];
+          const existingIdx = items.findIndex(x => x.cropId === pid);
+          if (q === 0) {
+            this.state.warehouse.items = items.filter(x => x.cropId !== pid);
+          } else if (existingIdx >= 0) {
+            items[existingIdx].quantity = q;
+            this.state.warehouse.items = [items[existingIdx], ...items.filter((x, idx) => idx !== existingIdx && x.cropId !== pid)];
+          } else {
+            items.push({
+              id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              cropId: pid,
+              quantity: q,
+              qualityScore: 85,
+              qualityGrade: '标准',
+              storedDay: this.state.time.totalDaysPassed,
+              reservedForContract: 0
+            });
+          }
+        }
+      }
+      this.markDirty('cash', 'warehouse', 'finance', 'simConfig');
+      this.notify('已更新真实玩家账户配置', 'success', 'coin');
+      return { ok: true, data: { cash: this.state.cash, playerCanPlant: this.state.playerCanPlant } };
+    }
+    if (op === 'update_agent') {
+      if (!this.multiAgentMarket?.updateAgentAdmin) return { ok: false, error: '撮合引擎未就绪' };
+      const agentId = String(payload?.agentId || '');
+      const res = this.multiAgentMarket.updateAgentAdmin(agentId, payload?.patch || payload || {});
+      if (!res?.ok) return { ok: false, error: res?.error || '修改模拟账户失败' };
+      this.markDirty('markets', 'futures', 'finance');
+      this.notify(`已更新模拟账户 ${res.agent.name}`, 'success', 'click');
+      return { ok: true, data: this._formatAdminAgentDetail(res.agent) };
+    }
+    if (op === 'batch_update_agents') {
+      if (!this.multiAgentMarket?.agents) return { ok: false, error: '撮合引擎未就绪' };
+      const role = String(payload?.role || 'all');
+      const patch = payload?.patch || {};
+      let updated = 0;
+      for (const ag of this.multiAgentMarket.agents) {
+        if (role === 'bankrupt' && ag.status !== 'BANKRUPT') continue;
+        if (role !== 'all' && role !== 'bankrupt' && ag.type !== role) continue;
+        const r = this.multiAgentMarket.updateAgentAdmin(ag.agentId, patch);
+        if (r?.ok) updated++;
+      }
+      this.markDirty('markets', 'futures', 'finance');
+      this.notify(`已批量更新 ${updated} 个模拟账户`, 'success', 'click');
+      return { ok: true, data: { updated } };
+    }
+    if (op === 'reset_all_funds_500') {
+      this.state.cash = 500;
+      let count = 0;
+      for (const ag of this.multiAgentMarket?.agents || []) {
+        ag.cash = 500;
+        ag.initialCapital = 500;
+        ag.frozenCash = 0;
+        ag.lastAction = '全服重置资金 ¥500';
+        count++;
+      }
+      this.multiAgentMarket?._rebuildIndexes?.();
+      this.markDirty('cash', 'finance', 'markets', 'futures');
+      this.notify(`已将当前农场真实玩家与 ${count} 个模拟玩家资金重置为 ¥500`, 'warn', 'coin');
+      return { ok: true, data: { cash: 500, agentsReset: count } };
     }
     if (op === 'cash') {
       this.state.cash += 100000;
@@ -2162,6 +2397,45 @@ export class AuthoritativeGameCore {
       this.notify('已触发全田干旱虫草灾难测试', 'warn', 'error');
     }
     return { ok: true };
+  }
+
+  private _formatAdminAgentDetail(a: any) {
+    const getSpot = (pid: string, m: string) => this.multiAgentMarket?._getSpotRefPrice?.(pid, m) ?? this.state.markets[m]?.currentPrices?.[pid] ?? this.getRawMarketPrice(pid);
+    const getMark = (pid: string) => this.multiAgentMarket?._getMarkPrice?.(pid) ?? this.state.futures.quotes[pid]?.markPrice ?? this.getRawMarketPrice(pid);
+    const plots = Array.isArray(a.plots) ? a.plots : [];
+    return {
+      agentId: a.agentId,
+      name: a.name,
+      type: a.type,
+      typeLabel: this.multiAgentMarket?.getParticipantRoleLabel?.(a.agentId) || a.type,
+      homeMarket: a.homeMarket,
+      status: a.status,
+      cash: round2(a.cash),
+      frozenCash: round2(a.frozenCash || 0),
+      initialCapital: round2(a.initialCapital ?? 500),
+      equity: round2(a.computeEquity ? a.computeEquity(getSpot, getMark) : a.cash),
+      loanBalance: round2(a.loanBalance || 0),
+      canPlant: !!a.canPlant,
+      farmPlots: Number(a.farmPlots || plots.length || 0),
+      plantedPlots: plots.filter((pl: any) => !!pl.crop).length,
+      specialtyCrops: [...(a.specialtyCrops || [])],
+      seedPurchases: a.seedPurchases || 0,
+      seedsHarvested: a.seedsHarvested || 0,
+      cropsDied: a.cropsDied || 0,
+      harvestedTotal: a.harvestedTotal || 0,
+      riskAppetite: a.riskAppetite,
+      leverageRange: [...(a.leverageRange || [0.1, 0.2])],
+      reactionMs: a.reactionMs,
+      specSubtype: a.specSubtype,
+      sentiment: a.sentiment || 0,
+      inventory: { ...(a.inventory || {}) },
+      frozenInventory: { ...(a.frozenInventory || {}) },
+      futPositions: JSON.parse(JSON.stringify(a.futPositions || {})),
+      liquidationCount: a.liquidationCount || 0,
+      deliveryCount: a.deliveryCount || 0,
+      defaultCount: a.defaultCount || 0,
+      lastAction: a.lastAction || ''
+    };
   }
 
   // ==========================================
@@ -2405,6 +2679,8 @@ export class AuthoritativeGameCore {
       upgrades: this.state.upgrades,
       workerUpgrades: this.state.workerUpgrades,
       finance: this.state.finance,
+      playerCanPlant: this.state.playerCanPlant !== false,
+      simConfig: { ...DEFAULT_SIM_CONFIG, ...(this.state.simConfig || {}), futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS },
       logs: this.state.logs.slice(0, 40),
       news: this.state.news.slice(0, 40),
       progression: this.state.progression
@@ -2422,6 +2698,10 @@ export class AuthoritativeGameCore {
     if (this.dirtySlices.has('upgrades')) patches.upgrades = this.state.upgrades;
     if (this.dirtySlices.has('workerUpgrades')) patches.workerUpgrades = this.state.workerUpgrades;
     if (this.dirtySlices.has('finance')) patches.finance = this.state.finance;
+    if (this.dirtySlices.has('simConfig') || this.dirtySlices.has('finance')) {
+      patches.playerCanPlant = this.state.playerCanPlant !== false;
+      patches.simConfig = { ...DEFAULT_SIM_CONFIG, ...(this.state.simConfig || {}), futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS };
+    }
     if (this.dirtySlices.has('logs')) patches.logs = this.state.logs.slice(0, 40);
     if (this.dirtySlices.has('news')) patches.news = this.state.news.slice(0, 40);
     if (this.dirtySlices.has('progression')) patches.progression = this.state.progression;
@@ -2628,6 +2908,83 @@ export class AuthoritativeGameCore {
         this.multiAgentMarket?.ensureBookDepth?.(m, p, lv);
         const raw = this.multiAgentMarket?.getOrderBookSnapshot(m, p, lv);
         return { ok: true, data: raw ? this._enrichBook(raw, `${m}|${p}`) : null };
+      }
+      case 'admin_get_config': {
+        if (String(params.password || '') !== ADMIN_PASSWORD) return { ok: false, error: '管理密码错误' };
+        const unlockedPlots = (this.state.plots || []).filter((p: PlotState) => p.unlocked).length;
+        return {
+          ok: true,
+          data: {
+            simConfig: { ...DEFAULT_SIM_CONFIG, ...(this.state.simConfig || {}), futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS },
+            player: {
+              cash: round2(this.state.cash),
+              playerCanPlant: this.state.playerCanPlant !== false,
+              unlockedPlots,
+              warehouseItems: this.state.warehouse.items || []
+            },
+            totalAgents: this.multiAgentMarket?.agents?.length || 0
+          }
+        };
+      }
+      case 'admin_list_agents': {
+        if (String(params.password || '') !== ADMIN_PASSWORD) return { ok: false, error: '管理密码错误' };
+        if (!this.multiAgentMarket?.agents) return { ok: true, data: { total: 0, page: 0, pageSize: 20, items: [] } };
+        const role = String(params.role || params.filter || 'all');
+        const search = String(params.search || '').trim().toLowerCase();
+        const pageSize = clamp(Number(params.pageSize) || 20, 5, 100);
+        const page = Math.max(0, Math.floor(Number(params.page) || 0));
+        const getSpot = (pid: string, m: string) => this.multiAgentMarket._getSpotRefPrice?.(pid, m) ?? this.state.markets[m]?.currentPrices?.[pid] ?? this.getRawMarketPrice(pid);
+        const getMark = (pid: string) => this.multiAgentMarket._getMarkPrice?.(pid) ?? this.state.futures.quotes[pid]?.markPrice ?? this.getRawMarketPrice(pid);
+        let list = this.multiAgentMarket.agents.map((a: any) => {
+          const plots = Array.isArray(a.plots) ? a.plots : [];
+          const invEntries = Object.entries(a.inventory || {}).filter(([, q]) => Number(q) > 0);
+          return {
+            agentId: a.agentId,
+            name: a.name,
+            type: a.type,
+            typeLabel: this.multiAgentMarket.getParticipantRoleLabel?.(a.agentId) || a.type,
+            homeMarket: a.homeMarket,
+            status: a.status,
+            cash: round2(a.cash),
+            initialCapital: round2(a.initialCapital ?? 500),
+            equity: round2(a.computeEquity ? a.computeEquity(getSpot, getMark) : a.cash),
+            loanBalance: round2(a.loanBalance || 0),
+            canPlant: !!a.canPlant,
+            farmPlots: Number(a.farmPlots || plots.length || 0),
+            plantedPlots: plots.filter((pl: any) => !!pl.crop).length,
+            invCount: invEntries.length,
+            invQtyTotal: invEntries.reduce((s, [, q]) => s + Number(q || 0), 0),
+            futPosCount: Object.keys(a.futPositions || {}).length,
+            riskAppetite: a.riskAppetite,
+            lastAction: a.lastAction || ''
+          };
+        });
+        if (role === 'bankrupt') list = list.filter((x: any) => x.status === 'BANKRUPT');
+        else if (role !== 'all') list = list.filter((x: any) => x.type === role);
+        if (search) {
+          list = list.filter((x: any) =>
+            x.name.toLowerCase().includes(search) ||
+            x.agentId.toLowerCase().includes(search) ||
+            String(x.typeLabel || '').toLowerCase().includes(search) ||
+            x.homeMarket.toLowerCase().includes(search)
+          );
+        }
+        const total = list.length;
+        return {
+          ok: true,
+          data: {
+            total,
+            page,
+            pageSize,
+            items: list.slice(page * pageSize, page * pageSize + pageSize)
+          }
+        };
+      }
+      case 'admin_get_agent': {
+        if (String(params.password || '') !== ADMIN_PASSWORD) return { ok: false, error: '管理密码错误' };
+        const ag = this.multiAgentMarket?.agentMap?.get(String(params.agentId || ''));
+        if (!ag) return { ok: false, error: '未找到指定模拟账户' };
+        return { ok: true, data: this._formatAdminAgentDetail(ag) };
       }
       default:
         return { ok: false, error: `未知查询: ${query}` };

@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { CLOBOrderBook, EXCHANGE_FEES, toTicks, fromTicks, round2 } = require('../js/matching-engine.js');
+const { CLOBOrderBook, EXCHANGE_FEES, toTicks, fromTicks, round2, getNextUnifiedDeliveryDay } = require('../js/matching-engine.js');
 
 let passed = 0;
 function test(name, fn) {
@@ -469,7 +469,8 @@ test('13. Zero phantom inventory: cannot sell beyond availInventory & 1:1 conser
     seller.frozenInventory.wheat = 0;
     const buyerBefore = buyer.inventory.wheat || 0;
 
-    // Place a resting buy for 50 units from buyer
+    // Place a resting buy for 50 units from buyer (ensure cash covers 50 * 10.90 under ¥500 default capital)
+    buyer.cash = 2000;
     mkt._submitAgentSpotOrder(buyer, 'local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 10.90, qty: 50 });
     const sellRes = mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'MARKET', tif: 'IOC', qty: 50 });
     assert.strictEqual(sellRes.filled, 12, 'Seller must only fill their real 12 units');
@@ -567,11 +568,11 @@ test('16. Real NPC bankruptcy cancels resting orders and blocks future orders', 
     broke.inventory = {};
     broke.frozenInventory = {};
     broke.futPositions = {};
-    broke.cash = 100;
+    broke.cash = 10;
     broke.frozenCash = 0;
 
-    // Rest a low bid freezing 50 cash (total equity = 100 < 300)
-    mkt._submitAgentSpotOrder(broke, 'local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.10, qty: 5 });
+    // Rest a low bid freezing 5 cash (total equity = 10 < 20)
+    mkt._submitAgentSpotOrder(broke, 'local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.10, qty: 1 });
     const bidsBefore = book.bids.filter(o => o.ownerId === broke.agentId).length;
     assert.strictEqual(bidsBefore, 1);
 
@@ -729,7 +730,7 @@ test('20. Delivery default executes forced liquidation on real book and charges 
     mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
     shortNaked.inventory.wheat = 0;
     shortNaked.cash = 1000;
-    longBroke.cash = 50; // cannot pay tail cash
+    longBroke.cash = 5; // less than ¥8/kg tail cash -> 0 deliverable capacity, full forced liquidation
 
     // Seed non-crossing real resting maker bid (¥9.90) & ask (¥10.10) so both delivery defaults execute on real book
     maker.cash = 300000;
@@ -756,7 +757,7 @@ test('20. Delivery default executes forced liquidation on real book and charges 
     // Exact 5% total-value fee: short buys @10.10 (1010 * 5% = 51, pnl -10), long sells @9.90 (990 * 5% = 50, pnl -10) -> total fee 101
     assert.strictEqual(game.state.futures.insuranceFund, ins0 + 101);
     assert.strictEqual(shortNaked.cash, 1000 + 200 - 10 - 51);
-    assert.strictEqual(longBroke.cash, 50 + 200 - 10 - 50);
+    assert.strictEqual(longBroke.cash, 5 + 200 - 10 - 50);
     assert.strictEqual(mkt.futuresState.wheat.oi, 400); // 多换/空换对真实 maker 开仓，净 OI 不变（未双扣！）
 });
 
@@ -905,16 +906,16 @@ test('23. Spot and Futures order books return up to 500 distinct, sorted, uncros
     assert.strictEqual(s10.bidLevels, 500);
 });
 
-// 24. Deeper resting quantities & strict 160-trader balance-sheet conservation across ticks and daily reset
-test('24. Deeper resting order volume & closed balance-sheet conservation across 160 traders', () => {
+// 24. Resting quantities & strict 240-trader balance-sheet conservation across ticks and daily reset under ¥500 capital
+test('24. Resting order volume & closed balance-sheet conservation across 240 traders (¥500 capital)', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
 
     const sSnap = mkt.getOrderBookSnapshot('local', 'wheat', 50);
     const fSnap = mkt.getFuturesBookSnapshot('wheat', 50);
-    assert.ok(sSnap.bidQty >= 800 && sSnap.askQty >= 800, `Expected deeper spot book qty, got bid=${sSnap.bidQty}, ask=${sSnap.askQty}`);
-    assert.ok(fSnap.bidQty >= 5000 && fSnap.askQty >= 5000, `Expected deeper futures book qty, got bid=${fSnap.bidQty}, ask=${fSnap.askQty}`);
+    assert.ok(sSnap.bidQty >= 200 && sSnap.askQty >= 500, `Expected healthy spot book qty under ¥500 capital, got bid=${sSnap.bidQty}, ask=${sSnap.askQty}`);
+    assert.ok(fSnap.bidQty >= 2000 && fSnap.askQty >= 2000, `Expected healthy futures book qty under ¥500 capital, got bid=${fSnap.bidQty}, ask=${fSnap.askQty}`);
 
     // Run 30 ticks + daily reset and assert zero negative cash/frozenCash/inventory
     for (let i = 0; i < 30; i++) mkt.tick(0.4);
@@ -1385,6 +1386,7 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
 // 34. Farmer zero-conjuring: must purchase seeds and grow crops through real plots before harvesting
 test('34. Farmers start with zero free crops, buy paid seeds, grow plots across days, and broke farmers conjure nothing', () => {
     const game = createFourMarketGame();
+    game.state.simConfig = { cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0, seedDropProb0: 0, seedDropProb1: 1, seedDropProb2: 0 };
     // Ensure fresh farmers have zero pre-granted crop inventory and real plots backed by paid seeds
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
@@ -1521,6 +1523,202 @@ test('35. Market makers and traders ignore markPrice and arbitrage cheapest spot
     const longQty = (mm2.futPositions.wheat && mm2.futPositions.wheat.side === 'long' ? mm2.futPositions.wheat.qty : 0)
         + fBook.bids.filter(o => o.ownerId === mm2.agentId).reduce((s, o) => s + o.remaining, 0);
     assert.ok(longQty >= soldQty, `MM must open futures LONG >= sold spot qty (${longQty} vs ${soldQty})`);
+});
+
+// 36. ¥500 capital baseline, harvest seed drops (0-2), configurable crop death, admin agent edits & persistence round-trip
+test('36. All 240 agents start at ¥500, harvest drops 0-2 seeds, crop death works, admin canPlant toggle & export/import round-trip', () => {
+    const game = createFourMarketGame();
+    game.state.simConfig = {
+        seedDropProb0: 0, seedDropProb1: 0, seedDropProb2: 1,
+        cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0
+    };
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    assert.strictEqual(mkt.agents.length, 240);
+    mkt.agents.forEach(a => {
+        assert.strictEqual(a.initialCapital, 500, `${a.name} initialCapital must be ¥500`);
+        assert.strictEqual(a.isMarketMaker, false, `${a.name} must not be infinite MM`);
+    });
+    mkt.activeFarmers.forEach(f => {
+        assert.ok(f.seedPurchases > 0, `${f.name} must purchase real seeds`);
+    });
+
+    // Harvest mature plot with seedDropProb2 = 1 -> drops exactly 2 seed_wheat
+    const farmer = mkt.activeFarmers[0];
+    farmer.inventory = {};
+    farmer.frozenInventory = {};
+    farmer.plots = [{
+        id: 0, soilWater: 85, soilFertility: 90, weeds: 0, pests: 0,
+        crop: { cropId: 'wheat', growth: 100, stage: 'mature', careScore: 90, plantedDay: 1, harvestWaitDays: 0 }
+    }];
+    farmer.farmPlots = 1;
+    farmer.seedsHarvested = 0;
+    mkt.onDailyReset();
+    assert.strictEqual(farmer.seedsHarvested, 2, 'Mature harvest with seedDropProb2=1 must yield 2 seeds');
+    const replantedWheat = farmer.plots[0].crop && farmer.plots[0].crop.cropId === 'wheat' ? 1 : 0;
+    assert.strictEqual((farmer.inventory.seed_wheat || 0) + replantedWheat, 2, 'Dropped seeds must be deposited (and may auto-replant onto empty plot)');
+
+    // Crop death probability 1.0 kills planted crop on daily reset (0 seeds/cash so farmer cannot replant same day)
+    game.state.simConfig = {
+        seedDropProb0: 1, seedDropProb1: 0, seedDropProb2: 0,
+        cropDeathBaseProb: 1, cropDeathStressBonus: 0, cropDeathMaxProb: 1
+    };
+    farmer.inventory = {};
+    farmer.frozenInventory = {};
+    farmer.cash = 100;
+    farmer.canPlant = false;
+    farmer.plots = [{
+        id: 0, soilWater: 85, soilFertility: 90, weeds: 0, pests: 0,
+        crop: { cropId: 'wheat', growth: 35, stage: 'sprout', careScore: 80, plantedDay: 1, harvestWaitDays: 0 }
+    }];
+    farmer.cropsDied = 0;
+    mkt.onDailyReset();
+    farmer.canPlant = true;
+    assert.strictEqual(farmer.cropsDied, 1, '100% crop death probability must increment cropsDied');
+    assert.strictEqual(farmer.plots[0].crop, null, '100% crop death probability must clear plot crop');
+
+    // Admin updateAgentAdmin enables planting on a market_maker; disabling blocks planting
+    game.state.simConfig = {
+        seedDropProb0: 0, seedDropProb1: 1, seedDropProb2: 0,
+        cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0
+    };
+    const mm = mkt.activeMarketMakers[0];
+    const upd = mkt.updateAgentAdmin(mm.agentId, {
+        cash: 1234,
+        canPlant: true,
+        farmPlots: 12,
+        inventorySet: { seed_wheat: 5, wheat: 40 }
+    });
+    assert.strictEqual(upd.ok, true);
+    assert.strictEqual(mm.cash, 1234);
+    assert.strictEqual(mm.canPlant, true);
+    assert.strictEqual(mm.farmPlots, 12);
+    assert.strictEqual(mm.inventory.seed_wheat, 5);
+    assert.strictEqual(mm.inventory.wheat, 40);
+
+    mkt._farmerPlantAndCare(mm, '春', false);
+    const plantedWhenEnabled = mm.plots.filter(pl => !!pl.crop).length;
+    assert.ok(plantedWhenEnabled > 0, 'Market maker with canPlant=true must be able to plant real seeds');
+
+    // Clear plots, grant seeds, disable canPlant -> must NOT plant
+    mkt.updateAgentAdmin(mm.agentId, { canPlant: false, clearPlots: true, inventorySet: { seed_wheat: 5, wheat: 40 } });
+    mm.cash = 0;
+    mkt._farmerPlantAndCare(mm, '春', false);
+    assert.strictEqual(mm.plots.filter(pl => !!pl.crop).length, 0, 'canPlant=false must prevent planting');
+
+    // Re-enable for export/import round-trip check
+    mkt.updateAgentAdmin(mm.agentId, { canPlant: true });
+    mm.seedsHarvested = 7;
+    mm.cropsDied = 3;
+    const exported = mkt.exportAgentsState();
+    const game2 = createFourMarketGame();
+    const mkt2 = new MultiAgentMarket(game2);
+    mkt2.bootstrap();
+    mkt2.importAgentsState(exported);
+    const restored = mkt2.agentMap.get(mm.agentId);
+    assert.strictEqual(restored.cash, 0);
+    assert.strictEqual(restored.canPlant, true);
+    assert.strictEqual(restored.farmPlots, 12);
+    assert.strictEqual(restored.inventory.wheat, 40);
+    assert.strictEqual(restored.inventory.seed_wheat, 5);
+    assert.strictEqual(restored.seedsHarvested, 7);
+    assert.strictEqual(restored.cropsDied, 3);
+});
+
+// 37. Fixed 30-day unified futures delivery cycle with T-3/T-2/T-1 forced reduction and T-0 partial physical delivery + 5% fee
+test('37. Unified 30-day delivery locks custom days, reduces excess at T-3/T-2/T-1, and executes partial delivery + excess liquidation at T-0', () => {
+    assert.strictEqual(getNextUnifiedDeliveryDay(1), 30);
+    assert.strictEqual(getNextUnifiedDeliveryDay(29), 30);
+    assert.strictEqual(getNextUnifiedDeliveryDay(30), 60);
+
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const fBook = mkt.futBooks.wheat;
+    mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
+    fBook.bids = [];
+    fBook.asks = [];
+    fBook.pendingMarketOrders = [];
+    fBook.lastTradePrice = 10.00;
+    Object.keys(mkt.spotBooks).forEach(k => { if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 10.00; });
+
+    const makerLong = mkt.activeFunds[0];
+    const makerShort = mkt.activeFunds[1];
+    makerLong.cash = 500000;
+    makerShort.cash = 500000;
+    makerShort.inventory.wheat = 2000;
+    makerShort.frozenInventory.wheat = 0;
+    mkt._submitAgentFutOrder(makerLong, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 600, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+    mkt._submitAgentFutOrder(makerShort, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 600, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+    // Custom deliveryDays: 7 must be ignored -> locked to unified D30
+    game.state.time.totalDaysPassed = 1;
+    const testShort = mkt.activeRetail[0];
+    const testLong = mkt.activeRetail[1];
+    testShort.cash = 5000;
+    testLong.cash = 5000;
+    mkt._submitAgentFutOrder(testShort, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 100, positionAction: 'open', marginRate: 0.20, deliveryDays: 7, isFullBudget: true });
+    mkt._submitAgentFutOrder(testLong, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 100, positionAction: 'open', marginRate: 0.20, deliveryDays: 7, isFullBudget: true });
+    assert.strictEqual(testShort.futPositions.wheat.deliveryDay, 30, 'Short deliveryDay must lock to 30');
+    assert.strictEqual(testLong.futPositions.wheat.deliveryDay, 30, 'Long deliveryDay must lock to 30');
+
+    // Limit deliverable capacity to 20kg each (excess 80kg)
+    testShort.inventory.wheat = 20;
+    testShort.frozenInventory.wheat = 0;
+    testLong.inventory.wheat = 0;
+    testLong.frozenInventory.wheat = 0;
+    testLong.cash = 160; // margin=200/100=¥2/kg -> tail=¥8/kg -> floor(160/8)=20kg
+
+    // T-3 (D27): reduce ceil(80 * 0.35) = 28 -> 72kg
+    game.state.time.totalDaysPassed = 27;
+    const r3 = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(r3.preDeliveryReduceCount, 2);
+    assert.strictEqual(testShort.futPositions.wheat.qty, 72);
+    assert.strictEqual(testLong.futPositions.wheat.qty, 72);
+
+    // T-2 (D28): keep long deliverable at 20kg (reset cash to 160) -> reduce ceil(52 * 0.50) = 26 -> 46kg
+    testLong.cash = 160;
+    game.state.time.totalDaysPassed = 28;
+    const r2 = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(r2.preDeliveryReduceCount, 2);
+    assert.strictEqual(testShort.futPositions.wheat.qty, 46);
+    assert.strictEqual(testLong.futPositions.wheat.qty, 46);
+
+    // T-1 (D29): keep long deliverable at 20kg -> reduce ceil(26 * 0.75) = 20 -> 26kg
+    testLong.cash = 160;
+    game.state.time.totalDaysPassed = 29;
+    const r1 = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(r1.preDeliveryReduceCount, 2);
+    assert.strictEqual(testShort.futPositions.wheat.qty, 26);
+    assert.strictEqual(testLong.futPositions.wheat.qty, 26);
+
+    // T-0 (D30): cap each at 10kg deliverable (out of 26kg), leaving 16kg excess force-liquidated at 5% fee
+    testShort.inventory.wheat = 10;
+    testLong.cash = 80;
+    testLong.futPositions.wheat.margin = 52; // 26 * 2 -> tail = ¥8/kg -> 10kg deliverable
+    testShort.futPositions.wheat.margin = 52;
+    const ins0 = game.state.futures.insuranceFund;
+    const sDeliv0 = testShort.deliveryCount;
+    const lDeliv0 = testLong.deliveryCount;
+    const sDef0 = testShort.defaultCount;
+    const lDef0 = testLong.defaultCount;
+
+    game.state.time.totalDaysPassed = 30;
+    const r0 = mkt.processAgentFuturesDelivery();
+    assert.strictEqual(r0.deliveredQty, 1220, 'T-0 must physically deliver makers (600+600kg) + testShort/testLong (10+10kg) = 1220kg');
+    assert.strictEqual(r0.defaultCount, 2, 'T-0 must force-liquidate excess on both accounts');
+    assert.strictEqual(testShort.deliveryCount, sDeliv0 + 1);
+    assert.strictEqual(testLong.deliveryCount, lDeliv0 + 1);
+    assert.strictEqual(testShort.defaultCount, sDef0 + 1);
+    assert.strictEqual(testLong.defaultCount, lDef0 + 1);
+    assert.strictEqual(testShort.inventory.wheat || 0, 0, 'Short must deliver all 10kg physical wheat');
+    assert.strictEqual(testLong.inventory.wheat, 10, 'Long must receive 10kg physical wheat');
+    assert.strictEqual(testShort.futPositions.wheat, undefined);
+    assert.strictEqual(testLong.futPositions.wheat, undefined);
+    // 5% fee on 16kg @ ¥10.00 = ¥8 each -> ¥16 total into insuranceFund
+    assert.strictEqual(game.state.futures.insuranceFund, ins0 + 16);
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);
