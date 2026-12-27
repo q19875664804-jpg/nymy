@@ -15,6 +15,14 @@ interface HotbarSlot {
   icon: string;
 }
 
+interface AuthUser {
+  username: string;
+  farmId: string;
+  createdAt?: number;
+  expiresAt?: number;
+  remember?: boolean;
+}
+
 class GameApp {
   private state: Record<string, any> | null = null;
   private workers: WorkerRuntimeState[] = [];
@@ -40,11 +48,16 @@ class GameApp {
   private connStatus = 'connecting';
   private lastTelemetry: SyncTelemetry | null = null;
   private portraitDismissed = false;
+  private authOpen = true;
+  private authMode: 'login' | 'register' = 'login';
+  private authUser: AuthUser | null = null;
+  private worldDirtyWhilePaused = false;
+  private assetsInitialized = false;
 
   constructor() {
     this.device = new DeviceManager();
     const canvas = document.getElementById('game-3d-canvas') as HTMLCanvasElement;
-    this.world = new FarmWorld3D(canvas);
+    this.world = new FarmWorld3D(canvas, true); // Pause 3D immediately until auth succeeds
     this.world.setMobileMode(this.device.isMobile());
     this.world.controller.onMoveStep = sprint => soundEngine.playFootstep(sprint);
     this.world.onTargetChange = t => this._updateReticlePrompt(t);
@@ -64,7 +77,12 @@ class GameApp {
         if (sub?.futBook) this.ui.futBook = sub.futBook;
         if (sub?.futKlines) this.ui.mergeFutKlines(sub.futKlines, sub.futKlinesFull);
         if (sub?.spotArb) this.ui.spotArb = sub.spotArb;
-        this.world.syncState(this.state, this.workers);
+        if (this.world.isPaused()) {
+          this.worldDirtyWhilePaused = true;
+        } else {
+          this.world.syncState(this.state, this.workers);
+          this.worldDirtyWhilePaused = false;
+        }
         this._renderHud();
         this._renderHotbar();
         this._updateTouchActionButton();
@@ -79,14 +97,16 @@ class GameApp {
         }
         if (plotPatches?.length) {
           for (const p of plotPatches) this.state.plots[p.id] = p;
-          this.world.patchPlots(plotPatches);
+          if (this.world.isPaused()) this.worldDirtyWhilePaused = true;
+          else this.world.patchPlots(plotPatches);
         }
         if (workerPatches?.length) {
           for (const w of workerPatches) {
             const idx = this.workers.findIndex(x => x.key === w.key);
             if (idx >= 0) this.workers[idx] = w; else this.workers.push(w);
           }
-          this.world.syncWorkers(this.workers);
+          if (this.world.isPaused()) this.worldDirtyWhilePaused = true;
+          else this.world.syncWorkers(this.workers);
         }
         if (ticker) {
           this.ui.regionEvent = ticker.regionEvent;
@@ -105,7 +125,11 @@ class GameApp {
         if (eco) this.ui.ecoSummary = eco;
         if (notices?.length) notices.forEach(n => this._showToast(n));
 
-        this.world.syncState(this.state);
+        if (this.world.isPaused()) {
+          this.worldDirtyWhilePaused = true;
+        } else {
+          this.world.syncState(this.state);
+        }
         this._renderHud();
         this._renderHotbar();
         this._updateTouchActionButton();
@@ -135,13 +159,18 @@ class GameApp {
         this._selectSlot(slotIdx);
       },
       onOpenChange: open => {
-        this.world.controller.enabled = !open;
         if (open) this.world.controller.unlock();
         this.world.controller.resetInputs();
         this.touch.reset();
-        document.getElementById('mobile-controls')?.classList.toggle('hidden', open);
+        document.getElementById('mobile-controls')?.classList.toggle('hidden', open || this.authOpen);
         document.getElementById('mobile-more-popover')?.classList.add('hidden');
-      }
+        this._syncRenderPauseState();
+      },
+      onModalChange: () => {
+        this._syncRenderPauseState();
+      },
+      getAuthUser: () => this.authUser,
+      onLogout: () => this._handleLogout()
     });
 
     this.touch = new TouchControls({
@@ -169,14 +198,162 @@ class GameApp {
     });
 
     this.device.onChange(() => this._onDeviceLayoutChange());
+    document.addEventListener('visibilitychange', () => this._syncRenderPauseState());
+
+    (window as any).__nymyRenderStats = () => this.world.getRenderStats();
 
     this._bindGlobalControls();
+    this._bindAuthControls();
     this._onDeviceLayoutChange();
     this._renderHotbar();
-    this.world.initAssets().then(() => {
-      this._selectSlot(1); // Start holding gleaming galvanized watering can GLB!
+    this._syncRenderPauseState();
+    this._bootstrapAuth();
+  }
+
+  private _syncRenderPauseState(): void {
+    const fullScreenUi = this.authOpen || this.ui.isOpen;
+    const anyPause = fullScreenUi || this.ui.isModalOpen() || document.hidden;
+    const wasPaused = this.world.isPaused();
+    this.world.controller.enabled = !anyPause;
+    this.world.setPaused(anyPause, fullScreenUi);
+    if (wasPaused && !anyPause && this.worldDirtyWhilePaused && this.state) {
+      this.worldDirtyWhilePaused = false;
+      this.world.syncState(this.state, this.workers);
+    }
+    document.getElementById('mobile-controls')?.classList.toggle('hidden', fullScreenUi);
+  }
+
+  private _setAuthError(msg: string | null): void {
+    const el = document.getElementById('auth-error');
+    if (!el) return;
+    if (!msg) {
+      el.textContent = '';
+      el.classList.add('hidden');
+    } else {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+  }
+
+  private _setAuthMode(mode: 'login' | 'register'): void {
+    this.authMode = mode;
+    document.getElementById('auth-tab-login')?.classList.toggle('active', mode === 'login');
+    document.getElementById('auth-tab-register')?.classList.toggle('active', mode === 'register');
+    document.getElementById('auth-confirm-wrap')?.classList.toggle('hidden', mode !== 'register');
+    const pwInput = document.getElementById('auth-password') as HTMLInputElement | null;
+    if (pwInput) pwInput.autocomplete = mode === 'register' ? 'new-password' : 'current-password';
+    const submitBtn = document.getElementById('btn-auth-submit');
+    if (submitBtn) submitBtn.textContent = mode === 'register' ? '注册并进入农场' : '登录并进入农场';
+    this._setAuthError(null);
+  }
+
+  private _showAuthForm(): void {
+    this.authOpen = true;
+    document.getElementById('auth-overlay')?.classList.remove('hidden');
+    document.getElementById('auth-checking')?.classList.add('hidden');
+    document.getElementById('auth-form-wrap')?.classList.remove('hidden');
+    this._syncRenderPauseState();
+  }
+
+  private _enterAuthenticated(user: AuthUser, token: string | null): void {
+    this.authUser = user;
+    this.authOpen = false;
+    document.getElementById('auth-overlay')?.classList.add('hidden');
+    this._setAuthError(null);
+    this.net.setAccountFarm(user.farmId, token);
+    if (!this.assetsInitialized) {
+      this.assetsInitialized = true;
+      this.world.initAssets().then(() => {
+        this._selectSlot(1);
+      });
+    }
+    this._syncRenderPauseState();
+    this._showToast({ msg: `欢迎回来，${user.username}`, type: 'success' });
+  }
+
+  private _bindAuthControls(): void {
+    document.getElementById('auth-tab-login')?.addEventListener('click', () => this._setAuthMode('login'));
+    document.getElementById('auth-tab-register')?.addEventListener('click', () => this._setAuthMode('register'));
+    document.getElementById('auth-form')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const username = (document.getElementById('auth-username') as HTMLInputElement).value.trim();
+      const password = (document.getElementById('auth-password') as HTMLInputElement).value;
+      const confirmPw = (document.getElementById('auth-password-confirm') as HTMLInputElement).value;
+      const remember = (document.getElementById('auth-remember') as HTMLInputElement).checked;
+      if (this.authMode === 'register' && password !== confirmPw) {
+        this._setAuthError('两次输入的密码不一致');
+        return;
+      }
+      const btn = document.getElementById('btn-auth-submit') as HTMLButtonElement;
+      btn.disabled = true;
+      this._setAuthError(null);
+      try {
+        const endpoint = this.authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, remember })
+        });
+        const rawText = await res.text();
+        let data: any = null;
+        try { data = JSON.parse(rawText); } catch {}
+        if (!res.ok || !data?.ok || !data?.user) {
+          this._setAuthError(data?.error || `请求失败 (HTTP ${res.status})`);
+          return;
+        }
+        this._enterAuthenticated(
+          { ...data.user, expiresAt: data.expiresAt, remember: data.remember },
+          data.token || null
+        );
+      } catch {
+        this._setAuthError('网络连接异常，请稍后重试');
+      } finally {
+        btn.disabled = false;
+      }
     });
-    this.net.connect();
+  }
+
+  private async _bootstrapAuth(): Promise<void> {
+    try {
+      const savedToken = localStorage.getItem('nymy_auth_token');
+      const headers: Record<string, string> = {};
+      if (savedToken) headers.Authorization = `Bearer ${savedToken}`;
+      const res = await fetch('/api/auth/me', { credentials: 'same-origin', headers });
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        if (data?.authenticated && data?.user?.farmId) {
+          this._enterAuthenticated(
+            { ...data.user, expiresAt: data.expiresAt, remember: data.remember },
+            savedToken || null
+          );
+          return;
+        }
+      }
+      try { localStorage.removeItem('nymy_auth_token'); } catch {}
+    } catch {
+      // Fall back to showing login form cleanly
+    }
+    this._setAuthMode('login');
+    this._showAuthForm();
+  }
+
+  private async _handleLogout(): Promise<void> {
+    try {
+      const headers: Record<string, string> = {};
+      if (this.net.authToken) headers.Authorization = `Bearer ${this.net.authToken}`;
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers });
+    } catch {}
+    this.net.clearAuthToken();
+    this.authUser = null;
+    this.state = null;
+    this.workers = [];
+    this.ui.close();
+    this.ui.closeModal();
+    (document.getElementById('auth-password') as HTMLInputElement).value = '';
+    (document.getElementById('auth-password-confirm') as HTMLInputElement).value = '';
+    this._setAuthMode('login');
+    this._showAuthForm();
   }
 
   private _toggleOverview(): void {
@@ -376,7 +553,7 @@ class GameApp {
     canvas.addEventListener('pointerup', e => {
       if (e.pointerId !== tapPointerId) return;
       tapPointerId = null;
-      if (this.ui.isOpen) return;
+      if (this.authOpen || this.ui.isOpen || this.ui.isModalOpen()) return;
       const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
       const tapThreshold = e.pointerType === 'touch' ? 10 : 6;
       if (this.world.controller.isLocked) {
@@ -393,15 +570,18 @@ class GameApp {
     canvas.addEventListener('contextmenu', e => e.preventDefault());
 
     window.addEventListener('wheel', e => {
-      if (this.ui.isOpen) return;
+      if (this.authOpen || this.ui.isOpen || this.ui.isModalOpen()) return;
       this._selectSlot(this.selectedSlot + (e.deltaY > 0 ? 1 : -1));
     }, { passive: true });
 
     window.addEventListener('keydown', e => {
+      if (this.authOpen) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
       if (e.code === 'Tab') {
         e.preventDefault();
         if (this.ui.isOpen) this.ui.close(); else this.ui.open();
+      } else if (e.code === 'Escape' && this.ui.isModalOpen()) {
+        this.ui.closeModal();
       } else if (e.code === 'Escape' && this.ui.isOpen) {
         this.ui.close();
       } else if (e.code === 'KeyM' && !this.ui.isOpen) {

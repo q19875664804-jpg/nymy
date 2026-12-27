@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import esbuild from 'esbuild';
 
-// Bundle AuthoritativeGameCore cleanly so local server runs the EXACT same cloud engine
+// Bundle AuthoritativeGameCore & auth helpers so local server runs the EXACT same cloud engine
 await esbuild.build({
   entryPoints: ['src/shared/game-core.ts'],
   bundle: true,
@@ -12,10 +12,67 @@ await esbuild.build({
   platform: 'node',
   outfile: '/tmp/nymy-local-core.mjs'
 });
+await esbuild.build({
+  entryPoints: ['src/shared/auth-utils.ts'],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  outfile: '/tmp/nymy-local-auth-utils.mjs'
+});
 const { AuthoritativeGameCore } = await import('/tmp/nymy-local-core.mjs');
+const {
+  PBKDF2_ITERATIONS,
+  buildSessionCookie,
+  deriveUserFarmId,
+  extractSessionToken,
+  generateRandomHex,
+  hashPassword,
+  normalizeUsername,
+  resolveSessionTtlMs,
+  sha256Hex,
+  validatePassword,
+  verifyPassword
+} = await import('/tmp/nymy-local-auth-utils.mjs');
 
 const DIST = path.resolve('dist');
 const PORT = Number(process.env.PORT || 8787);
+const LOCAL_AUTH_FILE = process.env.NYMY_AUTH_FILE || '/tmp/nymy-local-auth.json';
+
+function loadAuthStore() {
+  try {
+    if (fs.existsSync(LOCAL_AUTH_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LOCAL_AUTH_FILE, 'utf8'));
+      return {
+        users: parsed?.users && typeof parsed.users === 'object' ? parsed.users : {},
+        sessions: parsed?.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
+      };
+    }
+  } catch {}
+  return { users: {}, sessions: {} };
+}
+const authStore = loadAuthStore();
+function saveAuthStore() {
+  try {
+    fs.writeFileSync(LOCAL_AUTH_FILE, JSON.stringify(authStore, null, 2));
+  } catch {}
+}
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders
+  });
+  res.end(JSON.stringify(data));
+}
+function readJsonBody(req) {
+  return new Promise(resolve => {
+    let raw = '';
+    req.on('data', c => (raw += c));
+    req.on('end', () => {
+      try { resolve(JSON.parse(raw || '{}')); } catch { resolve({}); }
+    });
+  });
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -98,6 +155,127 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true, mode: 'local-preview', models: 132 }));
     return;
   }
+
+  // Local mirror of /api/auth/* (matches FarmRoomDO __auth_registry__)
+  if (url.pathname.startsWith('/api/auth/')) {
+    const now = Date.now();
+    const isSecure = req.headers['x-forwarded-proto'] === 'https' || url.protocol === 'https:';
+    // Lazy expiry purge
+    let purged = false;
+    for (const [k, s] of Object.entries(authStore.sessions)) {
+      if (!s || s.expiresAt <= now) { delete authStore.sessions[k]; purged = true; }
+    }
+    if (purged) saveAuthStore();
+
+    if (url.pathname === '/api/auth/register' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const uRes = normalizeUsername(body.username);
+      if (!uRes.ok) return sendJson(res, 400, { ok: false, error: uRes.error });
+      const pRes = validatePassword(body.password);
+      if (!pRes.ok) return sendJson(res, 400, { ok: false, error: pRes.error });
+      if (authStore.users[uRes.usernameLower]) {
+        return sendJson(res, 409, { ok: false, error: '该用户名已被注册，请直接登录' });
+      }
+      const salt = generateRandomHex(16);
+      const passwordHash = await hashPassword(pRes.password, salt, PBKDF2_ITERATIONS);
+      const farmId = await deriveUserFarmId(uRes.usernameLower);
+      const remember = body.remember !== false;
+      const ttlMs = resolveSessionTtlMs(remember);
+      const expiresAt = now + ttlMs;
+      const user = {
+        username: uRes.username,
+        usernameLower: uRes.usernameLower,
+        salt,
+        passwordHash,
+        iterations: PBKDF2_ITERATIONS,
+        farmId,
+        createdAt: now
+      };
+      authStore.users[uRes.usernameLower] = user;
+      const token = generateRandomHex(32);
+      const tokenHash = await sha256Hex(token);
+      authStore.sessions[tokenHash] = { usernameLower: uRes.usernameLower, remember, createdAt: now, lastSeenAt: now, expiresAt };
+      saveAuthStore();
+      return sendJson(
+        res,
+        200,
+        { ok: true, user: { username: user.username, farmId: user.farmId, createdAt: user.createdAt }, token, expiresAt, remember },
+        { 'Set-Cookie': buildSessionCookie(token, ttlMs / 1000, isSecure) }
+      );
+    }
+
+    if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const uRes = normalizeUsername(body.username);
+      if (!uRes.ok) return sendJson(res, 400, { ok: false, error: uRes.error });
+      const pRes = validatePassword(body.password);
+      if (!pRes.ok) return sendJson(res, 400, { ok: false, error: pRes.error });
+      const user = authStore.users[uRes.usernameLower];
+      if (!user) return sendJson(res, 401, { ok: false, error: '用户名或密码错误' });
+      const valid = await verifyPassword(pRes.password, user.salt, user.passwordHash, user.iterations || PBKDF2_ITERATIONS);
+      if (!valid) return sendJson(res, 401, { ok: false, error: '用户名或密码错误' });
+      const remember = body.remember !== false;
+      const ttlMs = resolveSessionTtlMs(remember);
+      const expiresAt = now + ttlMs;
+      const token = generateRandomHex(32);
+      const tokenHash = await sha256Hex(token);
+      authStore.sessions[tokenHash] = { usernameLower: uRes.usernameLower, remember, createdAt: now, lastSeenAt: now, expiresAt };
+      saveAuthStore();
+      return sendJson(
+        res,
+        200,
+        { ok: true, user: { username: user.username, farmId: user.farmId, createdAt: user.createdAt }, token, expiresAt, remember },
+        { 'Set-Cookie': buildSessionCookie(token, ttlMs / 1000, isSecure) }
+      );
+    }
+
+    if (url.pathname === '/api/auth/me' && req.method === 'GET') {
+      const token = extractSessionToken(req.headers.authorization || null, req.headers.cookie || null, url.searchParams.get('token'));
+      if (!token) return sendJson(res, 200, { ok: true, authenticated: false });
+      const tokenHash = await sha256Hex(token);
+      const sess = authStore.sessions[tokenHash];
+      if (!sess || sess.expiresAt <= now) {
+        if (sess) { delete authStore.sessions[tokenHash]; saveAuthStore(); }
+        return sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': buildSessionCookie('', 0, isSecure) });
+      }
+      const user = authStore.users[sess.usernameLower];
+      if (!user) {
+        delete authStore.sessions[tokenHash];
+        saveAuthStore();
+        return sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': buildSessionCookie('', 0, isSecure) });
+      }
+      const remember = !!sess.remember;
+      const ttlMs = resolveSessionTtlMs(remember);
+      const extraHeaders = {};
+      if (now - (sess.lastSeenAt || 0) >= 60_000) {
+        sess.lastSeenAt = now;
+        sess.expiresAt = now + ttlMs;
+        saveAuthStore();
+        extraHeaders['Set-Cookie'] = buildSessionCookie(token, ttlMs / 1000, isSecure);
+      }
+      return sendJson(
+        res,
+        200,
+        { ok: true, authenticated: true, user: { username: user.username, farmId: user.farmId, createdAt: user.createdAt }, expiresAt: sess.expiresAt, remember },
+        extraHeaders
+      );
+    }
+
+    if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
+      const token = extractSessionToken(req.headers.authorization || null, req.headers.cookie || null, url.searchParams.get('token'));
+      if (token) {
+        const tokenHash = await sha256Hex(token);
+        if (authStore.sessions[tokenHash]) {
+          delete authStore.sessions[tokenHash];
+          saveAuthStore();
+        }
+      }
+      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildSessionCookie('', 0, isSecure) });
+    }
+
+    return sendJson(res, 404, { ok: false, error: '未知认证接口' });
+  }
+
   const m = url.pathname.match(/^\/api\/farm\/([^/]+)\/(snapshot|action|query)$/);
   if (m) {
     const core = getFarm(m[1]);

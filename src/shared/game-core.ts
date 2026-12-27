@@ -1973,12 +1973,30 @@ export class AuthoritativeGameCore {
   // ==========================================
   // Admin Console (Password: 715202)
   // ==========================================
-  adminAction(password: string, op: string): { ok: boolean; error?: string } {
+  adminAction(password: string, op: string, payload?: Record<string, any>): { ok: boolean; error?: string; data?: any } {
     if (String(password) !== ADMIN_PASSWORD) {
       this.notify('管理密码错误', 'error', 'error');
       return { ok: false, error: '管理密码错误' };
     }
     if (op === 'unlock') return { ok: true };
+    if (op === 'set_cash') {
+      const raw = payload?.amount;
+      if (raw === '' || raw == null) {
+        this.notify('请输入有效的账户金额', 'error', 'error');
+        return { ok: false, error: '请输入有效的账户金额' };
+      }
+      const amount = Number(raw);
+      if (!Number.isFinite(amount) || amount < 0 || amount > 1e12) {
+        this.notify('账户金额需在 ¥0 ~ ¥1,000,000,000,000 之间', 'error', 'error');
+        return { ok: false, error: '账户金额需在 0 ~ 1,000,000,000,000 之间' };
+      }
+      const target = round2(amount);
+      this.state.cash = target;
+      this.markDirty('cash', 'finance');
+      this.addLog(`管理员将账户现金修改为 ¥${target.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`);
+      this.notify(`已将账户金额修改为 ¥${target.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`, 'success', 'coin');
+      return { ok: true, data: { cash: target } };
+    }
     if (op === 'cash') {
       this.state.cash += 100000;
       this.state.finance.totalRevenue += 100000;
@@ -2372,7 +2390,7 @@ export class AuthoritativeGameCore {
       case 'config_worker':
         return this.configureWorker(String(payload.workerKey), payload.assignedCrop, payload.assignedRows);
       case 'admin':
-        return this.adminAction(String(payload.password || ''), String(payload.op || ''));
+        return this.adminAction(String(payload.password || ''), String(payload.op || ''), payload);
       case 'reset_game':
         this.state = this.getInitialState();
         this.generateDailyOrders();

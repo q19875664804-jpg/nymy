@@ -92,9 +92,43 @@ export class FarmWorld3D {
   private clock = new THREE.Clock();
   private rafId = 0;
   private disposed = false;
+  private paused = false;
+  private canvasHidden = false;
+  public renderFrameCount = 0;
   private elapsed = 0;
   private ready = false;
   private _lastHitKey = '';
+
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  public getRenderStats(): { paused: boolean; frames: number; canvasHidden: boolean } {
+    return { paused: this.paused, frames: this.renderFrameCount, canvasHidden: this.canvasHidden };
+  }
+
+  public setPaused(paused: boolean, hideCanvas = false): void {
+    const shouldHide = paused && hideCanvas;
+    if (this.canvasHidden !== shouldHide) {
+      this.canvasHidden = shouldHide;
+      this.canvas.style.visibility = shouldHide ? 'hidden' : 'visible';
+    }
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (paused) {
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      this.clock.stop();
+      this.controller.unlock();
+      this.controller.resetInputs();
+    } else if (!this.disposed) {
+      this.resize();
+      this.clock.start();
+      this.start();
+    }
+  }
 
   public setMobileMode(isMobile: boolean): void {
     this.isMobileUi = isMobile;
@@ -102,8 +136,13 @@ export class FarmWorld3D {
     this._lastHitKey = '';
   }
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, startPaused = false) {
     this.canvas = canvas;
+    if (startPaused) {
+      this.paused = true;
+      this.canvasHidden = true;
+      this.canvas.style.visibility = 'hidden';
+    }
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
@@ -287,7 +326,7 @@ export class FarmWorld3D {
     await Promise.all([...bLoads, ...decoLoads]);
     this.ready = true;
     this.refreshZoneVisuals();
-    this.start();
+    if (!this.paused) this.start();
 
     // Gently warm remaining 13 crop GLB sets in small background batches
     const remainingUrls: string[] = [];
@@ -802,10 +841,13 @@ export class FarmWorld3D {
   }
 
   start(): void {
-    if (this.rafId) return;
+    if (this.rafId || this.paused || this.disposed) return;
     this.clock.start();
     const loop = () => {
-      if (this.disposed) return;
+      if (this.disposed || this.paused) {
+        this.rafId = 0;
+        return;
+      }
       this.rafId = requestAnimationFrame(loop);
       const dt = Math.min(0.05, this.clock.getDelta());
       this.elapsed += dt;
@@ -914,6 +956,7 @@ export class FarmWorld3D {
         }
       }
 
+      this.renderFrameCount++;
       this.renderer.render(this.scene, this.camera);
     };
     loop();

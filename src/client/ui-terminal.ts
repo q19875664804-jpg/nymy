@@ -38,8 +38,15 @@ export class TerminalUI {
   private isMobile: () => boolean;
   private onHotbarAssign?: (slotIdx: number, seedCropId: string) => void;
   private onOpenChange?: (open: boolean) => void;
+  private onModalChange?: (open: boolean) => void;
+  private getAuthUser?: () => { username: string; farmId: string; expiresAt?: number; remember?: boolean } | null;
+  private onLogout?: () => void;
+  private _modalOpen = false;
 
   public isOpen = false;
+  public isModalOpen(): boolean {
+    return this._modalOpen;
+  }
   public activeTab = 'tab-farm';
   public spotCategory: 'agri' | 'processed' | 'seeds' | 'tools' = 'agri';
   public spotMarketId = 'local';
@@ -95,6 +102,9 @@ export class TerminalUI {
     isMobile: () => boolean;
     onHotbarAssign?: (slotIdx: number, seedCropId: string) => void;
     onOpenChange?: (open: boolean) => void;
+    onModalChange?: (open: boolean) => void;
+    getAuthUser?: () => { username: string; farmId: string; expiresAt?: number; remember?: boolean } | null;
+    onLogout?: () => void;
   }) {
     this.net = opts.net;
     this.getState = opts.getState;
@@ -103,6 +113,9 @@ export class TerminalUI {
     this.isMobile = opts.isMobile;
     this.onHotbarAssign = opts.onHotbarAssign;
     this.onOpenChange = opts.onOpenChange;
+    this.onModalChange = opts.onModalChange;
+    this.getAuthUser = opts.getAuthUser;
+    this.onLogout = opts.onLogout;
     this.backdropEl = document.getElementById('terminal-backdrop')!;
     this.bodyEl = document.getElementById('terminal-body')!;
     this.modalRoot = document.getElementById('modal-root')!;
@@ -1066,6 +1079,10 @@ export class TerminalUI {
   // ==================== TAB 8: FINANCE, CLOUD SAVE & ADMIN ====================
   private _renderFinanceTab(st: Record<string, any>): void {
     const fin = st.finance;
+    const authUser = this.getAuthUser?.() || null;
+    const expireHint = authUser?.expiresAt
+      ? `${authUser.remember ? '免登录有效至' : '会话有效至'} ${new Date(authUser.expiresAt).toLocaleDateString('zh-CN')}`
+      : '免登录会话已激活';
     this.bodyEl.innerHTML = `
       <div class="kpi-row">
         <div class="kpi-card"><small>累计营收</small><strong class="green">${fmtMoney(fin.totalRevenue)}</strong></div>
@@ -1073,6 +1090,16 @@ export class TerminalUI {
         <div class="kpi-card"><small>净利润</small><strong class="gold">${fmtMoney(fin.totalRevenue - fin.totalExpense)}</strong></div>
         <div class="kpi-card"><small>昨日仓储费</small><strong>${fmtMoney(fin.yesterdayStorageCost)}</strong></div>
       </div>
+      ${authUser ? `
+      <div class="panel">
+        <div class="row-between">
+          <div>
+            <strong>👤 当前账号：${esc(authUser.username)}</strong>
+            <div class="card-sub">绑定云农场 <code class="gold">${esc(authUser.farmId)}</code> · ${esc(expireHint)}（访问自动续期）</div>
+          </div>
+          <button class="btn sm danger" id="btn-auth-logout" type="button">🚪 退出登录</button>
+        </div>
+      </div>` : ''}
       ${this._renderMacroFinancePanel()}
       <div class="panel">
         <div class="row-between">
@@ -1096,10 +1123,20 @@ export class TerminalUI {
               <button class="btn sm" data-adm="mature">一键催熟</button>
               <button class="btn sm danger" data-adm="spoil">灾情测试</button>
               <button class="btn sm" id="btn-admin-lock">锁定</button>
+            </div>
+            <div class="admin-cash-row">
+              <span class="muted" style="font-size:12px">自定义账户现金 (¥):</span>
+              <input id="inp-admin-cash" type="number" min="0" max="1000000000000" step="any" value="${Math.round(Number(st.cash) || 0)}" placeholder="输入目标金额" style="width:150px"/>
+              <button class="btn sm accent" id="btn-admin-set-cash" type="button">修改金额</button>
             </div>`}
       </div>
       <div class="panel"><strong>📜 最近操作日志</strong><div style="max-height:200px;overflow-y:auto;margin-top:6px;font-size:11px">${(st.logs || []).slice(0, 30).map((l: any) => `<div><span class="muted">[${esc(l.time)}]</span> ${esc(l.text)}</div>`).join('')}</div></div>
     `;
+    document.getElementById('btn-auth-logout')?.addEventListener('click', () => {
+      this.adminUnlocked = false;
+      this.adminPass = '';
+      this.onLogout?.();
+    });
     document.getElementById('btn-switch-farm')!.onclick = () => {
       try {
         this.net.switchFarm((document.getElementById('inp-farm-id') as HTMLInputElement).value);
@@ -1129,6 +1166,19 @@ export class TerminalUI {
         this.adminUnlocked = true; this.adminPass = pw; this.render();
       } catch {}
     });
+    const submitAdminCash = () => {
+      const raw = (document.getElementById('inp-admin-cash') as HTMLInputElement | null)?.value ?? '';
+      const val = Number(raw);
+      if (raw.trim() === '' || !Number.isFinite(val) || val < 0 || val > 1e12) {
+        alert('请输入 0 ~ 1,000,000,000,000 之间的有效金额');
+        return;
+      }
+      this.net.action('admin', { password: this.adminPass, op: 'set_cash', amount: val }).catch(() => {});
+    };
+    document.getElementById('btn-admin-set-cash')?.addEventListener('click', submitAdminCash);
+    document.getElementById('inp-admin-cash')?.addEventListener('keydown', e => {
+      if ((e as KeyboardEvent).key === 'Enter') submitAdminCash();
+    });
     document.getElementById('btn-admin-lock')?.addEventListener('click', () => { this.adminUnlocked = false; this.adminPass = ''; this.render(); });
     this.bodyEl.querySelectorAll<HTMLElement>('[data-adm]').forEach(b => b.onclick = () => this.net.action('admin', { password: this.adminPass, op: b.dataset.adm }).catch(() => {}));
   }
@@ -1138,12 +1188,20 @@ export class TerminalUI {
     this.modalRoot.classList.add('hidden');
     this.modalRoot.innerHTML = '';
     this.modelInspector.dispose();
+    if (this._modalOpen) {
+      this._modalOpen = false;
+      this.onModalChange?.(false);
+    }
   }
 
   private _showModal(html: string, narrow = false, extraClass = ''): void {
     this.modalRoot.innerHTML = `<div class="modal-box ${narrow ? 'narrow' : ''} ${extraClass}">${html}</div>`;
     this.modalRoot.classList.remove('hidden');
     this.modalRoot.querySelector('[data-close-modal]')?.addEventListener('click', () => this.closeModal());
+    if (!this._modalOpen) {
+      this._modalOpen = true;
+      this.onModalChange?.(true);
+    }
   }
 
   openModelInspector(itemId: string): void {

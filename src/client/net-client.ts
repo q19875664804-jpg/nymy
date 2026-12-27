@@ -35,6 +35,7 @@ export interface NetHandlers {
 
 export class CloudNetClient {
   farmId: string;
+  authToken: string | null = null;
   private ws: WebSocket | null = null;
   private lastRev = 0;
   private pending = new Map<string, { resolve: (v: any) => void; reject: (e: any) => void; timer: any }>();
@@ -62,6 +63,11 @@ export class CloudNetClient {
   constructor(handlers: NetHandlers) {
     this.handlers = handlers;
     this.farmId = this._resolveFarmId();
+    try {
+      this.authToken = localStorage.getItem('nymy_auth_token');
+    } catch {
+      this.authToken = null;
+    }
   }
 
   private _resolveFarmId(): string {
@@ -82,6 +88,31 @@ export class CloudNetClient {
     }
   }
 
+  setAccountFarm(farmId: string, token: string | null): void {
+    const cleaned = farmId.trim();
+    if (!/^[a-zA-Z0-9_-]{3,48}$/.test(cleaned)) throw new Error('Farm ID 格式无效');
+    this.farmId = cleaned;
+    if (token !== undefined) {
+      this.authToken = token;
+      try {
+        if (token) localStorage.setItem('nymy_auth_token', token);
+        else localStorage.removeItem('nymy_auth_token');
+      } catch {}
+    }
+    this.lastRev = 0;
+    try { localStorage.setItem('nymy_cloud_farm_id', cleaned); } catch {}
+    this.disconnect();
+    this.closedByUser = false;
+    this.connect();
+  }
+
+  clearAuthToken(): void {
+    this.authToken = null;
+    try { localStorage.removeItem('nymy_auth_token'); } catch {}
+    this.lastRev = 0;
+    this.disconnect();
+  }
+
   switchFarm(newFarmId: string): void {
     const cleaned = newFarmId.trim();
     if (!/^[a-zA-Z0-9_-]{3,48}$/.test(cleaned)) throw new Error('Farm ID 格式需为 3~48 位字母/数字/下划线/短横线');
@@ -94,9 +125,11 @@ export class CloudNetClient {
   }
 
   connect(): void {
+    this.closedByUser = false;
     this.handlers.onConnectionChange(this.lastRev > 0 ? 'reconnecting' : 'connecting');
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws?farmId=${encodeURIComponent(this.farmId)}`;
+    const tokenPart = this.authToken ? `&token=${encodeURIComponent(this.authToken)}` : '';
+    const wsUrl = `${proto}//${window.location.host}/ws?farmId=${encodeURIComponent(this.farmId)}${tokenPart}`;
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;

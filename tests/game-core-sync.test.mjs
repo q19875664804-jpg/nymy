@@ -146,6 +146,7 @@ test('8. Covered futures shorting enforces warehouse stock, reserves/releases, a
   assert.strictEqual(core.getWarehouseItemCount('wheat', true), 100, 'Closing short must release locked wheat');
 
   // Re-open short and advance to delivery day -> physical delivery consumes reserved wheat cleanly
+  core.multiAgentMarket.ensureFutBookDepth('wheat');
   const short2 = core.submitFuturesOrder({ productId: 'wheat', side: 'sell', type: 'MARKET', qty: 100, positionAction: 'open', marginRate: 0.1, deliveryDays: 7 });
   assert.ok(short2.ok);
   const pos = core.state.futures.positions[0];
@@ -201,6 +202,29 @@ test('10. K-line sync returns >=60 daily bars on full subscribe, <=4 bars on del
 
   const q = core.executeQuery('kline_history', { isFutures: true, productId: 'wheat', interval: 'day' });
   assert.ok(q.ok && q.data.full && q.data.klines.length >= 60);
+});
+
+test('11. Admin set_cash sets exact cash (including 0) and rejects invalid amounts or wrong password', () => {
+  const core = new AuthoritativeGameCore();
+  assert.strictEqual(core.adminAction('wrongpw', 'set_cash', { amount: 888888 }).ok, false);
+  assert.strictEqual(core.state.cash, 5000);
+  assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: -10 }).ok, false);
+  assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: Number.NaN }).ok, false);
+  assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: 1e13 }).ok, false);
+  assert.strictEqual(core.adminAction('715202', 'set_cash', { amount: '' }).ok, false);
+  assert.strictEqual(core.state.cash, 5000);
+
+  const okSet = core.executeAction('admin', { password: '715202', op: 'set_cash', amount: 888888 });
+  assert.strictEqual(okSet.ok, true);
+  assert.strictEqual(core.state.cash, 888888);
+
+  const okDec = core.adminAction('715202', 'set_cash', { amount: 123.456 });
+  assert.strictEqual(okDec.ok, true);
+  assert.strictEqual(core.state.cash, 123.46);
+
+  const okZero = core.adminAction('715202', 'set_cash', { amount: 0 });
+  assert.strictEqual(okZero.ok, true);
+  assert.strictEqual(core.state.cash, 0);
 });
 
 console.log(`\nALL ${passed} CLOUD CORE & DELTA-SYNC TESTS PASSED!`);

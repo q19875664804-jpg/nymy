@@ -382,8 +382,15 @@ export class KlineChartRenderer {
     const py = (p: number) => padT + ((maxP - p) / Math.max(0.01, maxP - minP)) * priceH;
     const yp = (y: number) => maxP - ((y - padT) / Math.max(1, priceH)) * (maxP - minP);
 
-    const step = plotW / Math.max(1, Math.max(n, this.visibleCount > total ? total : n));
-    const bodyW = Math.max(1.8, Math.min(13, step * 0.68));
+    const visSlots = Math.max(1, Math.max(n, this.visibleCount > total ? total : n));
+    const step = plotW / visSlots;
+    const barLeft = (i: number) => Math.round(padL + i * step);
+    const barRight = (i: number) => Math.round(padL + (i + 1) * step);
+    const barCenterX = (i: number) => {
+      const xl = barLeft(i);
+      const bw = Math.max(1, barRight(i) - xl);
+      return Math.floor(xl + bw * 0.5) + 0.5;
+    };
 
     // Horizontal dashed price gridlines & right Y-axis labels
     ctx.strokeStyle = 'rgba(130, 195, 165, 0.11)';
@@ -419,7 +426,7 @@ export class KlineChartRenderer {
     ctx.font = '9.5px ui-monospace, monospace';
     for (let t = 0; t < tickCount; t++) {
       const idx = Math.round((t / (tickCount - 1)) * (n - 1));
-      const cx = padL + idx * step + step * 0.5;
+      const cx = barCenterX(idx);
       ctx.strokeStyle = 'rgba(130, 195, 165, 0.08)';
       ctx.beginPath();
       ctx.moveTo(cx, padT);
@@ -434,15 +441,18 @@ export class KlineChartRenderer {
     ctx.rect(padL, padT, plotW, plotH);
     ctx.clip();
 
-    // Candles & Volume bars
+    // Candles & Volume bars (seamless edge-to-edge touching [xLeft, xRight) with zero gap)
     for (let i = 0; i < n; i++) {
       const b = view[i];
-      const cx = padL + i * step + step * 0.5;
+      const xLeft = barLeft(i);
+      const xRight = barRight(i);
+      const barW = Math.max(1, xRight - xLeft);
+      const cx = Math.floor(xLeft + barW * 0.5) + 0.5;
       const isUp = b.close >= b.open;
       const color = isUp ? '#f06568' : '#4ec985';
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
-      ctx.lineWidth = step > 3 ? 1.1 : 0.9;
+      ctx.lineWidth = 1;
 
       ctx.beginPath();
       ctx.moveTo(cx, py(b.high));
@@ -451,11 +461,18 @@ export class KlineChartRenderer {
 
       const y1 = py(Math.max(b.open, b.close));
       const y2 = py(Math.min(b.open, b.close));
-      ctx.fillRect(cx - bodyW / 2, y1, bodyW, Math.max(1.2, y2 - y1));
+      const bodyH = Math.max(1.2, y2 - y1);
+      ctx.fillRect(xLeft, y1, barW, bodyH);
+      if (barW >= 5 && bodyH >= 3) {
+        // Ultra-subtle inset seam keeps adjacent same-color candles readable while flush
+        ctx.fillStyle = 'rgba(8, 20, 16, 0.20)';
+        ctx.fillRect(xRight - 1, y1, 1, bodyH);
+        ctx.fillStyle = color;
+      }
 
       const vh = Math.max(1, ((b.volume || 0) / maxV) * (volH - 4));
       ctx.globalAlpha = 0.42;
-      ctx.fillRect(cx - bodyW / 2, volTop + volH - vh, bodyW, vh);
+      ctx.fillRect(xLeft, volTop + volH - vh, barW, vh);
       ctx.globalAlpha = 1;
     }
 
@@ -468,7 +485,7 @@ export class KlineChartRenderer {
       for (let i = 0; i < n; i++) {
         const val = calcMA(period, startIdx + i);
         if (val == null) continue;
-        const cx = padL + i * step + step * 0.5;
+        const cx = barCenterX(i);
         const y = py(val);
         if (!started) { ctx.moveTo(cx, y); started = true; } else ctx.lineTo(cx, y);
       }
@@ -481,7 +498,7 @@ export class KlineChartRenderer {
     // Viewport High / Low pointer markers
     ctx.font = 'bold 9.5px ui-monospace, monospace';
     const drawExtreme = (idx: number, price: number, isHigh: boolean) => {
-      const cx = padL + idx * step + step * 0.5;
+      const cx = barCenterX(idx);
       const y = py(price);
       const txt = price.toFixed(2);
       const rightSide = cx > padL + plotW * 0.55;
@@ -608,7 +625,7 @@ export class KlineChartRenderer {
 
     // Crosshair lines, axis badges & floating OHLCV card
     if (hoverIdx != null && this.crossY != null && this.crossY >= padT && this.crossY <= h - padB) {
-      const cx = padL + hoverIdx * step + step * 0.5;
+      const cx = barCenterX(hoverIdx);
       ctx.strokeStyle = 'rgba(220, 245, 235, 0.38)';
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 3]);

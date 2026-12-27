@@ -8,9 +8,9 @@
   <meta name="theme-color" content="#10241b" />
   <title>农业模拟 PRO 3D · 第一人称云端种植与深度交易终端</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230e241b'/%3E%3Cpath d='M32 50V24' stroke='%234ec985' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M32 30c-9-1-15-8-15-16 8 0 15 6 15 16z' fill='%234ec985'/%3E%3Cpath d='M32 24c9-1 15-8 15-16-8 0-15 6-15 16z' fill='%23f4c86b'/%3E%3C/svg%3E" />
-  <script type="module" crossorigin src="/assets/index-BTeqtnHh.js"></script>
+  <script type="module" crossorigin src="/assets/index-ClEYyHsP.js"></script>
   <link rel="modulepreload" crossorigin href="/assets/three-vendor-BPUxhOKc.js">
-  <link rel="stylesheet" crossorigin href="/assets/index-DkNrbdcG.css">
+  <link rel="stylesheet" crossorigin href="/assets/index-sEbzjK-G.css">
 </head>
 <body>
   <canvas id="game-3d-canvas"></canvas>
@@ -135,6 +135,47 @@
 
   <!-- Floating Modals -->
   <div id="modal-root" class="hidden"></div>
+
+  <!-- Account Login / Register Overlay -->
+  <div id="auth-overlay">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="auth-logo">🌾</span>
+        <div>
+          <h1>农业模拟 PRO 3D</h1>
+          <p>云端独立农场 · 登录状态默认保留 30 天免登录</p>
+        </div>
+      </div>
+      <div id="auth-checking" class="auth-checking">正在校验云端登录状态...</div>
+      <div id="auth-form-wrap" class="hidden">
+        <div class="auth-tabs" role="tablist">
+          <button id="auth-tab-login" class="auth-tab active" type="button" data-auth-mode="login">账号登录</button>
+          <button id="auth-tab-register" class="auth-tab" type="button" data-auth-mode="register">注册新账号</button>
+        </div>
+        <form id="auth-form" autocomplete="on">
+          <label class="auth-field">
+            <span>用户名</span>
+            <input id="auth-username" name="username" type="text" maxlength="24" autocomplete="username" placeholder="2~24 位中英文/数字/下划线" required />
+          </label>
+          <label class="auth-field">
+            <span>密码</span>
+            <input id="auth-password" name="password" type="password" maxlength="64" autocomplete="current-password" placeholder="至少 4 位密码" required />
+          </label>
+          <label class="auth-field hidden" id="auth-confirm-wrap">
+            <span>确认密码</span>
+            <input id="auth-password-confirm" name="passwordConfirm" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码" />
+          </label>
+          <label class="auth-remember">
+            <input id="auth-remember" type="checkbox" checked />
+            <span>记住我（30 天内免登录直接进入农场）</span>
+          </label>
+          <div id="auth-error" class="auth-error hidden" role="alert"></div>
+          <button id="btn-auth-submit" class="btn primary auth-submit" type="submit">登录并进入农场</button>
+        </form>
+        <div class="auth-hint">每个账号自动绑定独立 Cloudflare DO SQLite 云端农场存档</div>
+      </div>
+    </div>
+  </div>
 
 </body>
 </html>

@@ -1,4 +1,17 @@
 import { DurableObject } from 'cloudflare:workers';
+import {
+  PBKDF2_ITERATIONS,
+  buildSessionCookie,
+  deriveUserFarmId,
+  extractSessionToken,
+  generateRandomHex,
+  hashPassword,
+  normalizeUsername,
+  resolveSessionTtlMs,
+  sha256Hex,
+  validatePassword,
+  verifyPassword
+} from '../shared/auth-utils.js';
 import { AuthoritativeGameCore } from '../shared/game-core.js';
 import type { ClientMessage, ServerMessage, SubscriptionState } from '../shared/protocol.js';
 
@@ -43,6 +56,23 @@ export class FarmRoomDO extends DurableObject<Env> {
           k TEXT PRIMARY KEY,
           v TEXT NOT NULL,
           updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS auth_users (
+          username_lower TEXT PRIMARY KEY,
+          username TEXT NOT NULL,
+          salt TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          iterations INTEGER NOT NULL,
+          farm_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+          token_hash TEXT PRIMARY KEY,
+          username_lower TEXT NOT NULL,
+          remember INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
         );
       `);
       // Restore hibernated WebSockets seamlessly
@@ -254,8 +284,204 @@ export class FarmRoomDO extends DurableObject<Env> {
     ws.send(JSON.stringify(msg));
   }
 
+  private _authJson(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v);
+    }
+    return new Response(JSON.stringify(data), { status, headers });
+  }
+
+  private async _handleAuthRequest(request: Request, url: URL): Promise<Response> {
+    const now = Date.now();
+    const isSecure = request.headers.get('x-forwarded-proto') === 'https' || url.protocol === 'https:';
+    this.ctx.storage.sql.exec('DELETE FROM auth_sessions WHERE expires_at <= ?', now);
+
+    if (url.pathname === '/api/auth/register' && request.method === 'POST') {
+      let body: Record<string, unknown> = {};
+      try { body = (await request.json()) as Record<string, unknown>; } catch {}
+      const uRes = normalizeUsername(body.username);
+      if (!uRes.ok) return this._authJson({ ok: false, error: uRes.error }, 400);
+      const pRes = validatePassword(body.password);
+      if (!pRes.ok) return this._authJson({ ok: false, error: pRes.error }, 400);
+
+      const exists = this.ctx.storage.sql
+        .exec<{ username_lower: string }>('SELECT username_lower FROM auth_users WHERE username_lower = ?', uRes.usernameLower)
+        .toArray();
+      if (exists.length > 0) {
+        return this._authJson({ ok: false, error: '该用户名已被注册，请直接登录' }, 409);
+      }
+
+      const salt = generateRandomHex(16);
+      const passwordHash = await hashPassword(pRes.password, salt, PBKDF2_ITERATIONS);
+      const farmId = await deriveUserFarmId(uRes.usernameLower);
+      const remember = body.remember !== false;
+      const ttlMs = resolveSessionTtlMs(remember);
+      const expiresAt = now + ttlMs;
+
+      this.ctx.storage.sql.exec(
+        'INSERT INTO auth_users (username_lower, username, salt, password_hash, iterations, farm_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        uRes.usernameLower,
+        uRes.username,
+        salt,
+        passwordHash,
+        PBKDF2_ITERATIONS,
+        farmId,
+        now
+      );
+      const token = generateRandomHex(32);
+      const tokenHash = await sha256Hex(token);
+      this.ctx.storage.sql.exec(
+        'INSERT INTO auth_sessions (token_hash, username_lower, remember, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+        tokenHash,
+        uRes.usernameLower,
+        remember ? 1 : 0,
+        now,
+        now,
+        expiresAt
+      );
+      return this._authJson(
+        { ok: true, user: { username: uRes.username, farmId, createdAt: now }, token, expiresAt, remember },
+        200,
+        { 'Set-Cookie': buildSessionCookie(token, ttlMs / 1000, isSecure) }
+      );
+    }
+
+    if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+      let body: Record<string, unknown> = {};
+      try { body = (await request.json()) as Record<string, unknown>; } catch {}
+      const uRes = normalizeUsername(body.username);
+      if (!uRes.ok) return this._authJson({ ok: false, error: uRes.error }, 400);
+      const pRes = validatePassword(body.password);
+      if (!pRes.ok) return this._authJson({ ok: false, error: pRes.error }, 400);
+
+      const rows = this.ctx.storage.sql
+        .exec<{
+          username_lower: string;
+          username: string;
+          salt: string;
+          password_hash: string;
+          iterations: number;
+          farm_id: string;
+          created_at: number;
+        }>(
+          'SELECT username_lower, username, salt, password_hash, iterations, farm_id, created_at FROM auth_users WHERE username_lower = ?',
+          uRes.usernameLower
+        )
+        .toArray();
+      if (!rows.length) {
+        return this._authJson({ ok: false, error: '用户名或密码错误' }, 401);
+      }
+      const user = rows[0];
+      const valid = await verifyPassword(pRes.password, user.salt, user.password_hash, user.iterations || PBKDF2_ITERATIONS);
+      if (!valid) {
+        return this._authJson({ ok: false, error: '用户名或密码错误' }, 401);
+      }
+      const remember = body.remember !== false;
+      const ttlMs = resolveSessionTtlMs(remember);
+      const expiresAt = now + ttlMs;
+      const token = generateRandomHex(32);
+      const tokenHash = await sha256Hex(token);
+      this.ctx.storage.sql.exec(
+        'INSERT INTO auth_sessions (token_hash, username_lower, remember, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+        tokenHash,
+        user.username_lower,
+        remember ? 1 : 0,
+        now,
+        now,
+        expiresAt
+      );
+      return this._authJson(
+        { ok: true, user: { username: user.username, farmId: user.farm_id, createdAt: user.created_at }, token, expiresAt, remember },
+        200,
+        { 'Set-Cookie': buildSessionCookie(token, ttlMs / 1000, isSecure) }
+      );
+    }
+
+    if (url.pathname === '/api/auth/me' && request.method === 'GET') {
+      const token = extractSessionToken(
+        request.headers.get('Authorization'),
+        request.headers.get('Cookie'),
+        url.searchParams.get('token')
+      );
+      if (!token) return this._authJson({ ok: true, authenticated: false });
+      const tokenHash = await sha256Hex(token);
+      const rows = this.ctx.storage.sql
+        .exec<{
+          remember: number;
+          last_seen_at: number;
+          expires_at: number;
+          username: string;
+          farm_id: string;
+          created_at: number;
+        }>(
+          `SELECT s.remember, s.last_seen_at, s.expires_at, u.username, u.farm_id, u.created_at
+           FROM auth_sessions s
+           JOIN auth_users u ON u.username_lower = s.username_lower
+           WHERE s.token_hash = ?`,
+          tokenHash
+        )
+        .toArray();
+      if (!rows.length || rows[0].expires_at <= now) {
+        this.ctx.storage.sql.exec('DELETE FROM auth_sessions WHERE token_hash = ?', tokenHash);
+        return this._authJson(
+          { ok: true, authenticated: false },
+          200,
+          { 'Set-Cookie': buildSessionCookie('', 0, isSecure) }
+        );
+      }
+      const row = rows[0];
+      const remember = row.remember === 1;
+      const ttlMs = resolveSessionTtlMs(remember);
+      let expiresAt = row.expires_at;
+      const extraHeaders: Record<string, string> = {};
+      if (now - row.last_seen_at >= 60_000) {
+        expiresAt = now + ttlMs;
+        this.ctx.storage.sql.exec(
+          'UPDATE auth_sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?',
+          now,
+          expiresAt,
+          tokenHash
+        );
+        extraHeaders['Set-Cookie'] = buildSessionCookie(token, ttlMs / 1000, isSecure);
+      }
+      return this._authJson(
+        {
+          ok: true,
+          authenticated: true,
+          user: { username: row.username, farmId: row.farm_id, createdAt: row.created_at },
+          expiresAt,
+          remember
+        },
+        200,
+        extraHeaders
+      );
+    }
+
+    if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+      const token = extractSessionToken(
+        request.headers.get('Authorization'),
+        request.headers.get('Cookie'),
+        url.searchParams.get('token')
+      );
+      if (token) {
+        const tokenHash = await sha256Hex(token);
+        this.ctx.storage.sql.exec('DELETE FROM auth_sessions WHERE token_hash = ?', tokenHash);
+      }
+      return this._authJson({ ok: true }, 200, { 'Set-Cookie': buildSessionCookie('', 0, isSecure) });
+    }
+
+    return this._authJson({ ok: false, error: '未知认证接口' }, 404);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/auth/')) {
+      return this._handleAuthRequest(request, url);
+    }
     this.farmId = url.searchParams.get('farmId') || this.farmId;
 
     // WebSocket upgrade path

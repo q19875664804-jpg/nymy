@@ -91,6 +91,12 @@ export default {
       return stub.fetch(new Request(fwdUrl.toString(), request));
     }
 
+    // Authentication & sliding session registry -> singleton SQLite Durable Object
+    if (/^\/api\/auth\/(register|login|me|logout)$/.test(url.pathname)) {
+      const authStub = env.FARM_DO.getByName('__auth_registry__');
+      return authStub.fetch(request);
+    }
+
     // REST fallback API -> player's isolated SQLite Durable Object
     const apiMatch = url.pathname.match(/^\/api\/farm\/([a-zA-Z0-9_-]{3,48})\/(snapshot|action|query)$/);
     if (apiMatch) {
