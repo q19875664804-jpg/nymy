@@ -73,49 +73,62 @@ test('3. GTC Limit partial fill rests remainder and preserves priority', () => {
     assert.strictEqual(trades.length, 2);
 });
 
-// 4. Market (IOC) strictly consumes real depth (no fake MM_POOL fallback)
-test('4. MARKET (IOC) strictly consumes real depth with NO fake fallback liquidity', () => {
+// 4. MARKET orders place visible LIMIT GTC orders at Opponent-1 and re-peg until 100% filled; explicit IOC still expires
+test('4. MARKET places visible Opponent-1 LIMIT order, re-pegs until FILLED, and explicit IOC still expires', () => {
     const canceled = [];
     const book = new CLOBOrderBook('local|apple', {
         prevClose: 50.00,
         onOrderCanceled: (o, reason, qty) => canceled.push({ orderId: o.orderId, reason, qty })
     });
     book.submitOrder({ orderId: 'S1', ownerId: 'M1', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.10, qty: 7 });
+    book.submitOrder({ orderId: 'S2', ownerId: 'M2', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.40, qty: 8 });
 
+    // Buying 20kg MARKET pegs to Opponent-1 (50.10): fills 7 @ 50.10, rests 13 visibly on book.bids at 50.10 without sweeping 50.40
     const r1 = book.submitOrder({ orderId: 'B1', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 20 });
     assert.strictEqual(r1.ok, true);
     assert.strictEqual(r1.filled, 7);
     assert.strictEqual(r1.remaining, 13);
     assert.strictEqual(r1.status, 'PARTIALLY_FILLED');
-    assert.strictEqual(book.asks.length, 0);
-    assert.strictEqual(book.bids.length, 0); // never fakes a limit bid price
-    assert.strictEqual(book.pendingMarketOrders.length, 1, 'Unfilled market order stays in pendingMarketOrders');
-    assert.strictEqual(canceled.length, 0, 'Persistent market order must NOT auto-cancel');
+    assert.strictEqual(r1.order.type, 'LIMIT');
+    assert.strictEqual(r1.order.originalType, 'MARKET');
+    assert.strictEqual(r1.order.pegMode, 'OPP_1');
+    assert.strictEqual(r1.order.price, 50.10);
+    assert.strictEqual(book.asks.length, 1, 'Must NOT sweep deeper level 50.40 immediately');
+    assert.strictEqual(book.asks[0].price, 50.40);
+    assert.strictEqual(book.bids.length, 1, 'Unfilled remainder MUST rest visibly on book.bids at Opponent-1');
+    assert.strictEqual(book.bids[0].orderId, 'B1');
+    assert.strictEqual(book.pendingMarketOrders.length, 0);
+    assert.strictEqual(canceled.length, 0);
 
-    // Arriving opposing asks are automatically eaten until B1 is 100% filled
-    book.submitOrder({ orderId: 'S2', ownerId: 'M2', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.40, qty: 8 });
+    // Re-peg moves B1 to new Opponent-1 (50.40) and fills 8 @ 50.40, resting 5 @ 50.40
+    book.repegOpp1Orders();
     assert.strictEqual(r1.order.filledQty, 15);
     assert.strictEqual(r1.order.remaining, 5);
+    assert.strictEqual(r1.order.price, 50.40);
     assert.strictEqual(book.asks.length, 0);
+    assert.strictEqual(book.bids.length, 1);
+
+    // Empty opposing side receives S3 @ 50.80 x 10 -> wakes up B1, re-pegs to 50.80 and fills remaining 5
     book.submitOrder({ orderId: 'S3', ownerId: 'M3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.80, qty: 10 });
     assert.strictEqual(r1.order.filledQty, 20);
     assert.strictEqual(r1.order.remaining, 0);
     assert.strictEqual(r1.order.status, 'FILLED');
-    assert.strictEqual(book.pendingMarketOrders.length, 0);
+    assert.strictEqual(book.bids.length, 0);
     assert.strictEqual(book.bestAsk(), 50.80);
     assert.strictEqual(book.asks[0].remaining, 5);
 
-    // Empty opposite book -> MARKET order waits in pendingMarketOrders and fills when sell arrives
+    // Empty opposite book -> MARKET order rests visibly on book.bids and wakes up when sell arrives
     book.asks = [];
     const r2 = book.submitOrder({ orderId: 'B2', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 5 });
     assert.strictEqual(r2.ok, true);
     assert.strictEqual(r2.filled, 0);
     assert.strictEqual(r2.status, 'OPEN');
-    assert.strictEqual(book.pendingMarketOrders.length, 1);
+    assert.strictEqual(r2.order.pegMode, 'OPP_1');
+    assert.strictEqual(book.bids.length, 1);
     book.submitOrder({ orderId: 'S4', ownerId: 'M4', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 51.00, qty: 5 });
     assert.strictEqual(r2.order.remaining, 0);
     assert.strictEqual(r2.order.status, 'FILLED');
-    assert.strictEqual(book.pendingMarketOrders.length, 0);
+    assert.strictEqual(book.bids.length, 0);
 
     // Explicit IOC market order still expires remainder immediately
     book.asks = [];
@@ -529,6 +542,9 @@ test('15. Real leveraged short NPC is forcibly liquidated via real order book wh
     // Drive Mark Price above victim's liquidation threshold
     mkt.futuresState.wheat.markPrice = 10.55;
     mkt._checkAgentLiquidationsAndBankruptcy();
+    for (let step = 0; step < 25 && victim.futPositions.wheat; step++) {
+        mkt.futBooks.wheat.repegOpp1Orders();
+    }
 
     assert.strictEqual(victim.liquidationCount, 1, 'Victim must be forcibly liquidated');
     assert.strictEqual(victim.futPositions.wheat, undefined, 'Victim short position must be closed');
@@ -971,6 +987,7 @@ test('26. Empty-book delivery default persists until arriving opposing orders fi
     mkt.futBooks.wheat.bids = [];
     mkt.futBooks.wheat.asks = [];
     mkt.futBooks.wheat.pendingMarketOrders = [];
+    mkt.futBooks.wheat.lastTradePrice = 10.00;
     Object.keys(mkt.spotBooks).forEach(k => { if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 10.00; });
 
     ag.inventory.wheat = 0;
@@ -985,21 +1002,23 @@ test('26. Empty-book delivery default persists until arriving opposing orders fi
     assert.strictEqual(ag.liquidationCount, 1);
     assert.strictEqual(ag.defaultCount, 1);
     assert.strictEqual(ag.futPositions.wheat.liquidating, true);
-    assert.strictEqual(mkt.futBooks.wheat.pendingMarketOrders.length, 1, 'Delivery liquidation must wait in pendingMarketOrders');
+    assert.strictEqual(mkt.futBooks.wheat.bids.length, 1, 'Delivery liquidation must rest visibly on book.bids as OPP_1 LIMIT');
 
-    const liqOrd = mkt.futBooks.wheat.pendingMarketOrders[0];
+    const liqOrd = mkt.futBooks.wheat.bids[0];
+    assert.strictEqual(liqOrd.pegMode, 'OPP_1');
+    assert.strictEqual(liqOrd.type, 'LIMIT');
     assert.strictEqual(mkt.futBooks.wheat.cancelOrder(liqOrd.orderId, 'USER'), null, 'Liquidation order must refuse USER cancellation');
 
-    // Feed two arriving opposing asks totaling 100kg @ ¥10.00 -> eats 40kg then 60kg until 100% closed
+    // Feed two arriving opposing asks totaling 100kg @ ¥10.00 -> wakes up OPP_1, fills 40kg then 60kg until 100% closed
     maker1.cash = 200000;
     maker2.cash = 200000;
     mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 40, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
     assert.strictEqual(ag.futPositions.wheat.qty, 60);
-    assert.strictEqual(mkt.futBooks.wheat.pendingMarketOrders.length, 1);
+    assert.strictEqual(mkt.futBooks.wheat.bids.length, 1);
 
     mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 60, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
     assert.strictEqual(ag.futPositions.wheat, undefined);
-    assert.strictEqual(mkt.futBooks.wheat.pendingMarketOrders.length, 0);
+    assert.strictEqual(mkt.futBooks.wheat.bids.length, 0);
     // 5% of total value (10.00 * 40 = 400 -> ¥20; 10.00 * 60 = 600 -> ¥30) -> ¥50 fee into insuranceFund, cash = 1000 + 200 - 50 = 1150
     assert.strictEqual(game.state.futures.insuranceFund, ins0 + 50);
     assert.strictEqual(ag.cash, 1150);
@@ -1305,10 +1324,11 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
     assert.strictEqual(ag.futPositions.wheat.liquidating, true);
     assert.strictEqual(ag.futPositions.wheat.qty, 60);
     assert.strictEqual(ag.futPositions.wheat.lockedQty, 60);
-    assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+    assert.strictEqual(fBook.asks.length, 1, 'NPC liquidation remainder must rest visibly on fBook.asks as OPP_1 LIMIT');
 
-    const npcLiqOrd = fBook.pendingMarketOrders[0];
-    assert.strictEqual(npcLiqOrd.type, 'MARKET');
+    const npcLiqOrd = fBook.asks[0];
+    assert.strictEqual(npcLiqOrd.type, 'LIMIT');
+    assert.strictEqual(npcLiqOrd.pegMode, 'OPP_1');
     assert.strictEqual(npcLiqOrd.tif, 'GTC');
     assert.strictEqual(npcLiqOrd.isLiquidation, true);
     assert.strictEqual(npcLiqOrd.remaining, 60);
@@ -1317,12 +1337,12 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
     assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'USER').length, 0);
     assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'LIQ_CANCEL').length, 0);
     assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'QUOTE_REFRESH').length, 0);
-    assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+    assert.strictEqual(fBook.asks.length, 1);
 
-    // Feed remaining 60kg opposing bid -> closes position completely
+    // Feed remaining 60kg opposing bid -> wakes up OPP_1, closes position completely
     mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.75, qty: 60, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
     assert.strictEqual(ag.futPositions.wheat, undefined, 'NPC position must be deleted after 100% fill');
-    assert.strictEqual(fBook.pendingMarketOrders.length, 0);
+    assert.strictEqual(fBook.asks.length, 0);
 
     // Part B: Player executeLiquidationOrder across partial 50kg + arriving 70kg bids
     const fillsSeen = [];
@@ -1335,12 +1355,13 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
         const pRes = mkt.executeLiquidationOrder('wheat', 'sell', 120, 'PLAYER', { usePlayerCallback: true });
         assert.strictEqual(pRes.filled, 50);
         assert.strictEqual(pRes.remaining, 70);
-        assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+        assert.strictEqual(pRes.order.pegMode, 'OPP_1');
+        assert.strictEqual(fBook.asks.length, 1);
         assert.strictEqual(mkt.playerFutOrders.length, 1);
         assert.strictEqual(fBook.cancelOrder(pRes.order.orderId, 'USER'), null);
 
         mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.70, qty: 70, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
-        assert.strictEqual(fBook.pendingMarketOrders.length, 0);
+        assert.strictEqual(fBook.asks.length, 0);
         assert.strictEqual(mkt.playerFutOrders.length, 0);
         assert.strictEqual(fillsSeen.reduce((s, f) => s + f.qty, 0), 120);
         assert.strictEqual(fillsSeen[fillsSeen.length - 1].remaining, 0);
@@ -1359,6 +1380,147 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
             assert.ok(Number.isFinite(fz) && fz >= 0 && fz <= q + 1e-9, `${a.name} invalid frozenInventory ${pid}: ${fz} > ${q}`);
         });
     }
+});
+
+// 34. Farmer zero-conjuring: must purchase seeds and grow crops through real plots before harvesting
+test('34. Farmers start with zero free crops, buy paid seeds, grow plots across days, and broke farmers conjure nothing', () => {
+    const game = createFourMarketGame();
+    // Ensure fresh farmers have zero pre-granted crop inventory and real plots backed by paid seeds
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const farmers = mkt.activeFarmers;
+    assert.ok(farmers.length >= 40);
+    farmers.forEach(f => {
+        assert.ok(Array.isArray(f.plots) && f.plots.length === f.farmPlots, `${f.name} must have real plots`);
+        assert.ok(f.seedPurchases > 0, `${f.name} must have bought real seeds before planting`);
+        assert.ok(f.plantedTotal > 0, `${f.name} must have planted purchased seeds`);
+    });
+
+    // Broke farmer with empty plots, 0 seeds, and 0 cash must conjure ZERO crops across multiple days
+    const brokeFarmer = farmers[0];
+    brokeFarmer.cash = 0;
+    brokeFarmer.frozenCash = 0;
+    brokeFarmer.loanBalance = brokeFarmer.initialCapital; // maxed credit
+    brokeFarmer.inventory = {};
+    brokeFarmer.frozenInventory = {};
+    brokeFarmer.plots.forEach(pl => { pl.crop = null; });
+    for (let d = 0; d < 5; d++) {
+        game.state.time.totalDaysPassed += 1;
+        mkt.onDailyReset();
+    }
+    const brokeStock = Object.entries(brokeFarmer.inventory).reduce((s, [, q]) => s + q, 0);
+    assert.strictEqual(brokeStock, 0, 'Broke farmer with 0 cash and 0 seeds must NEVER conjure crops');
+    assert.strictEqual(brokeFarmer.plots.filter(pl => !!pl.crop).length, 0, 'Broke farmer must not plant without seeds');
+
+    // Funded farmer with empty plots buys seeds, deducts cash, grows across days, and harvests only upon maturity
+    const richFarmer = farmers[1];
+    richFarmer.cash = 5000;
+    richFarmer.frozenCash = 0;
+    richFarmer.inventory = {};
+    richFarmer.frozenInventory = {};
+    richFarmer.plots.forEach(pl => { pl.crop = null; pl.soilWater = 85; pl.soilFertility = 90; pl.weeds = 0; pl.pests = 0; });
+    const c0 = richFarmer.cash;
+    const bought = mkt._farmerBuySeeds(richFarmer, 'wheat', 5);
+    assert.strictEqual(bought, 5, 'Funded farmer must buy real seeds');
+    assert.ok(richFarmer.cash < c0, 'Buying seeds must deduct real cash');
+    richFarmer.cash = 0;
+
+    mkt._farmerPlantAndCare(richFarmer, '春', false);
+    const seedPlots = richFarmer.plots.filter(pl => pl.crop && pl.crop.cropId === 'wheat');
+    assert.strictEqual(seedPlots.length, 5, 'Must plant exact 5 purchased seeds');
+    assert.strictEqual(richFarmer.inventory.wheat || 0, 0, 'Newly planted seeds must NOT yield instant crop');
+
+    // Day 1: still growing (<100%) -> 0 harvest
+    game.state.time.totalDaysPassed += 1;
+    mkt.onDailyReset();
+    const afterD1 = richFarmer.inventory.wheat || 0;
+    assert.strictEqual(afterD1, 0, 'Immature plots must yield 0 crops');
+
+    // Grow across several days until mature -> harvests real wheat
+    for (let d = 0; d < 6; d++) {
+        game.state.time.totalDaysPassed += 1;
+        mkt.onDailyReset();
+    }
+    assert.ok((richFarmer.harvestedTotal || 0) > 0, 'Funded farmer must harvest real crops after plots mature');
+});
+
+// 35. Zero-markPrice cross-market spot-vs-futures arbitrage for market makers & simulated traders
+test('35. Market makers and traders ignore markPrice and arbitrage cheapest spot vs futures (sell spot + long futures >= qty)', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const fBook = mkt.futBooks.wheat;
+    const resetWheatBooks = () => {
+        Object.keys(mkt.spotBooks).forEach(k => {
+            if (k.endsWith('|wheat')) {
+                mkt.spotBooks[k].bids = [];
+                mkt.spotBooks[k].asks = [];
+                mkt.spotBooks[k].setPriceLimits(10.00, 0.25, null);
+                mkt.spotBooks[k].lastTradePrice = 10.00;
+            }
+        });
+        fBook.bids = [];
+        fBook.asks = [];
+        fBook.lastTradePrice = 10.00;
+        mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
+    };
+
+    // Case A: Futures (11.20) > cheapest Spot (factory 9.60), while markPrice is distorted to 5.00!
+    resetWheatBooks();
+    fBook.lastTradePrice = 11.20;
+    fBook.markPrice = 5.00;
+    mkt.futuresState.wheat.markPrice = 5.00;
+    const spotSeller = mkt.activeMerchants[0];
+    spotSeller.inventory.wheat = 500;
+    mkt._submitAgentSpotOrder(spotSeller, 'factory', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 9.60, qty: 200 });
+    const fBuyer = mkt.activeFunds[0];
+    fBuyer.cash = 300000;
+    mkt._submitAgentFutOrder(fBuyer, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 11.20, qty: 200, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+    const mm = mkt.activeMarketMakers[0];
+    mm.cash = 200000;
+    mm.nextDecisionAt = 0;
+    const origPoolA = mkt.activeFutTraders;
+    mkt.activeFutTraders = [mm];
+    try {
+        mkt._runAgentFutRound('wheat', true);
+    } finally {
+        mkt.activeFutTraders = origPoolA;
+    }
+    assert.ok(mkt.spotBooks['factory|wheat'].lastTradePrice <= 9.65 && mkt.spotBooks['factory|wheat'].asks.reduce((s, o) => s + o.remaining, 0) < 200, 'MM must buy cheapest spot market (factory) even with distorted markPrice');
+    assert.ok((mm.futPositions.wheat && mm.futPositions.wheat.side === 'short') || fBook.asks.some(o => o.ownerId === mm.agentId), 'MM must short futures when futures > cheapest spot');
+
+    // Case B: Richest Spot (port 11.50) > Futures (9.80), while markPrice is distorted to 25.00!
+    resetWheatBooks();
+    fBook.lastTradePrice = 9.80;
+    fBook.markPrice = 25.00;
+    mkt.futuresState.wheat.markPrice = 25.00;
+    const spotBuyer = mkt.activeBankDesks[0];
+    spotBuyer.cash = 300000;
+    mkt._submitAgentSpotOrder(spotBuyer, 'port', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 11.50, qty: 200 });
+    const fSeller = mkt.activeFunds[1];
+    fSeller.cash = 300000;
+    mkt._submitAgentFutOrder(fSeller, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 9.80, qty: 300, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+    const mm2 = mkt.activeMarketMakers[1];
+    mm2.cash = 200000;
+    mm2.inventory.wheat = 120;
+    mm2.frozenInventory.wheat = 0;
+    mm2.nextDecisionAt = 0;
+    const origPoolB = mkt.activeFutTraders;
+    mkt.activeFutTraders = [mm2];
+    try {
+        mkt._runAgentFutRound('wheat', true);
+    } finally {
+        mkt.activeFutTraders = origPoolB;
+    }
+    const soldQty = 120 - (mm2.inventory.wheat || 0);
+    assert.ok(soldQty > 0, 'MM must sell its real agricultural inventory into richest spot market (port)');
+    const longQty = (mm2.futPositions.wheat && mm2.futPositions.wheat.side === 'long' ? mm2.futPositions.wheat.qty : 0)
+        + fBook.bids.filter(o => o.ownerId === mm2.agentId).reduce((s, o) => s + o.remaining, 0);
+    assert.ok(longQty >= soldQty, `MM must open futures LONG >= sold spot qty (${longQty} vs ${soldQty})`);
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

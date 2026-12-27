@@ -613,15 +613,21 @@ input, textarea, select {
 }
 .trade-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(240px, 0.85fr) minmax(250px, 0.85fr);
-  gap: 10px;
+  grid-template-columns: minmax(0, 1.35fr) minmax(250px, 0.95fr) minmax(240px, 0.85fr);
+  gap: 8px;
+  align-items: start;
 }
+.trade-layout > .panel { margin-bottom: 0; min-width: 0; }
 .farm-meta-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
-@media (max-width: 1024px) {
+@media (max-width: 960px) {
+  .trade-layout { grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); }
+  .trade-layout .trade-chart-panel { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
   .trade-layout { grid-template-columns: 1fr; }
 }
 
@@ -724,18 +730,52 @@ input, textarea, select {
 }
 .macro-cell small { display: block; color: var(--muted); font-size: 10px; margin-bottom: 2px; }
 .macro-cell strong { font-size: 13px; }
-.book-scroll { max-height: 210px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 11px; }
+.book-header {
+  display: grid;
+  grid-template-columns: 1.05fr 0.9fr 0.95fr 1fr;
+  gap: 3px;
+  padding: 2px 5px;
+  font-size: 10px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
+}
+.book-scroll { max-height: 195px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 10.5px; }
 .book-row {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  padding: 2px 6px;
+  grid-template-columns: 1.05fr 0.9fr 0.95fr 1fr;
+  gap: 3px;
+  align-items: center;
+  padding: 2px 5px;
   cursor: pointer;
   border-radius: 4px;
+  white-space: nowrap;
 }
 .book-row:hover { background: rgba(255, 255, 255, 0.08); }
 .book-row.ask { color: #ff9c9e; }
 .book-row.bid { color: #8ef0b8; }
 .book-row.own { background: rgba(244, 200, 107, 0.16); }
+.book-side { font-weight: 700; font-size: 10px; }
+.book-side.ask { color: #ff7b7f; }
+.book-side.bid { color: #67e89b; }
+.side-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.side-pill.buy { background: rgba(235, 94, 94, 0.18); color: #ff9c9e; border: 1px solid rgba(255, 130, 130, 0.35); }
+.side-pill.sell { background: rgba(74, 222, 128, 0.16); color: #86efac; border: 1px solid rgba(110, 231, 155, 0.35); }
+.est-amount-line {
+  font-size: 10.5px;
+  color: #f6d37b;
+  background: rgba(246, 211, 123, 0.08);
+  border: 1px solid rgba(246, 211, 123, 0.22);
+  border-radius: 6px;
+  padding: 4px 7px;
+}
 .imbalance-bar { height: 6px; background: var(--red); border-radius: 99px; overflow: hidden; margin: 4px 0; }
 .imbalance-fill { height: 100%; background: var(--green); }
 
@@ -1015,9 +1055,17 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; }
 [data-device="mobile"] .panel { padding: 8px; margin-bottom: 8px; }
 [data-device="mobile"] .card-grid { grid-template-columns: repeat(auto-fill, minmax(188px, 1fr)); gap: 7px; }
 [data-device="mobile"] .card { padding: 8px; gap: 4px; }
-[data-device="mobile"] .book-scroll { max-height: 112px; font-size: 10.5px; }
-[data-device="mobile"][data-orientation="landscape"] .book-scroll { max-height: 92px; }
-[data-device="mobile"] .kline-canvas { height: 200px; }
+[data-device="mobile"] .book-scroll { max-height: 110px; font-size: 9.5px; }
+[data-device="mobile"][data-orientation="landscape"] .trade-layout {
+  grid-template-columns: minmax(0, 1.15fr) minmax(205px, 0.98fr) minmax(195px, 0.87fr);
+  gap: 6px;
+}
+[data-device="mobile"][data-orientation="landscape"] .trade-layout .trade-chart-panel { grid-column: auto; }
+[data-device="mobile"][data-orientation="landscape"] .book-scroll { max-height: 78px; }
+[data-device="mobile"] .book-header,
+[data-device="mobile"] .book-row { font-size: 9.5px; padding: 1.5px 3px; }
+[data-device="mobile"] .kline-canvas { height: 185px; }
+[data-device="mobile"][data-orientation="landscape"] .kline-canvas { height: 158px; }
 [data-device="mobile"][data-orientation="landscape"] .arb-grid { grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 5px 0; }
 [data-device="mobile"][data-orientation="portrait"] .arb-grid { grid-template-columns: repeat(2, 1fr); gap: 5px; margin: 5px 0; }
 [data-device="mobile"] .arb-card { padding: 5px 6px; font-size: 10.5px; }

@@ -1590,7 +1590,8 @@ export class AuthoritativeGameCore {
     if (!this.multiAgentMarket) return;
     this.state.spotLimitOrders = this.multiAgentMarket.playerOrders.map((o: any) => ({
       orderId: o.orderId, marketId: o.marketId, productId: o.productId, side: o.side,
-      type: o.type || 'LIMIT', isLiquidation: !!o.isLiquidation,
+      type: o.type || 'LIMIT', originalType: o.originalType || o.type || 'LIMIT',
+      pegMode: o.pegMode || null, isLiquidation: !!o.isLiquidation,
       tif: o.tif, price: o.price, quantity: o.quantity, remaining: o.remaining,
       frozenCash: o.remainingFrozenCash || 0, reservedStockQty: o.reservedStockQty || 0
     }));
@@ -1684,10 +1685,11 @@ export class AuthoritativeGameCore {
       }
       this.notify(res?.reason || '委托未成交/被拒', 'warn', 'error');
     } else if (type === 'MARKET' && (res?.remaining || 0) > 0 && res?.order?.tif !== 'IOC') {
+      const oppPx = res?.order?.price != null ? `¥${Number(res.order.price).toFixed(2)}` : '对手价1';
       this.notify(
         res.filled > 0
-          ? `市价单已成交 ${res.filled}，余 ${res.remaining} 持续在盘口吃单直至全部成交`
-          : `市价单 ${res.orderId} 已挂入持续吃单队列，等待对手价自动成交`,
+          ? `市价单已成交 ${res.filled}，余 ${res.remaining} 已按对手价1限价（${oppPx}）持续追价直至全部成交`
+          : `市价单 ${res.orderId} 已按对手价1限价（${oppPx}）挂单，随盘口追价直至全部成交`,
         'info',
         'click'
       );
@@ -1801,7 +1803,8 @@ export class AuthoritativeGameCore {
     if (!this.multiAgentMarket) return;
     this.state.futures.openOrders = this.multiAgentMarket.playerFutOrders.map((o: any) => ({
       orderId: o.orderId, productId: o.productId, side: o.side, positionAction: o.positionAction,
-      type: o.type || 'LIMIT', isLiquidation: !!o.isLiquidation,
+      type: o.type || 'LIMIT', originalType: o.originalType || o.type || 'LIMIT',
+      pegMode: o.pegMode || null, isLiquidation: !!o.isLiquidation,
       tif: o.tif, price: o.price, quantity: o.quantity, remaining: o.remaining,
       frozenMargin: o.remainingFrozenCash || 0, reservedStockQty: o.reservedStockQty || 0,
       marginRate: o.marginRate, deliveryDays: o.deliveryDays
@@ -1902,10 +1905,11 @@ export class AuthoritativeGameCore {
       }
       this.notify(res?.reason || '期货委托未成交', 'warn', 'error');
     } else if (type === 'MARKET' && (res?.remaining || 0) > 0 && res?.order?.tif !== 'IOC') {
+      const oppPx = res?.order?.price != null ? `¥${Number(res.order.price).toFixed(2)}` : '对手价1';
       this.notify(
         res.filled > 0
-          ? `期货市价单已成交 ${res.filled}kg，余 ${res.remaining}kg 持续吃单直至全部成交`
-          : `期货市价单 ${res.orderId} 已进入持续吃单队列，等待对手价自动成交`,
+          ? `期货市价单已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（${oppPx}）持续追价直至全部成交`
+          : `期货市价单 ${res.orderId} 已按对手价1限价（${oppPx}）挂单，随盘口追价直至全部成交`,
         'info',
         'click'
       );
@@ -1990,8 +1994,8 @@ export class AuthoritativeGameCore {
         }
       }
       this._syncFuturesOrdersState();
-      this.addNews('全仓强平', `您的全仓账户总权益归零，全部期货持仓已提交持续市价强平吃单直至全部平仓`);
-      this.notify('全仓强平：全部资金已亏完，强平单正持续吃掉对手价直至全部平仓', 'error', 'error');
+      this.addNews('全仓强平', `您的全仓账户总权益归零，全部期货持仓已按对手价1挂限价单持续追价直至全部平仓`);
+      this.notify('全仓强平：全部资金已亏完，强平单已按对手价1限价挂单持续追价直至全部平仓', 'error', 'error');
       this.markDirty('cash', 'futures', 'warehouse', 'news');
       return;
     }
@@ -2021,7 +2025,7 @@ export class AuthoritativeGameCore {
         });
         this._syncFuturesOrdersState();
         const statusDesc = (res?.remaining || 0) > 0
-          ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 持续吃单直至全部平仓`
+          ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓`
           : `已按均价 ¥${(res?.avgPrice || mark).toFixed(2)} 全部清算`;
         this.addNews('爆仓强平', `您的 ${getProductName(pos.productId)} ${pos.side === 'long' ? '多' : '空'}头触发强平：${statusDesc}`);
         this.notify(`期货强平：${getProductName(pos.productId)} ${statusDesc}`, 'error', 'error');
@@ -2098,7 +2102,7 @@ export class AuthoritativeGameCore {
     });
     this._syncFuturesOrdersState();
     const statusDesc = (res?.remaining || 0) > 0
-      ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 持续吃单直至全部平仓（扣 5% 强平费）`
+      ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓（扣 5% 强平费）`
       : `强平完成 @ ¥${(res?.avgPrice || mark).toFixed(2)}（扣 5% 强平费）`;
     this.addNews('交割违约强平', `${getProductName(pos.productId)} 交割不足触发持续强平：${statusDesc}`);
     this.notify(`交割违约强平：${statusDesc}`, 'error', 'error');

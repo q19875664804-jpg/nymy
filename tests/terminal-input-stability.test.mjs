@@ -169,7 +169,8 @@ test('2. TerminalUI applyLivePatches updates stock/ledger in-place on tab-market
   assert.strictEqual(fullRenderCalls, 0, 'Must NEVER full-render tab-market during live delta');
   assert.strictEqual(spotPriceInput.value, '12.34', 'User typed input must remain untouched');
   assert.strictEqual(spotStockVal.textContent, '40kg', 'Stock badge must update in-place');
-  assert.ok(spotLedgerPanel.innerHTML.includes('市价吃单'), 'Persistent MARKET order must render cleanly');
+  assert.ok(spotLedgerPanel.innerHTML.includes('对手价1限价'), 'Persistent OPP_1 MARKET order must render cleanly');
+  assert.ok(spotLedgerPanel.innerHTML.includes('买入') && spotLedgerPanel.innerHTML.includes('数量') && spotLedgerPanel.innerHTML.includes('金额'), 'Spot order must label buy/sell, qty, and amount');
   assert.strictEqual(ui.spotDraft.price, '12.34', 'Draft must preserve typed price');
 });
 
@@ -204,6 +205,58 @@ test('3. TerminalUI defers full re-render on non-market tabs while input is focu
   bodyEl.dispatch('focusout');
   await Promise.resolve();
   assert.strictEqual(fullRenderCalls, 1, 'Must flush deferred render after focusout');
+});
+
+test('4. Combined mobile layout shows chart/book/order/ledger together with live position PnL and detailed buy/sell/qty/amount labels', () => {
+  const state = {
+    cash: 50000,
+    time: { totalDaysPassed: 3 },
+    warehouse: { items: [{ cropId: 'wheat', quantity: 20, reservedForContract: 0 }] },
+    marketPrices: { local: { wheat: 12.5 } },
+    spotLimitOrders: [{ orderId: 'S9', marketId: 'local', productId: 'wheat', side: 'sell', type: 'LIMIT', pegMode: 'OPP_1', originalType: 'MARKET', price: 12.40, remaining: 5, quantity: 10 }],
+    spotStopOrders: [],
+    spotFills: [],
+    futures: {
+      marginMode: 'isolated',
+      positions: [{ id: 'P1', productId: 'wheat', side: 'long', contracts: 200, lockedContracts: 0, entryPrice: 10.00, margin: 200, liqPrice: 9.65, deliveryDay: 10 }],
+      openOrders: [{ orderId: 'F9', productId: 'wheat', side: 'sell', positionAction: 'close', type: 'LIMIT', pegMode: 'OPP_1', originalType: 'MARKET', isLiquidation: true, price: 12.00, remaining: 100, quantity: 200, frozenMargin: 0 }],
+      stopOrders: [],
+      fills: [],
+      quotes: { wheat: { price: 12.00, markPrice: 12.00, indexPrice: 11.95 } }
+    }
+  };
+  const ui = new TerminalUI({
+    net: { updateSubscription: () => {}, action: async () => ({}), query: async () => ({ factors: [] }), farmId: 'test' },
+    getState: () => state,
+    getZone: () => 0,
+    setZone: () => {},
+    isMobile: () => true
+  });
+  ui.isOpen = true;
+  ui.activeTab = 'tab-market';
+  ui.spotBook = {
+    key: 'local|wheat',
+    bids: [{ price: 12.40, qty: 10, cumQty: 10, orderCount: 1, ownerQty: 0 }],
+    asks: [{ price: 12.60, qty: 8, cumQty: 8, orderCount: 1, ownerQty: 0 }],
+    maxLevels: 500, bidLevels: 1, askLevels: 1, last: 12.50, lastQty: 2,
+    bestBid: 12.40, bestAsk: 12.60, spread: 0.20, bidQty: 10, askQty: 8, imbalance: 0.55,
+    limitUp: 13.75, limitDown: null, prevClose: 12.50, isLimitUpLocked: false, isLimitDownLocked: false, trades: []
+  };
+  ui.render();
+  assert.ok(!bodyEl.innerHTML.includes('mobile-subtabs'), 'Mobile Spot view must NOT split chart/book/order/ledger into separate subtabs');
+  assert.ok(bodyEl.innerHTML.includes('spot-kline-canvas') && bodyEl.innerHTML.includes('spot-ob-body') && bodyEl.innerHTML.includes('spot-ledger-panel'));
+  assert.ok(bodyEl.innerHTML.includes('卖出·卖1') && bodyEl.innerHTML.includes('买入·买1') && bodyEl.innerHTML.includes('数量 8') && bodyEl.innerHTML.includes('金额 ¥101'));
+  assert.ok(bodyEl.innerHTML.includes('卖出') && bodyEl.innerHTML.includes('对手价1限价'));
+
+  // Futures combined layout + live position PnL (+400.00 / +200.0%) + liquidation order details
+  ui.activeTab = 'tab-futures';
+  ui.futBook = { ...ui.spotBook, key: 'FUT|wheat', last: 12.00, markPrice: 12.00, indexPrice: 11.95, oi: 200, basis: 0.004, limitUp: null, limitDown: null };
+  ui.render();
+  assert.ok(!bodyEl.innerHTML.includes('mobile-subtabs'), 'Mobile Futures view must NOT split chart/book/order/ledger into separate subtabs');
+  assert.ok(bodyEl.innerHTML.includes('浮动盈亏') && bodyEl.innerHTML.includes('400') && bodyEl.innerHTML.includes('+200.0%'), 'Futures positions must render live PnL and ROE%');
+  ui.futLedgerTab = 'orders';
+  const ordHtml = ui._renderFutLedger(state);
+  assert.ok(ordHtml.includes('卖出平多') && ordHtml.includes('强平·对手价1限价') && ordHtml.includes('数量 剩余 100kg / 总 200kg') && ordHtml.includes('金额'));
 });
 
 console.log(`\nALL ${passed} TERMINAL INPUT STABILITY TESTS PASSED!`);

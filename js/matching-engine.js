@@ -133,7 +133,8 @@
 
             this.bids = []; // 买盘：priceTicks 降序，seq 升序
             this.asks = []; // 卖盘：priceTicks 升序，seq 升序
-            this.pendingMarketOrders = []; // 持续吃单的市价单 / 强平单队列（直至全部成交）
+            this.pendingMarketOrders = []; // 兼容旧版队列（现市价单/强平单均以 OPP_1 限价单直接挂在盘口）
+            this._inRepeg = false;
             this.stopOrders = []; // 活跃条件止盈止损单
             this.trades = []; // 最近成交记录
 
@@ -391,6 +392,41 @@
             this.pendingMarketOrders.splice(idx, 0, order);
         }
 
+        _resolveOpp1Ticks(side, ownerId = null) {
+            const oppArr = side === 'buy' ? this.asks : this.bids;
+            let ref = null;
+            for (let i = 0; i < oppArr.length; i++) {
+                const o = oppArr[i];
+                if (!o || o.remaining <= 0) continue;
+                if (ownerId && o.ownerId === ownerId) continue;
+                ref = o.price;
+                break;
+            }
+            if (ref == null) {
+                if (this.lastTradePrice != null) ref = this.lastTradePrice;
+                else if (side === 'buy') ref = this.bestBid() != null ? this.bestBid() : (this.prevClose || 10);
+                else ref = this.bestAsk() != null ? this.bestAsk() : (this.prevClose || 10);
+            }
+            let t = toTicks(Math.max(0.01, Number(ref) || 10));
+            if (this.limitDownTicks != null && t < this.limitDownTicks) t = this.limitDownTicks;
+            if (this.limitUpTicks != null && t > this.limitUpTicks) t = this.limitUpTicks;
+            return Math.max(1, t);
+        }
+
+        hasOpp1Orders(side = null) {
+            if (side !== 'sell') {
+                for (let i = 0; i < this.bids.length; i++) {
+                    if (this.bids[i].pegMode === 'OPP_1' && this.bids[i].remaining > 0) return true;
+                }
+            }
+            if (side !== 'buy') {
+                for (let i = 0; i < this.asks.length; i++) {
+                    if (this.asks[i].pegMode === 'OPP_1' && this.asks[i].remaining > 0) return true;
+                }
+            }
+            return false;
+        }
+
         _hasMatchingPendingMarket(side, ownerId, priceVal = null) {
             for (let i = 0; i < this.pendingMarketOrders.length; i++) {
                 const pm = this.pendingMarketOrders[i];
@@ -558,53 +594,162 @@
             }
         }
 
-        sweepPendingMarketOrders() {
-            if (!this.pendingMarketOrders.length) return [];
+        repegOpp1Orders(onlySide = null) {
+            if (this._inRepeg) return [];
+            this._inRepeg = true;
             const allFills = [];
-            let i = 0;
-            while (i < this.pendingMarketOrders.length) {
-                const pm = this.pendingMarketOrders[i];
-                if (!pm || pm.remaining <= 0) {
-                    this.pendingMarketOrders.splice(i, 1);
-                    continue;
-                }
-                const opp = pm.side === 'buy' ? this.asks : this.bids;
-                while (pm.remaining > 0 && opp.length > 0) {
-                    const top = opp[0];
-                    if (top.remaining <= 0) {
-                        opp.shift();
-                        continue;
+            try {
+                const candidates = [];
+                if (onlySide !== 'sell') {
+                    for (let i = 0; i < this.bids.length; i++) {
+                        const o = this.bids[i];
+                        if (o && o.pegMode === 'OPP_1' && o.remaining > 0) candidates.push(o);
                     }
-                    if (pm.ownerId && top.ownerId === pm.ownerId) {
-                        opp.shift();
-                        const canceledQty = top.remaining;
-                        top.remaining = 0;
-                        top.status = 'CANCELED_STP';
-                        if (typeof this.onOrderCanceled === 'function') {
-                            this.onOrderCanceled(top, 'STP', canceledQty);
+                }
+                if (onlySide !== 'buy') {
+                    for (let i = 0; i < this.asks.length; i++) {
+                        const o = this.asks[i];
+                        if (o && o.pegMode === 'OPP_1' && o.remaining > 0) candidates.push(o);
+                    }
+                }
+                if (!candidates.length) return allFills;
+
+                // 强平单优先追价，同级按 FIFO
+                candidates.sort((a, b) => {
+                    const al = a.isLiquidation ? 1 : 0;
+                    const bl = b.isLiquidation ? 1 : 0;
+                    if (al !== bl) return bl - al;
+                    return a.seq - b.seq;
+                });
+
+                for (let c = 0; c < candidates.length; c++) {
+                    const ord = candidates[c];
+                    if (!ord || ord.remaining <= 0) continue;
+                    const mySide = ord.side === 'buy' ? this.bids : this.asks;
+                    const oppSide = ord.side === 'buy' ? this.asks : this.bids;
+
+                    // 找对手价1（忽略零余量及同账户挂单）
+                    let oppTop = null;
+                    for (let j = 0; j < oppSide.length; j++) {
+                        const x = oppSide[j];
+                        if (!x || x.remaining <= 0) continue;
+                        if (ord.ownerId && x.ownerId === ord.ownerId) continue;
+                        oppTop = x;
+                        break;
+                    }
+                    if (!oppTop) continue;
+
+                    let targetTicks = oppTop.priceTicks;
+                    if (this.limitDownTicks != null && targetTicks < this.limitDownTicks) targetTicks = this.limitDownTicks;
+                    if (this.limitUpTicks != null && targetTicks > this.limitUpTicks) targetTicks = this.limitUpTicks;
+                    targetTicks = Math.max(1, targetTicks);
+
+                    const myIdx = mySide.indexOf(ord);
+                    if (myIdx < 0) continue;
+                    mySide.splice(myIdx, 1);
+
+                    if (targetTicks !== ord.priceTicks) {
+                        ord.priceTicks = targetTicks;
+                        ord.price = fromTicks(targetTicks);
+                        ord.seq = this.seq++;
+                    }
+
+                    // 仅按对手价1撮合，不一次性扫穿更深档位
+                    while (ord.remaining > 0 && oppSide.length > 0) {
+                        const top = oppSide[0];
+                        if (!top || top.remaining <= 0) {
+                            oppSide.shift();
+                            continue;
                         }
-                        continue;
+                        if (!this._doesCross(ord.side, targetTicks, top)) break;
+                        if (ord.ownerId && top.ownerId === ord.ownerId) {
+                            if (top.isLiquidation) break;
+                            oppSide.shift();
+                            const canceledQty = top.remaining;
+                            top.remaining = 0;
+                            top.status = 'CANCELED_STP';
+                            if (typeof this.onOrderCanceled === 'function') {
+                                this.onOrderCanceled(top, 'STP', canceledQty);
+                            }
+                            continue;
+                        }
+                        let fillQty = Math.min(ord.remaining, top.remaining);
+                        if (!ord.isLiquidation && typeof this.canMatchMarketOrder === 'function') {
+                            fillQty = Math.min(fillQty, this.canMatchMarketOrder(ord, top.price, fillQty));
+                            if (fillQty <= 0) break;
+                        }
+                        const trade = this._executeMatchedTrade(top, ord, fillQty, Date.now());
+                        allFills.push(trade);
+                        if (top.remaining <= 0) oppSide.shift();
                     }
-                    let fillQty = Math.min(pm.remaining, top.remaining);
-                    if (typeof this.canMatchMarketOrder === 'function') {
-                        fillQty = Math.min(fillQty, this.canMatchMarketOrder(pm, top.price, fillQty));
+
+                    if (ord.remaining <= 0) {
+                        ord.status = 'FILLED';
+                    } else {
+                        ord.status = ord.filledQty > 0 ? 'PARTIALLY_FILLED' : 'OPEN';
+                        this._insertResting(ord);
                     }
-                    if (fillQty <= 0) break;
-                    const trade = this._executeMatchedTrade(top, pm, fillQty, Date.now());
-                    allFills.push(trade);
-                    if (top.remaining <= 0) opp.shift();
                 }
-                if (pm.remaining <= 0) {
-                    pm.status = 'FILLED';
-                    this.pendingMarketOrders.splice(i, 1);
-                } else {
-                    if (pm.filledQty > 0) pm.status = 'PARTIALLY_FILLED';
-                    i++;
-                }
+            } finally {
+                this._inRepeg = false;
             }
             if (allFills.length > 0) {
                 this.evaluateStops('last');
             }
+            return allFills;
+        }
+
+        sweepPendingMarketOrders() {
+            const allFills = [];
+            if (this.pendingMarketOrders.length) {
+                let i = 0;
+                while (i < this.pendingMarketOrders.length) {
+                    const pm = this.pendingMarketOrders[i];
+                    if (!pm || pm.remaining <= 0) {
+                        this.pendingMarketOrders.splice(i, 1);
+                        continue;
+                    }
+                    const opp = pm.side === 'buy' ? this.asks : this.bids;
+                    while (pm.remaining > 0 && opp.length > 0) {
+                        const top = opp[0];
+                        if (top.remaining <= 0) {
+                            opp.shift();
+                            continue;
+                        }
+                        if (pm.ownerId && top.ownerId === pm.ownerId) {
+                            if (top.isLiquidation) break;
+                            opp.shift();
+                            const canceledQty = top.remaining;
+                            top.remaining = 0;
+                            top.status = 'CANCELED_STP';
+                            if (typeof this.onOrderCanceled === 'function') {
+                                this.onOrderCanceled(top, 'STP', canceledQty);
+                            }
+                            continue;
+                        }
+                        let fillQty = Math.min(pm.remaining, top.remaining);
+                        if (typeof this.canMatchMarketOrder === 'function') {
+                            fillQty = Math.min(fillQty, this.canMatchMarketOrder(pm, top.price, fillQty));
+                        }
+                        if (fillQty <= 0) break;
+                        const trade = this._executeMatchedTrade(top, pm, fillQty, Date.now());
+                        allFills.push(trade);
+                        if (top.remaining <= 0) opp.shift();
+                    }
+                    if (pm.remaining <= 0) {
+                        pm.status = 'FILLED';
+                        this.pendingMarketOrders.splice(i, 1);
+                    } else {
+                        if (pm.filledQty > 0) pm.status = 'PARTIALLY_FILLED';
+                        i++;
+                    }
+                }
+                if (allFills.length > 0) {
+                    this.evaluateStops('last');
+                }
+            }
+            const repegFills = this.repegOpp1Orders();
+            if (repegFills.length > 0) allFills.push(...repegFills);
             return allFills;
         }
 
@@ -713,6 +858,9 @@
             const tif = type === 'MARKET'
                 ? (rawOrder.tif ? String(rawOrder.tif).toUpperCase() : 'GTC')
                 : String(rawOrder.tif || 'GTC').toUpperCase();
+            const isOpp1Peg = (type === 'MARKET' && tif !== 'IOC') || !!rawOrder.isLiquidation;
+            const effType = isOpp1Peg ? 'LIMIT' : type;
+            const effTif = isOpp1Peg ? 'GTC' : tif;
             const qty = Math.floor(Number(rawOrder.qty != null ? rawOrder.qty : rawOrder.quantity) || 0);
             const ownerId = rawOrder.ownerId || rawOrder.agentId || 'ANON';
             const ts = rawOrder.ts != null ? rawOrder.ts : Date.now();
@@ -725,7 +873,10 @@
 
             let priceTicks = null;
             let price = null;
-            if (type === 'LIMIT') {
+            if (isOpp1Peg) {
+                priceTicks = this._resolveOpp1Ticks(side, ownerId, !!rawOrder.isLiquidation);
+                price = fromTicks(priceTicks);
+            } else if (effType === 'LIMIT') {
                 priceTicks = toTicks(rawOrder.price);
                 if (priceTicks <= 0) {
                     return { ok: false, status: 'REJECTED_INVALID_PRICE', reason: '委托价格必须大于 0', filled: 0, remaining: qty, fills: [], stpCanceled: [] };
@@ -745,7 +896,7 @@
             }
 
             // POST_ONLY：若立即触及对手最优价或待成交市价单，原子拒单，绝不吃单也不触发 STP
-            if (type === 'LIMIT' && tif === 'POST_ONLY') {
+            if (!isOpp1Peg && effType === 'LIMIT' && effTif === 'POST_ONLY') {
                 const pendingHit = this._hasMatchingPendingMarket(side, ownerId, price);
                 const bestOpp = side === 'buy' ? this.bestAskOrder() : this.bestBidOrder();
                 if (pendingHit || (bestOpp && this._doesCross(side, priceTicks, bestOpp))) {
@@ -764,7 +915,7 @@
             }
 
             // FOK：原子预检是否可全额成交（排除自身挂单），不足则零变更直接撤单
-            if (type === 'LIMIT' && tif === 'FOK') {
+            if (!isOpp1Peg && effType === 'LIMIT' && effTif === 'FOK') {
                 if (!this._canFillAll(side, qty, 'LIMIT', priceTicks, ownerId)) {
                     return {
                         ok: false,
@@ -785,15 +936,18 @@
                 ownerId,
                 agentId: rawOrder.agentId || ownerId,
                 side,
-                type,
-                tif,
-                price: type === 'MARKET' ? null : price,
-                priceTicks: type === 'MARKET' ? null : priceTicks,
+                type: effType,
+                originalType: type === 'MARKET' ? 'MARKET' : (rawOrder.originalType || type),
+                pegMode: isOpp1Peg ? 'OPP_1' : (rawOrder.pegMode || null),
+                tif: effTif,
+                price: effType === 'MARKET' ? null : price,
+                priceTicks: effType === 'MARKET' ? null : priceTicks,
                 quantity: qty,
                 remaining: qty,
                 filledQty: 0,
                 filledNotional: 0,
                 positionAction: rawOrder.positionAction || 'open', // 'open' | 'close'（期货精确 OI 用）
+                isLiquidation: !!rawOrder.isLiquidation,
                 ts,
                 status: 'NEW',
                 isFutures: this.isFutures,
@@ -806,24 +960,25 @@
             const stpCanceled = [];
             const realTs = rawOrder.realTs || Date.now();
 
-            // 若新来的是限价单，先让排队中的持续吃单市价/强平单吃掉它
-            if (type === 'LIMIT' && this.pendingMarketOrders.length > 0) {
+            // 兼容旧版 pendingMarketOrders 排队撮合
+            if (effType === 'LIMIT' && this.pendingMarketOrders.length > 0) {
                 this._matchLimitAgainstPendingMarkets(order, fills, stpCanceled, realTs);
             }
 
-            // 主撮合循环：严格按照对手盘价格-时间优先逐笔成交
+            // 主撮合循环：OPP_1 单仅在对手价1成交，普通限价单按价格-时间优先撮合
             while (order.remaining > 0 && opp.length > 0) {
                 const top = opp[0];
                 if (top.remaining <= 0) {
                     opp.shift();
                     continue;
                 }
-                if (type === 'LIMIT' && !this._doesCross(side, priceTicks, top)) {
+                if (effType === 'LIMIT' && !this._doesCross(side, priceTicks, top)) {
                     break;
                 }
 
-                // 自成交防范 (STP - Cancel Resting)：撤销自己已有挂单并通知回调解冻资金/库存/保证金
+                // 自成交防范 (STP - Cancel Resting)：严禁撤销自身强平单
                 if (ownerId && top.ownerId === ownerId) {
+                    if (top.isLiquidation) break;
                     opp.shift();
                     const canceledQty = top.remaining;
                     top.remaining = 0;
@@ -836,7 +991,7 @@
                 }
 
                 let fillQty = Math.min(order.remaining, top.remaining);
-                if (type === 'MARKET' && typeof this.canMatchMarketOrder === 'function') {
+                if ((type === 'MARKET' || isOpp1Peg) && !order.isLiquidation && typeof this.canMatchMarketOrder === 'function') {
                     fillQty = Math.min(fillQty, this.canMatchMarketOrder(order, top.price, fillQty));
                     if (fillQty <= 0) break;
                 }
@@ -851,20 +1006,29 @@
             // 处理未成交余量
             if (order.remaining <= 0) {
                 order.status = 'FILLED';
-            } else if (tif === 'IOC') {
+            } else if (effTif === 'IOC') {
                 order.status = order.filledQty > 0 ? 'PARTIALLY_FILLED' : 'EXPIRED';
                 const expiredQty = order.remaining;
                 if (typeof this.onOrderCanceled === 'function' && expiredQty > 0) {
                     this.onOrderCanceled(order, type === 'MARKET' ? 'MARKET_UNFILLED' : 'IOC_EXPIRED', expiredQty);
                 }
-            } else if (type === 'MARKET') {
-                // 持续市价单 / 强制平仓单：一直挂在持续吃单队列吃掉后续对手价，直至全部成交
-                order.status = order.filledQty > 0 ? 'PARTIALLY_FILLED' : 'OPEN';
-                this._insertPendingMarket(order);
             } else {
-                // GTC 或 POST_ONLY 入簿排队
+                // GTC / POST_ONLY / OPP_1 均直接以真实限价挂单入簿展示
+                const sideArr = side === 'buy' ? this.bids : this.asks;
+                const sideWasEmpty = sideArr.length === 0;
                 order.status = order.filledQty > 0 ? 'PARTIALLY_FILLED' : 'OPEN';
                 this._insertResting(order);
+                if (typeof this.onOrderRested === 'function' && !rawOrder._fromStop) {
+                    this.onOrderRested(order);
+                }
+                // 当原本为空的一侧迎来新普通限价单时，立即唤醒对侧 OPP_1 追价挂单
+                if (!isOpp1Peg && !this._inRepeg && sideWasEmpty) {
+                    const oppSideName = side === 'buy' ? 'sell' : 'buy';
+                    if (this.hasOpp1Orders(oppSideName)) {
+                        const wakeFills = this.repegOpp1Orders(oppSideName);
+                        if (wakeFills.length) fills.push(...wakeFills);
+                    }
+                }
             }
 
             // 若有成交，立即评估依赖最新成交价 (last) 的条件单
@@ -873,6 +1037,7 @@
             }
 
             const avgPrice = order.filledQty > 0 ? +(order.filledNotional / order.filledQty).toFixed(4) : 0;
+            const oppPxText = order.price != null ? `¥${order.price.toFixed(2)}` : '';
             return {
                 ok: order.filledQty > 0 || order.status === 'OPEN',
                 order,
@@ -886,10 +1051,10 @@
                 stpCanceled,
                 reason:
                     order.status === 'FILLED' ? '全部成交' :
-                    order.status === 'OPEN' && type === 'MARKET' ? '市价单已进入持续吃单队列，等待对手挂单自动吃单' :
+                    order.status === 'OPEN' && isOpp1Peg ? `已按对手价1限价 ${oppPxText} 挂单排队，随盘口自动追价直至全部成交` :
                     order.status === 'OPEN' ? '已挂入盘口等待撮合' :
-                    order.status === 'PARTIALLY_FILLED' && tif === 'IOC' ? `部分成交 ${order.filledQty}，其余 ${order.remaining} 已按 IOC 撤单` :
-                    order.status === 'PARTIALLY_FILLED' && type === 'MARKET' ? `部分成交 ${order.filledQty}，余 ${order.remaining} 持续在市场吃单直至全部成交` :
+                    order.status === 'PARTIALLY_FILLED' && effTif === 'IOC' ? `部分成交 ${order.filledQty}，其余 ${order.remaining} 已按 IOC 撤单` :
+                    order.status === 'PARTIALLY_FILLED' && isOpp1Peg ? `部分成交 ${order.filledQty}，余 ${order.remaining} 按对手价1限价 ${oppPxText} 挂单追价` :
                     order.status === 'PARTIALLY_FILLED' ? `部分成交 ${order.filledQty}，余 ${order.remaining} 继续排队` :
                     '当前盘口无对手单，已撤回'
             };
@@ -1089,6 +1254,13 @@
                 filledQty: Math.max(0, (qty || rem) - rem),
                 ownerId: saved.ownerId || 'PLAYER',
                 agentId: saved.agentId || 'PLAYER',
+                pegMode: saved.pegMode || null,
+                originalType: saved.originalType || saved.type || 'LIMIT',
+                isLiquidation: !!saved.isLiquidation,
+                isDeliveryLiquidation: !!saved.isDeliveryLiquidation,
+                isCrossLiq: !!saved.isCrossLiq,
+                feeRateOverride: saved.feeRateOverride != null ? saved.feeRateOverride : undefined,
+                targetPositionId: saved.targetPositionId || null,
                 status: rem < qty ? 'PARTIALLY_FILLED' : 'OPEN',
                 isFutures: this.isFutures,
                 isPlayer: true
@@ -1273,6 +1445,19 @@
             this.bankruptAt = null;
             this.farmPlots = opts.farmPlots || (type === 'farmer' ? 20 : 0);
             this.specialtyCrops = opts.specialtyCrops || [];
+            this.plots = type === 'farmer'
+                ? Array.from({ length: this.farmPlots }, (_, idx) => ({
+                    id: idx,
+                    soilWater: 70 + Math.floor(Math.random() * 21),
+                    soilFertility: 75 + Math.floor(Math.random() * 21),
+                    weeds: 0,
+                    pests: 0,
+                    crop: null
+                }))
+                : [];
+            this.seedPurchases = 0;
+            this.plantedTotal = 0;
+            this.harvestedTotal = 0;
             this.nextDecisionAt = 0;
             this.reactionMs = opts.reactionMs || (type === 'merchant' ? 350 : type === 'fund' ? 420 : type === 'retail' ? 480 : 680);
             this.isMarketMaker = false; // 严禁无限资金做市商
@@ -1649,25 +1834,18 @@
                         let qty = 0;
                         const isSupply = this.game.isSupplyItem?.(pid);
                         if (def.type === 'bank_desk') {
-                            qty = Math.floor(160 + Math.random() * 90);
+                            qty = pid.startsWith('seed_') ? Math.floor(240 + Math.random() * 140) : Math.floor(175 + Math.random() * 95);
                         } else if (def.type === 'market_maker') {
-                            qty = Math.floor(110 + Math.random() * 65);
+                            qty = pid.startsWith('seed_') ? Math.floor(180 + Math.random() * 100) : Math.floor(125 + Math.random() * 70);
                         } else if (def.type === 'merchant') {
-                            qty = isSupply ? Math.floor(75 + Math.random() * 95) : Math.floor(95 + Math.random() * 125);
+                            qty = pid.startsWith('seed_') ? Math.floor(160 + Math.random() * 140) : (isSupply ? Math.floor(85 + Math.random() * 95) : Math.floor(105 + Math.random() * 125));
                         } else if (def.type === 'processor') {
                             qty = Math.floor(45 + Math.random() * 55);
                         } else if (def.type === 'pension') {
                             if (Math.random() < 0.35) qty = Math.floor(35 + Math.random() * 45);
                         } else if (def.type === 'farmer') {
-                            if (specCrops.includes(pid)) {
-                                qty = def.style === 'estate_farm' ? Math.floor(170 + Math.random() * 110)
-                                    : def.style === 'coop_farm' ? Math.floor(95 + Math.random() * 85)
-                                    : Math.floor(55 + Math.random() * 55);
-                            } else if (isSupply && Math.random() < 0.65) {
-                                qty = Math.floor(18 + Math.random() * 32);
-                            } else if (Math.random() < 0.25) {
-                                qty = Math.floor(15 + Math.random() * 35);
-                            }
+                            // 严禁农场主凭空获得任何农产品货物，必须先买良种再经真实种植采收！
+                            qty = 0;
                         } else if (def.type === 'arbitrageur') {
                             if (Math.random() < 0.22) qty = Math.floor(18 + Math.random() * 28);
                         } else if (def.type === 'retail') {
@@ -1728,6 +1906,9 @@
             allFutProducts.forEach(pid => {
                 this._seedRealFutLiquidity(pid, pid === activeFut, pid === activeFut ? 50 : 5);
             });
+
+            // 5b. 农场主真实从种子市场购种并播种初始化地块（零凭空刷货）
+            this._initializeFarmerPlots();
 
             // 产生首日真实开盘撮合成交（让活跃合约和前 6 个农产品从第 1 天就有真实持仓与到期交割计划）
             markets.forEach(m => {
@@ -1994,6 +2175,261 @@
             }
         }
 
+        // ====== 跨市场真实期现对比报价（仅参考现货各市场真实买卖盘，绝不引用 markPrice） ======
+        _getCrossMarketSpotQuotes(prodId) {
+            const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+            const takerFee = EXCHANGE_FEES.spot.taker;
+            const makerFee = EXCHANGE_FEES.spot.maker;
+            let cheapestBuy = null;
+            let richestSell = null;
+            let wSum = 0, wTotal = 0;
+
+            for (let i = 0; i < markets.length; i++) {
+                const m = markets[i];
+                const book = this.spotBooks[this._bookKey(m.id, prodId)];
+                if (!book) continue;
+                const a1 = book.bestAsk();
+                const b1 = book.bestBid();
+                const last = book.lastTradePrice;
+                const tRate = m.transportCostRate || 0;
+                const ref = last != null ? last : (a1 != null && b1 != null ? (a1 + b1) * 0.5 : (a1 ?? b1));
+                if (ref != null && ref > 0) {
+                    const w = 1 + Math.log10(1 + (book.dayVolume || 0));
+                    wSum += ref * w;
+                    wTotal += w;
+                }
+                if (a1 != null && a1 > 0) {
+                    const effAsk = a1 * (1 + tRate + takerFee);
+                    if (!cheapestBuy || effAsk < cheapestBuy.effAsk) {
+                        cheapestBuy = { market: m, book, ask: a1, bid: b1, last, effAsk, takerFee: tRate + takerFee, makerFee: tRate + makerFee };
+                    }
+                }
+                if (b1 != null && b1 > 0) {
+                    const effBid = b1 * (1 - tRate - takerFee);
+                    if (!richestSell || effBid > richestSell.effBid) {
+                        richestSell = { market: m, book, bid: b1, ask: a1, last, effBid, takerFee: tRate + takerFee, makerFee: tRate + makerFee };
+                    }
+                }
+            }
+            const spotMid = wTotal > 0 ? wSum / wTotal : null;
+            return { cheapestBuy, richestSell, spotMid };
+        }
+
+        // ====== 农场主真实购种与种植生命周期（零凭空刷货，与玩家一致） ======
+        _farmerBuySeeds(ag, cropId, neededCount) {
+            if (!ag || ag.status !== 'ACTIVE' || neededCount <= 0) return 0;
+            const seedId = 'seed_' + cropId;
+            const cfg = typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG[cropId] : null;
+            const baseSeedPx = Math.max(1, Number(cfg?.seedCost) || 15);
+            const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+            let bought = 0;
+
+            // 1. 优先从四大现货市场挑选最便宜的真实良种卖盘购买
+            let rem = Math.floor(neededCount);
+            const hasSeedBook = markets.some(m => !!this.spotBooks[this._bookKey(m.id, seedId)]);
+            if (hasSeedBook) {
+                for (let attempt = 0; attempt < markets.length && rem > 0; attempt++) {
+                    let bestM = null, bestAsk = Infinity;
+                    for (let i = 0; i < markets.length; i++) {
+                        const m = markets[i];
+                        const b = this.spotBooks[this._bookKey(m.id, seedId)];
+                        if (!b) continue;
+                        const a1 = b.bestAsk();
+                        if (a1 != null && a1 > 0) {
+                            const eff = a1 * (1 + (m.transportCostRate || 0) + EXCHANGE_FEES.spot.taker);
+                            if (eff < bestAsk) { bestAsk = eff; bestM = { m, a1 }; }
+                        }
+                    }
+                    if (!bestM) break;
+                    const res = this._submitAgentSpotOrder(ag, bestM.m.id, seedId, {
+                        side: 'buy', type: 'LIMIT', tif: 'IOC', price: bestM.a1, qty: rem
+                    });
+                    if (!res || res.filled <= 0) break;
+                    bought += res.filled;
+                    rem -= res.filled;
+                }
+            }
+
+            // 2. 现货良种市场未开启或卖盘暂缺时，严格付费向种子站购入（绝不免费刷种子）
+            if (rem > 0 && ag.cash >= baseSeedPx) {
+                const maxAfford = Math.floor(ag.cash / baseSeedPx);
+                const buyQty = Math.min(rem, maxAfford);
+                if (buyQty > 0) {
+                    const cost = buyQty * baseSeedPx;
+                    const paid = this._collectToTreasury(ag, cost, 'fee');
+                    const actualQty = Math.floor(paid / baseSeedPx);
+                    if (actualQty > 0) {
+                        const oldQ = ag.inventory[seedId] || 0;
+                        const oldAvg = ag.avgCost[seedId] || baseSeedPx;
+                        ag.inventory[seedId] = oldQ + actualQty;
+                        ag.avgCost[seedId] = (oldQ * oldAvg + actualQty * baseSeedPx) / Math.max(1, ag.inventory[seedId]);
+                        bought += actualQty;
+                        rem -= actualQty;
+                    }
+                }
+            }
+
+            ag.seedPurchases = (ag.seedPurchases || 0) + bought;
+            return bought;
+        }
+
+        _farmerPlantAndCare(ag, season, allowCredit = true) {
+            if (!ag || ag.status !== 'ACTIVE' || !Array.isArray(ag.plots) || !ag.plots.length) return { bought: 0, planted: 0 };
+            const cropsPool = (ag.specialtyCrops && ag.specialtyCrops.length)
+                ? ag.specialtyCrops
+                : Object.keys(typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG : {});
+            if (!cropsPool.length) return { bought: 0, planted: 0 };
+
+            const emptyPlots = ag.plots.filter(pl => !pl.crop);
+            let bought = 0;
+            let planted = 0;
+
+            if (emptyPlots.length > 0) {
+                // 优先选择当季适宜且盈利较高的作物
+                const ranked = [...cropsPool].sort((a, b) => {
+                    const ca = CROPS_CONFIG?.[a];
+                    const cb = CROPS_CONFIG?.[b];
+                    const sa = ca?.suitableSeasons?.includes(season) ? 1 : 0;
+                    const sb = cb?.suitableSeasons?.includes(season) ? 1 : 0;
+                    if (sa !== sb) return sb - sa;
+                    const pa = (this._getSpotRefPrice(a, ag.homeMarket) || ca?.basePrice || 10) * (ca?.baseYield || 40) - (ca?.seedCost || 15);
+                    const pb = (this._getSpotRefPrice(b, ag.homeMarket) || cb?.basePrice || 10) * (cb?.baseYield || 40) - (cb?.seedCost || 15);
+                    return pb - pa;
+                });
+
+                const desired = {};
+                emptyPlots.forEach((_, idx) => {
+                    const cid = ranked[idx % Math.min(2, ranked.length)];
+                    desired[cid] = (desired[cid] || 0) + 1;
+                });
+
+                Object.entries(desired).forEach(([cid, cnt]) => {
+                    const seedId = 'seed_' + cid;
+                    const have = ag.availInventory(seedId);
+                    if (have < cnt) {
+                        const need = cnt - have;
+                        let got = this._farmerBuySeeds(ag, cid, need);
+                        if (got < need && allowCredit && ag.loanBalance < ag.initialCapital * 0.8 && this.macroMonetary) {
+                            const seedCost = Math.max(1, CROPS_CONFIG?.[cid]?.seedCost || 15);
+                            const loanWant = Math.min((need - got) * seedCost, this.macroMonetary.treasuryCash * 0.015);
+                            if (loanWant >= seedCost) {
+                                this._disburseFromTreasury(ag, loanWant);
+                                ag.loanBalance += loanWant;
+                                got += this._farmerBuySeeds(ag, cid, need - got);
+                            }
+                        }
+                        bought += got;
+                    }
+                });
+
+                for (let i = 0; i < emptyPlots.length; i++) {
+                    const pl = emptyPlots[i];
+                    let chosen = null;
+                    for (let r = 0; r < ranked.length; r++) {
+                        const cid = ranked[(i + r) % ranked.length];
+                        if (ag.availInventory('seed_' + cid) >= 1) { chosen = cid; break; }
+                    }
+                    if (!chosen) continue;
+                    const seedId = 'seed_' + chosen;
+                    const seedUnitCost = ag.avgCost[seedId] || CROPS_CONFIG?.[chosen]?.seedCost || 15;
+                    ag.inventory[seedId] = Math.max(0, (ag.inventory[seedId] || 0) - 1);
+                    pl.crop = {
+                        cropId: chosen,
+                        growth: 0,
+                        stage: 'seed',
+                        careScore: 80,
+                        harvestWaitDays: 0,
+                        seedCostPaid: seedUnitCost,
+                        careCostPaid: 0
+                    };
+                    planted += 1;
+                    ag.plantedTotal = (ag.plantedTotal || 0) + 1;
+                }
+            }
+
+            // 模拟与玩家一致的田间照料（耗材库存或真实扣款）
+            const useToolOrPay = (toolId, unitFee) => {
+                if (ag.availInventory(toolId) >= 1) {
+                    ag.inventory[toolId] = Math.max(0, (ag.inventory[toolId] || 0) - 1);
+                    return ag.avgCost[toolId] || unitFee;
+                }
+                if (ag.cash >= unitFee) {
+                    return this._collectToTreasury(ag, unitFee, 'storage');
+                }
+                return 0;
+            };
+            for (let i = 0; i < ag.plots.length; i++) {
+                const pl = ag.plots[i];
+                if (!pl.crop) continue;
+                const cfg = CROPS_CONFIG?.[pl.crop.cropId];
+                if (!cfg) continue;
+                if (pl.soilWater < cfg.waterNeed) {
+                    const paid = useToolOrPay('water_bucket', 6);
+                    if (paid > 0) { pl.soilWater = Math.min(100, pl.soilWater + 40); pl.crop.careCostPaid += paid; }
+                }
+                if (pl.soilFertility < cfg.fertilizerNeed) {
+                    const paid = useToolOrPay('fertilizer_pack', 25);
+                    if (paid > 0) { pl.soilFertility = Math.min(100, pl.soilFertility + 35); pl.crop.careCostPaid += paid; }
+                }
+                if (pl.weeds > 25) {
+                    const paid = useToolOrPay('weed_tool', 10);
+                    if (paid > 0) { pl.weeds = 0; pl.crop.careCostPaid += paid; }
+                }
+                if (pl.pests > 15) {
+                    const paid = useToolOrPay('pest_spray', 18);
+                    if (paid > 0) { pl.pests = 0; pl.crop.careCostPaid += paid; }
+                }
+            }
+            return { bought, planted };
+        }
+
+        _initializeFarmerPlots() {
+            const season = (typeof SEASONS !== 'undefined' && this.game.state?.time) ? SEASONS[this.game.state.time.seasonIndex] : '春';
+            this.activeFarmers.forEach(ag => {
+                if (!ag || ag.status !== 'ACTIVE' || !Array.isArray(ag.plots) || !ag.plots.length) return;
+                const targetCount = Math.max(1, Math.floor(ag.plots.length * 0.75));
+                const cropsPool = (ag.specialtyCrops && ag.specialtyCrops.length)
+                    ? ag.specialtyCrops
+                    : Object.keys(typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG : {});
+                if (!cropsPool.length) return;
+
+                // 真实购入初始在田种子（绝不免费刷货）
+                const perCrop = {};
+                for (let i = 0; i < targetCount; i++) {
+                    const cid = cropsPool[i % cropsPool.length];
+                    perCrop[cid] = (perCrop[cid] || 0) + 1;
+                }
+                Object.entries(perCrop).forEach(([cid, cnt]) => {
+                    this._farmerBuySeeds(ag, cid, cnt);
+                });
+
+                let plantedIdx = 0;
+                for (let i = 0; i < targetCount; i++) {
+                    const cid = cropsPool[i % cropsPool.length];
+                    const seedId = 'seed_' + cid;
+                    if (ag.availInventory(seedId) < 1) continue;
+                    const seedUnitCost = ag.avgCost[seedId] || CROPS_CONFIG?.[cid]?.seedCost || 15;
+                    ag.inventory[seedId] = Math.max(0, (ag.inventory[seedId] || 0) - 1);
+                    // 模拟持续经营中的地块生长阶段（所有在田作物均已真实付费购种）
+                    const isNearMature = (plantedIdx % 3 === 0);
+                    const growth = isNearMature ? (84 + Math.floor(Math.random() * 11)) : (22 + Math.floor(Math.random() * 44));
+                    const stage = growth >= 100 ? 'mature' : growth > 60 ? 'fruiting' : growth > 25 ? 'sprout' : 'seed';
+                    ag.plots[plantedIdx].crop = {
+                        cropId: cid,
+                        growth,
+                        stage,
+                        careScore: 80 + Math.floor(Math.random() * 12),
+                        harvestWaitDays: 0,
+                        seedCostPaid: seedUnitCost,
+                        careCostPaid: 0
+                    };
+                    ag.plantedTotal = (ag.plantedTotal || 0) + 1;
+                    plantedIdx += 1;
+                }
+                ag.lastAction = `购种${ag.seedPurchases || 0}粒 · 在田${plantedIdx}/${ag.plots.length}块`;
+            });
+        }
+
         _seedRealBookLiquidity(marketId, prodId, isActive = false, targetLevels = null) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return;
@@ -2055,7 +2491,7 @@
                         const maxAfford = Math.floor((ag.cash * budgetFrac) / Math.max(0.05, bp * 1.05));
                         const qty = Math.min(desiredQty, maxAfford);
                         if (qty < minQty) continue;
-                        const hasWaitSell = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0);
+                        const hasWaitSell = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0) || book.hasOpp1Orders('sell');
                         const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'buy', type: 'LIMIT', tif: hasWaitSell ? 'GTC' : 'POST_ONLY', price: bp, qty });
                         if (res && res.ok) {
                             if (res.remaining > 0) existingBidTicks.add(bt);
@@ -2089,7 +2525,7 @@
                             : isDeep
                                 ? Math.min(avail, 1 + Math.floor(Math.random() * 2))
                                 : Math.min(avail, Math.max(4, Math.floor(avail * 0.12) + Math.floor(lvl * 0.6)));
-                        const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0);
+                        const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0) || book.hasOpp1Orders('buy');
                         const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'sell', type: 'LIMIT', tif: hasWaitBuy ? 'GTC' : 'POST_ONLY', price: ap, qty: sellQty });
                         if (res && res.ok) {
                             if (res.remaining > 0) existingAskTicks.add(at);
@@ -2108,7 +2544,8 @@
             if (!book) return;
             const reqLevels = isActive ? clamp(Number(targetLevels) || this.activeFutLevels || 50, 1, MAX_BOOK_LEVELS) : 5;
             const cur = book.lastTradePrice || 15;
-            const spotIdx = this._multiMarketSpotAnchor(prodId) || cur;
+            const spotQuotes = this._getCrossMarketSpotQuotes(prodId);
+            const spotIdx = spotQuotes.spotMid || this._multiMarketSpotAnchor(prodId) || cur;
             const basisPct = (cur - spotIdx) / Math.max(0.01, spotIdx);
             const anchor = Math.abs(basisPct) > 0.05
                 ? round2(spotIdx + clamp(cur - spotIdx, -spotIdx * 0.04, spotIdx * 0.04))
@@ -2153,15 +2590,20 @@
             const safeAsks = askPool.length ? askPool : pool;
 
             let bCursor = Math.floor(Math.random() * safeBids.length);
-            if (book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0)) {
-                let absorbBidTicks = Math.max(minTicks, bidStartTicks - bidStep);
-                if (bestAskTicks != null) absorbBidTicks = Math.min(absorbBidTicks, bestAskTicks - 1);
+            const waitSellPm = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0);
+            const waitSellOpp1 = book.asks.find(o => o.pegMode === 'OPP_1' && o.remaining > 0);
+            if (waitSellPm || waitSellOpp1) {
+                let absorbBidTicks = waitSellOpp1
+                    ? waitSellOpp1.priceTicks
+                    : Math.max(minTicks, bidStartTicks - bidStep);
+                if (!waitSellOpp1 && bestAskTicks != null) absorbBidTicks = Math.min(absorbBidTicks, bestAskTicks - 1);
+                absorbBidTicks = clamp(absorbBidTicks, minTicks, maxTicks);
                 if (absorbBidTicks >= 1) {
                     const absorbBp = fromTicks(absorbBidTicks);
                     const absorbQty = Math.max(80, Math.round(180 * bidQtyScale));
                     const maxIter = Math.min(safeBids.length, 24);
                     for (let k = 0; k < maxIter; k++) {
-                        if (!book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0)) break;
+                        if (!book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0) && !book.hasOpp1Orders('sell')) break;
                         const ag = safeBids[(bCursor + k) % safeBids.length];
                         const pos = ag.futPositions[prodId];
                         if (pos && pos.side === 'short') continue;
@@ -2187,7 +2629,7 @@
                     const pos = ag.futPositions[prodId];
                     if (pos && pos.side === 'short') continue;
                     const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
-                    const hasWaitSell = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0);
+                    const hasWaitSell = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0) || book.hasOpp1Orders('sell');
                     const res = this._submitAgentFutOrder(ag, prodId, {
                         side: 'buy', type: 'LIMIT', tif: hasWaitSell ? 'GTC' : 'POST_ONLY', price: bp, qty, positionAction: 'open', marginRate
                     });
@@ -2200,15 +2642,20 @@
             }
 
             let aCursor = Math.floor(Math.random() * safeAsks.length);
-            if (book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0)) {
-                let absorbAskTicks = Math.min(maxTicks, askStartTicks + askStep);
-                if (bestBidTicks != null) absorbAskTicks = Math.max(absorbAskTicks, bestBidTicks + 1);
+            const waitBuyPm = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0);
+            const waitBuyOpp1 = book.bids.find(o => o.pegMode === 'OPP_1' && o.remaining > 0);
+            if (waitBuyPm || waitBuyOpp1) {
+                let absorbAskTicks = waitBuyOpp1
+                    ? waitBuyOpp1.priceTicks
+                    : Math.min(maxTicks, askStartTicks + askStep);
+                if (!waitBuyOpp1 && bestBidTicks != null) absorbAskTicks = Math.max(absorbAskTicks, bestBidTicks + 1);
+                absorbAskTicks = clamp(absorbAskTicks, minTicks, maxTicks);
                 if (absorbAskTicks >= 1 && absorbAskTicks <= maxTicks) {
                     const absorbAp = fromTicks(absorbAskTicks);
                     const absorbQty = Math.max(80, Math.round(180 * askQtyScale));
                     const maxIter = Math.min(safeAsks.length, 24);
                     for (let k = 0; k < maxIter; k++) {
-                        if (!book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0)) break;
+                        if (!book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0) && !book.hasOpp1Orders('buy')) break;
                         const ag = safeAsks[(aCursor + k) % safeAsks.length];
                         const pos = ag.futPositions[prodId];
                         if (pos && pos.side === 'long') continue;
@@ -2234,7 +2681,7 @@
                     const pos = ag.futPositions[prodId];
                     if (pos && pos.side === 'long') continue;
                     const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
-                    const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0);
+                    const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0) || book.hasOpp1Orders('buy');
                     const res = this._submitAgentFutOrder(ag, prodId, {
                         side: 'sell', type: 'LIMIT', tif: hasWaitBuy ? 'GTC' : 'POST_ONLY', price: ap, qty, positionAction: 'open', marginRate
                     });
@@ -2299,14 +2746,20 @@
                 if (bgFut !== activeFutProd) this._runArbitrageur(bgFut, bgFut);
             }
 
-            // 4. 持续推进排队中的市价/强平单吃单，更新 Mark Price 并检查强平/破产
+            // 4. 持续推进排队中的市价/强平单（对手价1限价单自动追价直至全部成交），更新风险指标
             Object.values(this.spotBooks).forEach(sb => {
-                if (sb.pendingMarketOrders && sb.pendingMarketOrders.length > 0) sb.sweepPendingMarketOrders();
+                if ((sb.pendingMarketOrders && sb.pendingMarketOrders.length > 0) || sb.hasOpp1Orders()) {
+                    sb.sweepPendingMarketOrders();
+                }
             });
             Object.entries(this.futBooks).forEach(([pid, fb]) => {
-                if (fb.pendingMarketOrders && fb.pendingMarketOrders.length > 0) {
-                    const hasLiqBuy = fb.pendingMarketOrders.some(o => o.isLiquidation && o.side === 'buy' && o.remaining > 0);
-                    const hasLiqSell = fb.pendingMarketOrders.some(o => o.isLiquidation && o.side === 'sell' && o.remaining > 0);
+                const hasPending = fb.pendingMarketOrders && fb.pendingMarketOrders.length > 0;
+                const hasOpp1 = fb.hasOpp1Orders();
+                if (hasPending || hasOpp1) {
+                    const hasLiqBuy = (fb.pendingMarketOrders || []).some(o => o.isLiquidation && o.side === 'buy' && o.remaining > 0)
+                        || fb.bids.some(o => o.pegMode === 'OPP_1' && o.isLiquidation && o.remaining > 0);
+                    const hasLiqSell = (fb.pendingMarketOrders || []).some(o => o.isLiquidation && o.side === 'sell' && o.remaining > 0)
+                        || fb.asks.some(o => o.pegMode === 'OPP_1' && o.isLiquidation && o.remaining > 0);
                     if ((hasLiqBuy && fb.asks.length === 0) || (hasLiqSell && fb.bids.length === 0)) {
                         this._seedRealFutLiquidity(pid, true, Math.max(20, this.activeFutLevels || 50));
                     }
@@ -2459,10 +2912,61 @@
 
             const fkey = 'FUT|' + prodId;
             const cur = book.lastTradePrice || 15;
-            const spotIdx = this._multiMarketSpotAnchor(prodId) || cur;
+            const fBid = book.bestBid();
+            const fAsk = book.bestAsk();
+            const spotQuotes = this._getCrossMarketSpotQuotes(prodId);
+            const spotIdx = spotQuotes.spotMid || this._multiMarketSpotAnchor(prodId) || cur;
             const basisPct = (cur - spotIdx) / Math.max(0.01, spotIdx);
             if (!forceActive && Math.abs(basisPct) <= 0.035 && this.simTimeMs < agent.nextDecisionAt) return;
             agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (Math.abs(basisPct) > 0.035 ? 0.3 : (0.5 + Math.random() * 0.85));
+
+            // 严禁引用 markPrice：做市商与各模拟角色直接对比四大市场真实最低/最高现货价与期货盘口
+            const dynFloor = this.futuresState[prodId]?.dynamicMarginRate || 0.10;
+            const rawMargin = agent.leverageRange[0] + Math.random() * (agent.leverageRange[1] - agent.leverageRange[0]);
+            const mRate = Math.max(dynFloor, rawMargin);
+            const cheapest = spotQuotes.cheapestBuy;
+            const richest = spotQuotes.richestSell;
+            const isSpotArbRole = agent.type === 'market_maker' || agent.type === 'arbitrageur' || agent.type === 'bank_desk' || agent.type === 'merchant' || agent.type === 'hedge_fund' || agent.type === 'fund' || agent.type === 'processor' || agent.type === 'farmer';
+
+            // 情况一：期货高于最便宜现货 -> 买最便宜市场现货 + 期货开空单
+            if (isSpotArbRole && cheapest && (cur > cheapest.effAsk * 1.002 || (fBid != null && fBid > cheapest.effAsk))) {
+                const pairUnit = cheapest.ask * (1 + cheapest.takerFee) + Math.max(cheapest.effAsk, cur) * (mRate + EXCHANGE_FEES.futures.taker);
+                const pairQty = Math.min(160, Math.floor((agent.cash * 0.25) / Math.max(0.1, pairUnit)));
+                if (pairQty >= 10) {
+                    const sRes = this._submitAgentSpotOrder(agent, cheapest.market.id, prodId, {
+                        side: 'buy', type: 'LIMIT', tif: 'IOC', price: cheapest.ask, qty: pairQty, isArb: true
+                    });
+                    const futQty = (sRes && sRes.filled >= 10) ? sRes.filled : (agent.type === 'market_maker' || agent.type === 'bank_desk' || agent.type === 'arbitrageur' ? pairQty : 0);
+                    if (futQty >= 10) {
+                        const fShortPx = Math.max(0.05, round2(Math.max(cheapest.effAsk * 1.001, (fBid != null && fBid > cheapest.effAsk) ? fBid : (fAsk || cur))));
+                        this._submitAgentFutOrder(agent, prodId, {
+                            side: 'sell', type: 'LIMIT', tif: (fBid != null && fBid >= fShortPx) ? 'IOC' : 'GTC',
+                            price: fShortPx, qty: futQty, positionAction: 'open', marginRate: mRate, isArb: true
+                        });
+                        agent.lastAction = `现货套利 买${cheapest.market.shortName || cheapest.market.id}${sRes?.filled || 0}+空期${futQty}@¥${fShortPx.toFixed(2)}`;
+                        return;
+                    }
+                }
+            }
+
+            // 情况二：最高价现货高于期货且自有现货库存 -> 卖出现货 + 期货开多买回同样或更多数量 (1.0x~1.35x)
+            if (isSpotArbRole && richest && agent.availInventory(prodId) >= 10 && (richest.effBid > cur * 1.002 || (fAsk != null && richest.effBid > fAsk))) {
+                const sellQty = Math.min(160, agent.availInventory(prodId));
+                const sRes = this._submitAgentSpotOrder(agent, richest.market.id, prodId, {
+                    side: 'sell', type: 'LIMIT', tif: 'IOC', price: richest.bid, qty: sellQty, isArb: true
+                });
+                if (sRes && sRes.filled >= 10) {
+                    const buyBackMult = 1.0 + Math.random() * 0.35;
+                    const desiredLong = Math.max(sRes.filled, Math.round(sRes.filled * buyBackMult));
+                    const fLongPx = Math.max(0.05, round2(Math.min(richest.effBid * 0.999, (fAsk != null && fAsk < richest.effBid) ? fAsk : (fBid || cur))));
+                    this._submitAgentFutOrder(agent, prodId, {
+                        side: 'buy', type: 'LIMIT', tif: (fAsk != null && fAsk <= fLongPx) ? 'IOC' : 'GTC',
+                        price: fLongPx, qty: desiredLong, positionAction: 'open', marginRate: mRate, isArb: true
+                    });
+                    agent.lastAction = `反向现货套利 卖${richest.market.shortName || richest.market.id}${sRes.filled}+多期${desiredLong}@¥${fLongPx.toFixed(2)}`;
+                    return;
+                }
+            }
 
             const trend = ((this.emaShort[fkey] || cur) - (this.emaLong[fkey] || cur)) / Math.max(0.01, this.emaLong[fkey] || cur);
             // 更新延迟/带噪气候新闻感知与情绪指标 (FOMO / Panic)
@@ -2537,9 +3041,7 @@
             const stretchedProfit = pos && ((pos.side === 'long' && basisPct > 0.025) || (pos.side === 'short' && basisPct < -0.025));
             const closeProb = stretchedProfit ? 0.90 : 0.60;
             const shouldClose = pos && pos.qty >= 50 && ((pos.side === 'long' && side === 'sell' && Math.random() < closeProb) || (pos.side === 'short' && side === 'buy' && Math.random() < closeProb));
-            const dynFloor = this.futuresState[prodId]?.dynamicMarginRate || 0.10;
-            const rawMargin = agent.leverageRange[0] + Math.random() * (agent.leverageRange[1] - agent.leverageRange[0]);
-            const marginRate = Math.max(dynFloor, rawMargin);
+            const marginRate = mRate;
             const qty = shouldClose ? Math.min(pos.qty, 80 + Math.floor(Math.random() * 140)) : (60 + Math.floor(Math.random() * 140));
 
             if (Math.random() < (Math.abs(basisPct) > 0.03 ? 0.62 : 0.44) || forceActive) {
@@ -2668,12 +3170,41 @@
                         }
                     }
                 });
+
+                // 价差足够大时，做市商/投行/粮商/对冲基金同步参与买最便宜现货 + 期货挂空单
+                if (bestOpp.netSpread > bestOpp.spotBuyPx * 0.008) {
+                    const extraPool = (this.activeMarketMakers || []).concat(this.activeBankDesks || [], this.activeMerchants || [], this.activeHedgeFunds || [])
+                        .filter(a => a && a.status === 'ACTIVE' && a.cash >= 1500);
+                    const exStart = Math.floor(Math.random() * Math.max(1, extraPool.length));
+                    for (let e = 0; e < Math.min(3, extraPool.length); e++) {
+                        const ag = extraPool[(exStart + e) % extraPool.length];
+                        const existingPos = ag.futPositions[futProdId];
+                        if (existingPos && existingPos.side === 'long' && existingPos.qty > 0) continue;
+                        const sPx = clamp(round2(bestOpp.spotBuyPx), bestOpp.book.limitDown || 0.05, bestOpp.book.limitUp || 999999);
+                        const fPx = clamp(round2(bestOpp.futShortPx), fBook.limitDown || 0.05, fBook.limitUp || 999999);
+                        if (!(fPx * (1 - futMakerFee) > sPx * (1 + bestOpp.spotFee))) continue;
+                        const marginRate = 0.18;
+                        const unitTotalCash = sPx * (1 + bestOpp.spotFee) + fPx * (marginRate + futMakerFee);
+                        const pairQty = Math.min(150, Math.floor((ag.cash * 0.22) / Math.max(0.1, unitTotalCash)));
+                        if (pairQty < 10) continue;
+                        const sRes = this._submitAgentSpotOrder(ag, bestOpp.market.id, futProdId, {
+                            side: 'buy', type: 'LIMIT', tif: 'GTC', price: sPx, qty: pairQty, isCrossArb: true
+                        });
+                        if (sRes && (sRes.ok || sRes.filled > 0)) {
+                            this._submitAgentFutOrder(ag, futProdId, {
+                                side: 'sell', type: 'LIMIT', tif: 'GTC', price: fPx, qty: pairQty,
+                                positionAction: 'open', marginRate, deliveryDays: 5, isCrossArb: true, isFullBudget: true
+                            });
+                            ag.lastAction = `联动套利 买${bestOpp.market.shortName || bestOpp.market.id}@¥${sPx.toFixed(2)}+空期@¥${fPx.toFixed(2)}`;
+                        }
+                    }
+                }
             }
 
             // B. 吃单正向期现套利 (Cash-and-Carry): 期货买一明显高于最便宜现货含费卖一 -> 买现货 + 限价 IOC 空期货（绝不低于现货锚砸盘！）
             if (bestBuyM && fBid != null && fBid * (1 - futTakerFee) > minBuyEff * 1.006) {
-                const takerPool = this.activeArbitrageurs.concat(this.activeMerchants, this.activeFunds);
-                const maxPicks = basisPct > 0.05 ? 3 : (basisPct > 0.02 ? 2 : 1);
+                const takerPool = this.activeArbitrageurs.concat(this.activeMarketMakers || [], this.activeBankDesks || [], this.activeHedgeFunds || [], this.activeMerchants, this.activeFunds);
+                const maxPicks = basisPct > 0.05 ? 4 : (basisPct > 0.02 ? 3 : 2);
                 const picks = Math.min(maxPicks, takerPool.length);
                 const futMinSellPx = Math.max(0.05, round2(Math.max(minBuyEff * 1.004, spotIdx * 1.002)));
                 for (let t = 0; t < picks; t++) {
@@ -2705,7 +3236,7 @@
             };
             if (fBid != null && fBid > spotIdx * 1.018) {
                 const hedgeMinPx = Math.max(0.05, round2(spotIdx * 1.008));
-                const holders = this.activeFarmers.concat(this.activeMerchants, this.activeArbitrageurs)
+                const holders = this.activeFarmers.concat(this.activeMerchants, this.activeArbitrageurs, this.activeMarketMakers || [], this.activeBankDesks || [])
                     .filter(a => a && a.status === 'ACTIVE' && a.cash >= 600 && a.availInventory(futProdId) >= 20);
                 for (let h = 0; h < Math.min(2, holders.length); h++) {
                     const arb = holders[Math.floor(Math.random() * holders.length)];
@@ -2722,7 +3253,7 @@
                 }
                 if (fBid > spotIdx * 1.03) {
                     const convMinPx = Math.max(0.05, round2(spotIdx * 1.01));
-                    const convPool = this.activeArbitrageurs.concat(this.activeFunds).filter(a => a && a.status === 'ACTIVE' && a.cash >= 1000);
+                    const convPool = this.activeArbitrageurs.concat(this.activeFunds, this.activeMarketMakers || [], this.activeHedgeFunds || []).filter(a => a && a.status === 'ACTIVE' && a.cash >= 1000);
                     const start = Math.floor(Math.random() * Math.max(1, convPool.length));
                     for (let c = 0; c < Math.min(3, convPool.length); c++) {
                         const arb = convPool[(start + c) % convPool.length];
@@ -2751,21 +3282,54 @@
                 }
             }
 
-            // C. 反向期现套利 (Reverse Cash-and-Carry): 最贵现货净买一明显高于期货卖一 -> 卖真现货 + 限价 IOC 多期货（绝不高于现货锚扫盘！）
-            if (bestSellM && fAsk != null && maxSellEff > fAsk * (1 + futTakerFee) * 1.010) {
-                const holders = this.activeArbitrageurs.concat(this.activeMerchants, this.activeFarmers).filter(a => a && a.status === 'ACTIVE' && a.availInventory(futProdId) >= 20);
-                const picks = basisPct < -0.05 ? 3 : (basisPct < -0.02 ? 2 : 1);
-                const futMaxBuyPx = round2(Math.min(maxSellEff * 0.994, spotIdx * 0.998));
+            // C. 反向期现套利 (Reverse Cash-and-Carry): 现货高于期货时，持货角色在最高价现货市场卖出现货并在期货开多买回同样或更多数量 (1.0x~1.35x)
+            if (bestSellM && fAsk != null && maxSellEff > fAsk * (1 + futTakerFee) * 1.006) {
+                const holders = this.activeArbitrageurs.concat(this.activeMarketMakers || [], this.activeBankDesks || [], this.activeMerchants, this.activeFarmers, this.activeProcessors || [], this.activeHedgeFunds || [])
+                    .filter(a => a && a.status === 'ACTIVE' && a.availInventory(futProdId) >= 10);
+                const picks = basisPct < -0.05 ? 4 : (basisPct < -0.02 ? 3 : 2);
+                const futMaxBuyPx = round2(Math.min(maxSellEff * 0.996, spotIdx * 0.999));
                 for (let t = 0; t < Math.min(picks, holders.length); t++) {
                     const arb = holders[Math.floor(Math.random() * holders.length)];
                     const qty = Math.min(180, arb.availInventory(futProdId));
                     const sRes = this._submitAgentSpotOrder(arb, bestSellM.id, futProdId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty, isArb: true });
                     if (sRes && sRes.filled >= 10) {
+                        const longQty = Math.max(sRes.filled, Math.round(sRes.filled * (1.0 + Math.random() * 0.35)));
                         this._submitAgentFutOrder(arb, futProdId, {
-                            side: 'buy', type: 'LIMIT', tif: 'IOC', price: futMaxBuyPx, qty: sRes.filled,
+                            side: 'buy', type: 'LIMIT', tif: 'IOC', price: futMaxBuyPx, qty: longQty,
                             positionAction: 'open', marginRate: 0.20, deliveryDays: 5, isArb: true
                         });
-                        arb.lastAction = `反向期现套利 卖${bestSellM.shortName || bestSellM.id}${sRes.filled}+限多期货<=¥${futMaxBuyPx.toFixed(2)}`;
+                        arb.lastAction = `反向期现套利 卖${bestSellM.shortName || bestSellM.id}${sRes.filled}+多期${longQty}<=¥${futMaxBuyPx.toFixed(2)}`;
+                    }
+                }
+            }
+
+            // C-limit. 限价反向套利：最贵现货净卖价高于当前期货盘口参考价时，持货方挂现货卖单 + 挂期货多单买回 >= 卖出数量
+            const fCompareForRev = fAsk != null ? fAsk : (fBid != null ? fBid : fLast);
+            if (bestSellM && maxSellEff > fCompareForRev * 1.004 && !(fBid != null && fBid >= maxSellEff)) {
+                const sBook = this.spotBooks[this._bookKey(bestSellM.id, futProdId)];
+                const holders = (this.activeMarketMakers || []).concat(this.activeBankDesks || [], this.activeArbitrageurs, this.activeMerchants, this.activeFarmers)
+                    .filter(a => a && a.status === 'ACTIVE' && a.cash >= 600 && a.availInventory(futProdId) >= 10);
+                if (sBook && holders.length) {
+                    const sAskPx = clamp(round2(maxSellBid != null ? maxSellBid : (sBook.lastTradePrice || fCompareForRev)), sBook.limitDown || 0.05, sBook.limitUp || 999999);
+                    const fBidPx = clamp(round2(fCompareForRev), fBook.limitDown || 0.05, fBook.limitUp || 999999);
+                    if (sAskPx > fBidPx) {
+                        const startH = Math.floor(Math.random() * holders.length);
+                        for (let h = 0; h < Math.min(2, holders.length); h++) {
+                            const ag = holders[(startH + h) % holders.length];
+                            const sellQty = Math.min(120, ag.availInventory(futProdId));
+                            const longQty = Math.max(sellQty, Math.round(sellQty * (1.0 + Math.random() * 0.30)));
+                            if (countOpenFutArb(ag.agentId, 'buy') >= 2) continue;
+                            const sRes = this._submitAgentSpotOrder(ag, bestSellM.id, futProdId, {
+                                side: 'sell', type: 'LIMIT', tif: 'GTC', price: sAskPx, qty: sellQty, isArb: true
+                            });
+                            if (sRes && (sRes.ok || sRes.filled > 0)) {
+                                this._submitAgentFutOrder(ag, futProdId, {
+                                    side: 'buy', type: 'LIMIT', tif: 'GTC', price: fBidPx, qty: longQty,
+                                    positionAction: 'open', marginRate: 0.18, deliveryDays: 5, isArb: true
+                                });
+                                ag.lastAction = `挂单反向套利 卖${bestSellM.shortName || bestSellM.id}${sellQty}@¥${sAskPx.toFixed(2)}+多期${longQty}@¥${fBidPx.toFixed(2)}`;
+                            }
+                        }
                     }
                 }
             }
@@ -3282,8 +3846,8 @@
                 defaultCount += 1;
                 this.totalAgentDefaults += 1;
                 if (remQty > 0) {
-                    ag.lastAction = `⚠️ 交割持续强平 ${prodId} 余${remQty}/${origQty}kg`;
-                    return `${reasonLabel}：已成交 ${filledQty}kg，余 ${remQty}kg 持续吃单直至全部平仓（5%强平费）`;
+                    ag.lastAction = `⚠️ 交割强平追价 ${prodId} 余${remQty}/${origQty}kg`;
+                    return `${reasonLabel}：已成交 ${filledQty}kg，余 ${remQty}kg 按对手价1挂限价单持续追价直至全部平仓（5%强平费）`;
                 }
                 ag.lastAction = `⚠️ 交割强平 ${prodId} ${origQty}kg (费¥${estFee})`;
                 return `${reasonLabel}：强制平仓 ${origQty}kg @ ¥${filledAvgPx.toFixed(2)}（扣总价值5%强平费 ¥${estFee}）`;
@@ -3895,8 +4459,14 @@
             this.processAgentFuturesDelivery();
             this._checkAgentLiquidationsAndBankruptcy();
 
-            // 2. 活跃虚拟农场主每日采收（受天气单产倍率驱动），扣除仓储/农资并计提农业信贷利息
+            // 2. 活跃虚拟农场主每日地块生长与采收（严格与玩家一致：仅成熟地块才可收获，空地必须付费购种再播种）
             const activeProd = this.game.currentFutureProductId || 'wheat';
+            const weatherObj = this.game.state?.weather || {};
+            const wLoss = weatherObj.waterLoss != null ? weatherObj.waterLoss : 12;
+            const wRain = weatherObj.rain || 0;
+            const wPestRisk = weatherObj.pestRisk != null ? weatherObj.pestRisk : 0.10;
+            const hasFullCfg = typeof CROPS_CONFIG !== 'undefined';
+
             this.activeFarmers.forEach(ag => {
                 if (ag.status !== 'ACTIVE') return;
                 if (ag.loanBalance > 0) {
@@ -3904,32 +4474,91 @@
                     const paid = this._collectToTreasury(ag, interest, 'interest');
                     if (paid < interest) ag.loanBalance += (interest - paid);
                 }
-                ag.specialtyCrops.forEach(cropId => {
-                    const cfg = typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG[cropId] : null;
-                    const suit = cfg && cfg.suitableSeasons ? (cfg.suitableSeasons.includes(season) ? 1.2 : 0.7) : 1;
-                    const harvest = Math.max(4, Math.round((ag.farmPlots * 0.75) * suit * weatherBoost * yieldMult));
-                    const oldQ = ag.inventory[cropId] || 0;
-                    const oldAvg = ag.avgCost[cropId] || (cfg?.basePrice || 10);
-                    const growCostUnit = Math.max(1, (cfg?.basePrice || 10) * 0.35);
-                    ag.inventory[cropId] = oldQ + harvest;
-                    ag.avgCost[cropId] = (oldQ * oldAvg + harvest * growCostUnit) / Math.max(1, ag.inventory[cropId]);
-                    const plantFee = Math.round(harvest * growCostUnit * 0.08);
-                    const paid = this._collectToTreasury(ag, plantFee, 'storage');
-                    if (paid < plantFee && ag.loanBalance < ag.initialCapital * 0.8 && this.macroMonetary) {
-                        const loan = Math.min(plantFee - paid, this.macroMonetary.treasuryCash * 0.02);
-                        if (loan > 0) {
-                            this._disburseFromTreasury(ag, loan);
-                            ag.loanBalance += loan;
+
+                let dayHarvest = 0;
+                let matureCount = 0;
+                let growingCount = 0;
+                const plots = Array.isArray(ag.plots) ? ag.plots : [];
+                for (let i = 0; i < plots.length; i++) {
+                    const pl = plots[i];
+                    pl.soilWater = clamp(Math.round(pl.soilWater - wLoss + wRain), 0, 100);
+                    if (Math.random() < 0.22) pl.weeds = Math.min(100, (pl.weeds || 0) + 5 + Math.floor(Math.random() * 15));
+                    if (Math.random() < wPestRisk) pl.pests = Math.min(100, (pl.pests || 0) + 8 + Math.floor(Math.random() * 20));
+
+                    if (pl.crop) {
+                        const cfg = hasFullCfg ? CROPS_CONFIG[pl.crop.cropId] : null;
+                        const waterNeed = cfg?.waterNeed || 40;
+                        const fertNeed = cfg?.fertilizerNeed || 40;
+                        const baseRate = cfg?.baseGrowthRate || 20;
+                        const baseYield = cfg?.baseYield || 45;
+                        const suitable = cfg?.suitableSeasons ? cfg.suitableSeasons.includes(season) : true;
+
+                        const waterMod = pl.soilWater >= waterNeed ? 1.2 : pl.soilWater < 20 ? 0.75 : 0.9;
+                        const fertMod = pl.soilFertility >= fertNeed ? 1.15 : pl.soilFertility < 30 ? 0.8 : 0.95;
+                        const weedMod = pl.weeds > 40 ? 0.85 : 1.0;
+                        const pestMod = pl.pests > 30 ? 0.8 : 1.0;
+                        const seasonMod = suitable ? 1.1 : 0.7;
+
+                        if (pl.crop.stage !== 'mature') {
+                            const delta = baseRate * waterMod * fertMod * weedMod * pestMod * weatherBoost * seasonMod;
+                            pl.crop.growth = Math.min(100, +(pl.crop.growth + delta).toFixed(1));
+                            if (pl.crop.growth >= 100) pl.crop.stage = 'mature';
+                            else if (pl.crop.growth > 60) pl.crop.stage = 'fruiting';
+                            else if (pl.crop.growth > 25) pl.crop.stage = 'sprout';
+                            else pl.crop.stage = 'seed';
+                        } else {
+                            pl.crop.harvestWaitDays = (pl.crop.harvestWaitDays || 0) + 1;
+                            if (pl.crop.harvestWaitDays > 3) pl.crop.careScore = Math.max(10, pl.crop.careScore - 4);
                         }
+                        if (pl.soilWater >= waterNeed && pl.weeds === 0 && pl.pests === 0) {
+                            pl.crop.careScore = Math.min(100, (pl.crop.careScore || 80) + 4);
+                        } else if (pl.pests > 40 || pl.soilWater < 15) {
+                            pl.crop.careScore = Math.max(20, (pl.crop.careScore || 80) - 5);
+                        }
+                        pl.soilFertility = Math.max(10, pl.soilFertility - 2);
+
+                        // 仅当作物真实成熟后才可采收进入农场主库存（与玩家 harvestPlot 公式一致）
+                        if (pl.crop.stage === 'mature') {
+                            const finalYield = Math.max(
+                                1,
+                                Math.round(
+                                    baseYield *
+                                    (0.7 + (pl.soilFertility / 100) * 0.5) *
+                                    (0.8 + (pl.crop.careScore / 100) * 0.4) *
+                                    yieldMult *
+                                    (0.95 + Math.random() * 0.1)
+                                )
+                            );
+                            const cropId = pl.crop.cropId;
+                            const totalPlotCost = (pl.crop.seedCostPaid || (cfg?.seedCost || 15)) + (pl.crop.careCostPaid || 0);
+                            const unitCost = totalPlotCost / Math.max(1, finalYield);
+                            const oldQ = ag.inventory[cropId] || 0;
+                            const oldAvg = ag.avgCost[cropId] || unitCost;
+                            ag.inventory[cropId] = oldQ + finalYield;
+                            ag.avgCost[cropId] = (oldQ * oldAvg + finalYield * unitCost) / Math.max(1, ag.inventory[cropId]);
+                            ag.harvestedTotal = (ag.harvestedTotal || 0) + finalYield;
+                            dayHarvest += finalYield;
+                            matureCount += 1;
+                            pl.crop = null;
+                        } else {
+                            growingCount += 1;
+                        }
+                    } else if (pl.soilFertility < 95) {
+                        pl.soilFertility = Math.min(95, pl.soilFertility + 1);
                     }
-                });
-                // 盈余归还贷款
+                }
+
+                // 空地付费购种播种 & 在田作物照料
+                const pc = this._farmerPlantAndCare(ag, season, true);
+                growingCount = plots.filter(pl => !!pl.crop).length;
+
+                // 盈余归还农业信贷
                 if (ag.loanBalance > 0 && ag.cash > ag.initialCapital * 0.5) {
                     const repay = Math.min(ag.loanBalance, ag.cash - ag.initialCapital * 0.4);
                     const paid = this._collectToTreasury(ag, repay, 'interest');
                     ag.loanBalance = Math.max(0, ag.loanBalance - paid);
                 }
-                ag.lastAction = `农场采收 (${ag.farmPlots}亩·单产${(yieldMult * 100).toFixed(0)}%)`;
+                ag.lastAction = `购种${pc.bought}·在田${growingCount}/${plots.length}·熟收${dayHarvest}kg(${matureCount}块)`;
             });
 
             // 2b. 区域粮商与食品加工厂每日弹性终端消费消耗、加工成本与利润税回流国库
@@ -3976,7 +4605,7 @@
             if (today % 10 === 0) this._extractWhaleProfits();
             this._spawnEvolutionarySpeculators();
 
-            // 3. 更新全部现货订单簿新一日 +10% 涨停（无跌停）；期货保持无单日涨跌幅限制（仅更新昨结价与阶梯提保刹车）
+            // 3. 更新全部现货订单簿新一日 +10% 涨停（无跌停）；期货保持无单日涨跌幅限制（仅更新昨结价与阶梯提保刹车，不引用 markPrice）
             Object.values(this.spotBooks).forEach(book => {
                 const close = book.lastTradePrice || book.prevClose || 15;
                 book.setPriceLimits(close, PRICE_LIMIT_BAND, null);
@@ -3986,7 +4615,7 @@
                 book.dayLow = close;
             });
             Object.entries(this.futBooks).forEach(([pid, book]) => {
-                const settle = book.markPrice || book.lastTradePrice || book.prevClose || 15;
+                const settle = book.lastTradePrice || book.prevClose || 15;
                 const prev = this.futuresState[pid]?.previousPrice || settle;
                 this._updateSteppedMarginBrake(pid, settle, prev);
                 book.setPriceLimits(settle, null, null);
@@ -4033,6 +4662,10 @@
                     return { prodId: pid, side: pos.side, qty: pos.qty, entryPrice: pos.entryPrice, markPrice: mp, liqPrice: pos.liqPrice, margin: pos.margin, upnl: Math.round(upnl), deliveryDay: pos.deliveryDay, daysLeft };
                 });
 
+                const plotsArr = Array.isArray(ag.plots) ? ag.plots : [];
+                const plantedPlots = plotsArr.filter(pl => !!pl.crop).length;
+                const maturePlots = plotsArr.filter(pl => pl.crop && pl.crop.stage === 'mature').length;
+
                 return {
                     agentId: ag.agentId, name: ag.name, type: ag.type, style: ag.style,
                     typeLabel: TYPE_LABELS[ag.type] || ag.type, homeMarket: ag.homeMarket,
@@ -4044,6 +4677,9 @@
                     deliveryCount: ag.deliveryCount || 0,
                     defaultCount: ag.defaultCount || 0,
                     tradeCount: ag.tradeCount, farmPlots: ag.farmPlots,
+                    plantedPlots, maturePlots,
+                    seedPurchases: ag.seedPurchases || 0,
+                    harvestedTotal: ag.harvestedTotal || 0,
                     topInv, futPositions: futPosList, lastAction: ag.lastAction
                 };
             });

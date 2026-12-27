@@ -170,19 +170,29 @@ test('8. Naked futures shorting works without warehouse stock, never locks stock
 
   // Close all shorts manually -> records real counterparty
   const closeRes = core.closeAllFuturesPositions();
+  for (let step = 0; step < 25 && core.state.futures.positions.length > 0; step++) {
+    core.multiAgentMarket.futBooks.wheat.repegOpp1Orders();
+  }
   assert.ok(closeRes.ok && closeRes.count >= 1);
   assert.ok(core.state.futures.fills[0]?.counterparty && core.state.futures.fills[0]?.counterpartyRole);
 
   // Re-open uncovered short with 0 stock (consume remaining 90kg first) and hit delivery day -> forced default close logs real counterparty
   core.consumeWarehouseItem('wheat', core.getWarehouseItemCount('wheat', false), false);
   assert.strictEqual(core.getWarehouseItemCount('wheat', false), 0);
+  core.cancelAllFuturesOrders();
   core.multiAgentMarket.ensureFutBookDepth('wheat');
   const short2 = core.submitFuturesOrder({ productId: 'wheat', side: 'sell', type: 'MARKET', qty: 100, positionAction: 'open', marginRate: 0.1, deliveryDays: 7 });
   assert.ok(short2.ok);
+  for (let step = 0; step < 15 && core.state.futures.openOrders.length > 0; step++) {
+    core.multiAgentMarket.futBooks.wheat.repegOpp1Orders();
+  }
   const pos = core.state.futures.positions[0];
   const ins0 = core.state.futures.insuranceFund;
   core.state.time.totalDaysPassed = pos.deliveryDay;
   core.processFuturesDailyCheck();
+  for (let step = 0; step < 25 && core.state.futures.positions.length > 0; step++) {
+    core.multiAgentMarket.futBooks.wheat.repegOpp1Orders();
+  }
   assert.strictEqual(core.state.futures.positions.length, 0);
   assert.ok(core.state.futures.insuranceFund > ins0, 'Delivery default must charge 5% penalty into insuranceFund');
   const liqFill = core.state.futures.fills[0];
@@ -214,6 +224,9 @@ test('9. Cross-margin mode uses total account cash as collateral and only liquid
   const metrics = core.getCrossFuturesAccountMetrics();
   assert.ok(metrics.crossEquity <= 0, `Expected crossEquity <= 0, got ${metrics.crossEquity}`);
   core.checkIntradayFuturesRisk();
+  for (let step = 0; step < 25 && core.state.futures.positions.length > 0; step++) {
+    core.multiAgentMarket.futBooks.wheat.repegOpp1Orders();
+  }
   assert.strictEqual(core.state.futures.positions.length, 0, 'Cross margin must liquidate when all account funds are exhausted');
 });
 
@@ -282,7 +295,11 @@ test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arri
   const sOrd = core.submitSpotOrder({ marketId: 'local', productId: 'wheat', side: 'buy', type: 'MARKET', qty: 10 });
   assert.ok(sOrd.ok && sOrd.data.filled === 4 && sOrd.data.remaining === 6);
   assert.strictEqual(core.state.spotLimitOrders.length, 1);
-  assert.strictEqual(core.state.spotLimitOrders[0].type, 'MARKET');
+  assert.strictEqual(core.state.spotLimitOrders[0].type, 'LIMIT');
+  assert.strictEqual(core.state.spotLimitOrders[0].originalType, 'MARKET');
+  assert.strictEqual(core.state.spotLimitOrders[0].pegMode, 'OPP_1');
+  assert.strictEqual(sBook.bids.length, 1);
+  assert.strictEqual(sBook.bids[0].pegMode, 'OPP_1');
   assert.strictEqual(core.state.spotLimitOrders[0].remaining, 6);
 
   // New ask of 10kg arrives -> eats remaining 6kg automatically and removes from openOrders
@@ -317,7 +334,11 @@ test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arri
   const liqOrderId = core.state.futures.openOrders[0].orderId;
   assert.strictEqual(core.cancelFuturesOrder(liqOrderId).ok, false, 'Liquidation order must NOT be manually cancelable');
   assert.strictEqual(core.cancelAllFuturesOrders().count, 0, 'cancelAllFuturesOrders must skip liquidation orders');
-  assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+  assert.strictEqual(fBook.pendingMarketOrders.length, 0, 'OPP_1 liquidation must rest visibly on book rather than pendingMarketOrders');
+  assert.strictEqual(fBook.asks.length, 1, 'Liquidation OPP_1 ask must rest visibly on fBook.asks');
+  assert.strictEqual(fBook.asks[0].pegMode, 'OPP_1');
+  assert.strictEqual(fBook.asks[0].type, 'LIMIT');
+  assert.strictEqual(fBook.asks[0].isLiquidation, true);
 
   const buyer1 = mkt.activeFunds[0];
   const buyer2 = mkt.activeFunds[1];
@@ -330,6 +351,7 @@ test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arri
   assert.strictEqual(core.state.futures.positions.length, 0, 'Persistent liquidation must close 100% of position once depth arrives');
   assert.strictEqual(core.state.futures.openOrders.length, 0);
   assert.strictEqual(fBook.pendingMarketOrders.length, 0);
+  assert.strictEqual(fBook.asks.filter(o => o.isLiquidation).length, 0);
   const lastLiqFill = core.state.futures.fills[0];
   assert.strictEqual(lastLiqFill.action, 'liquidation');
   assert.ok(lastLiqFill.counterparty && lastLiqFill.counterpartyRole);
