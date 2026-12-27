@@ -129,6 +129,7 @@ test('7. Spot CLOB buy/sell and Futures NO-limit open/close + counterparties + e
   assert.ok(core.state.spotFills[0]?.counterpartyId, 'Spot fill must record counterpartyId');
   assert.ok(core.state.spotFills[0]?.counterpartyRole, 'Spot fill must record counterpartyRole');
 
+  core.multiAgentMarket.ensureFutBookDepth('wheat');
   const fo = core.submitFuturesOrder({ productId: 'wheat', side: 'buy', type: 'MARKET', qty: 100, positionAction: 'open', marginRate: 0.1 });
   assert.ok(fo.ok, `Expected futures market open ok: ${fo.error}`);
   assert.ok(core.state.futures.fills[0]?.counterparty, 'Futures fill must record counterparty name');
@@ -258,6 +259,80 @@ test('11. Admin set_cash sets exact cash (including 0) and rejects invalid amoun
   const okZero = core.adminAction('715202', 'set_cash', { amount: 0 });
   assert.strictEqual(okZero.ok, true);
   assert.strictEqual(core.state.cash, 0);
+});
+
+test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arriving quotes until 100% filled', () => {
+  const core = new AuthoritativeGameCore();
+  core.adminAction('715202', 'cash');
+  const mkt = core.multiAgentMarket;
+  const sBook = mkt.spotBooks['local|wheat'];
+  const fBook = mkt.futBooks.wheat;
+
+  // Empty spot asks except 4kg @ ¥10.00 -> submit 10kg MARKET buy
+  sBook.bids = [];
+  sBook.asks = [];
+  sBook.pendingMarketOrders = [];
+  sBook.setPriceLimits(10.00, 0.10, null);
+  sBook.lastTradePrice = 10.00;
+  const seller1 = mkt.activeFarmers[0];
+  seller1.inventory.wheat = 50;
+  seller1.frozenInventory.wheat = 0;
+  mkt._submitAgentSpotOrder(seller1, 'local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 4 });
+
+  const sOrd = core.submitSpotOrder({ marketId: 'local', productId: 'wheat', side: 'buy', type: 'MARKET', qty: 10 });
+  assert.ok(sOrd.ok && sOrd.data.filled === 4 && sOrd.data.remaining === 6);
+  assert.strictEqual(core.state.spotLimitOrders.length, 1);
+  assert.strictEqual(core.state.spotLimitOrders[0].type, 'MARKET');
+  assert.strictEqual(core.state.spotLimitOrders[0].remaining, 6);
+
+  // New ask of 10kg arrives -> eats remaining 6kg automatically and removes from openOrders
+  const seller2 = mkt.activeFarmers[1];
+  seller2.inventory.wheat = 50;
+  seller2.frozenInventory.wheat = 0;
+  mkt._submitAgentSpotOrder(seller2, 'local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.10, qty: 10 });
+  core._syncSpotOrdersState();
+  assert.strictEqual(core.state.spotLimitOrders.length, 0);
+  assert.strictEqual(sBook.pendingMarketOrders.length, 0);
+  assert.ok(core.getWarehouseItemCount('wheat', false) >= 10);
+
+  // Futures persistent forced liquidation: position 200kg long @ 10.00 with empty bids -> stays open, rejects USER cancel, eats 2 arriving bids
+  fBook.bids = [];
+  fBook.asks = [];
+  fBook.pendingMarketOrders = [];
+  mkt.playerFutOrders = [];
+  mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
+  core.state.futures.marginMode = 'isolated';
+  core.state.futures.positions = [{
+    id: 'LIQ_PERSIST_1', contractId: 'FUT_wheat', productId: 'wheat', side: 'long',
+    contracts: 200, lockedContracts: 0, reservedStockQty: 0, entryPrice: 10.00,
+    margin: 200, marginRate: 0.10, maintenanceMarginRate: 0.065, deliveryDays: 14,
+    deliveryDay: 15, status: 'open', liqPrice: 9.65
+  }];
+  core.state.futures.quotes.wheat.markPrice = 8.50;
+  core.checkIntradayFuturesRisk();
+
+  assert.strictEqual(core.state.futures.positions[0].liquidating, true);
+  assert.strictEqual(core.state.futures.openOrders.length, 1);
+  assert.strictEqual(core.state.futures.openOrders[0].isLiquidation, true);
+  const liqOrderId = core.state.futures.openOrders[0].orderId;
+  assert.strictEqual(core.cancelFuturesOrder(liqOrderId).ok, false, 'Liquidation order must NOT be manually cancelable');
+  assert.strictEqual(core.cancelAllFuturesOrders().count, 0, 'cancelAllFuturesOrders must skip liquidation orders');
+  assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+
+  const buyer1 = mkt.activeFunds[0];
+  const buyer2 = mkt.activeFunds[1];
+  buyer1.cash = 200000;
+  buyer2.cash = 200000;
+  mkt._submitAgentFutOrder(buyer1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.50, qty: 80, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+  assert.strictEqual(core.state.futures.positions[0].contracts, 120);
+  mkt._submitAgentFutOrder(buyer2, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 9.40, qty: 120, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+  assert.strictEqual(core.state.futures.positions.length, 0, 'Persistent liquidation must close 100% of position once depth arrives');
+  assert.strictEqual(core.state.futures.openOrders.length, 0);
+  assert.strictEqual(fBook.pendingMarketOrders.length, 0);
+  const lastLiqFill = core.state.futures.fills[0];
+  assert.strictEqual(lastLiqFill.action, 'liquidation');
+  assert.ok(lastLiqFill.counterparty && lastLiqFill.counterpartyRole);
 });
 
 console.log(`\nALL ${passed} CLOUD CORE & DELTA-SYNC TESTS PASSED!`);

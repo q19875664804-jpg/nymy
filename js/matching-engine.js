@@ -133,6 +133,7 @@
 
             this.bids = []; // 买盘：priceTicks 降序，seq 升序
             this.asks = []; // 卖盘：priceTicks 升序，seq 升序
+            this.pendingMarketOrders = []; // 持续吃单的市价单 / 强平单队列（直至全部成交）
             this.stopOrders = []; // 活跃条件止盈止损单
             this.trades = []; // 最近成交记录
 
@@ -162,6 +163,7 @@
             this.onOrderCanceled = options.onOrderCanceled || null;
             this.onStopTriggered = options.onStopTriggered || null;
             this.onOrderRested = options.onOrderRested || null;
+            this.canMatchMarketOrder = options.canMatchMarketOrder || null;
 
             if (options.prevClose && options.prevClose > 0) {
                 this.setPriceLimits(options.prevClose, this.upperBandPct, this.lowerBandPct);
@@ -374,9 +376,50 @@
             return priceTicks <= restingOrder.priceTicks;
         }
 
+        _insertPendingMarket(order) {
+            const isLiq = !!order.isLiquidation;
+            const sq = order.seq;
+            let idx = this.pendingMarketOrders.length;
+            for (let i = 0; i < this.pendingMarketOrders.length; i++) {
+                const cur = this.pendingMarketOrders[i];
+                const curLiq = !!cur.isLiquidation;
+                if ((isLiq && !curLiq) || (isLiq === curLiq && sq < cur.seq)) {
+                    idx = i;
+                    break;
+                }
+            }
+            this.pendingMarketOrders.splice(idx, 0, order);
+        }
+
+        _hasMatchingPendingMarket(side, ownerId, priceVal = null) {
+            for (let i = 0; i < this.pendingMarketOrders.length; i++) {
+                const pm = this.pendingMarketOrders[i];
+                if (!pm || pm.remaining <= 0 || pm.side === side) continue;
+                if (ownerId && pm.ownerId === ownerId) continue;
+                if (typeof this.canMatchMarketOrder === 'function' && priceVal != null) {
+                    if (this.canMatchMarketOrder(pm, priceVal, 1) <= 0) continue;
+                }
+                return pm;
+            }
+            return null;
+        }
+
         _canFillAll(side, qty, type, limitTicks, ownerId) {
-            const opp = side === 'buy' ? this.asks : this.bids;
             let avail = 0;
+            const limitPx = limitTicks != null ? fromTicks(limitTicks) : null;
+            for (let i = 0; i < this.pendingMarketOrders.length; i++) {
+                const pm = this.pendingMarketOrders[i];
+                if (!pm || pm.remaining <= 0 || pm.side === side) continue;
+                if (ownerId && pm.ownerId === ownerId) continue;
+                let cap = pm.remaining;
+                if (typeof this.canMatchMarketOrder === 'function' && limitPx != null) {
+                    cap = this.canMatchMarketOrder(pm, limitPx, cap);
+                }
+                if (cap <= 0) continue;
+                avail += cap;
+                if (avail >= qty) return true;
+            }
+            const opp = side === 'buy' ? this.asks : this.bids;
             for (let i = 0; i < opp.length; i++) {
                 const rest = opp[i];
                 if (rest.remaining <= 0) continue;
@@ -388,12 +431,191 @@
             return avail >= qty;
         }
 
+        _executeMatchedTrade(makerOrder, takerOrder, fillQty, realTs) {
+            const execPrice = makerOrder.price; // 严格按 Maker (挂单方) 价格成交
+            const execTicks = makerOrder.priceTicks;
+            const takerSide = takerOrder.side;
+
+            makerOrder.remaining -= fillQty;
+            makerOrder.filledQty = (makerOrder.filledQty || 0) + fillQty;
+            makerOrder.filledNotional = (makerOrder.filledNotional || 0) + execPrice * fillQty;
+            makerOrder.status = makerOrder.remaining <= 0 ? 'FILLED' : 'PARTIALLY_FILLED';
+
+            takerOrder.remaining -= fillQty;
+            takerOrder.filledQty = (takerOrder.filledQty || 0) + fillQty;
+            takerOrder.filledNotional = (takerOrder.filledNotional || 0) + execPrice * fillQty;
+
+            const buyOrder = takerSide === 'buy' ? takerOrder : makerOrder;
+            const sellOrder = takerSide === 'sell' ? takerOrder : makerOrder;
+
+            let oiDelta = 0;
+            let positionActionTag = '';
+            if (this.isFutures) {
+                const bOpen = buyOrder.positionAction !== 'close';
+                const sOpen = sellOrder.positionAction !== 'close';
+                if (bOpen && sOpen) {
+                    oiDelta = fillQty;
+                    positionActionTag = '双开';
+                } else if (!bOpen && !sOpen) {
+                    oiDelta = -fillQty;
+                    positionActionTag = '双平';
+                } else if (bOpen && !sOpen) {
+                    oiDelta = 0;
+                    positionActionTag = '多换';
+                } else {
+                    oiDelta = 0;
+                    positionActionTag = '空换';
+                }
+            }
+
+            const trade = {
+                tradeId: `${this.key}#T${this.tradeSeq++}`,
+                seq: this.tradeSeq - 1,
+                key: this.key,
+                price: execPrice,
+                priceTicks: execTicks,
+                qty: fillQty,
+                side: takerSide,
+                takerSide,
+                makerOrderId: makerOrder.orderId,
+                takerOrderId: takerOrder.orderId,
+                makerOwnerId: makerOrder.ownerId,
+                takerOwnerId: takerOrder.ownerId,
+                buyAgent: buyOrder.ownerId,
+                sellAgent: sellOrder.ownerId,
+                makerOrder,
+                takerOrder,
+                buyOrder,
+                sellOrder,
+                ts: realTs || Date.now(),
+                isFutures: this.isFutures,
+                oiDelta,
+                positionActionTag
+            };
+
+            this.lastTradePrice = execPrice;
+            this.lastTradeQty = fillQty;
+            this.lastTradeTs = trade.ts;
+            this.dayVolume += fillQty;
+            this.dayTurnover += execPrice * fillQty;
+            this.dayHigh = this.dayHigh == null ? execPrice : Math.max(this.dayHigh, execPrice);
+            this.dayLow = this.dayLow == null ? execPrice : Math.min(this.dayLow, execPrice);
+            this.trades.push(trade);
+            if (this.trades.length > 100) this.trades.shift();
+
+            if (typeof this.onTrade === 'function') {
+                this.onTrade(trade, this);
+            }
+            return trade;
+        }
+
+        _matchLimitAgainstPendingMarkets(limitOrder, fills, stpCanceled, realTs) {
+            if (!this.pendingMarketOrders.length || limitOrder.remaining <= 0) return;
+            let i = 0;
+            while (i < this.pendingMarketOrders.length && limitOrder.remaining > 0) {
+                const pm = this.pendingMarketOrders[i];
+                if (!pm || pm.remaining <= 0) {
+                    this.pendingMarketOrders.splice(i, 1);
+                    continue;
+                }
+                if (pm.side === limitOrder.side) {
+                    i++;
+                    continue;
+                }
+                if (limitOrder.ownerId && pm.ownerId === limitOrder.ownerId) {
+                    // 严禁用户通过自身挂单触发 STP 撤销自己的强平单
+                    if (pm.isLiquidation) {
+                        i++;
+                        continue;
+                    }
+                    this.pendingMarketOrders.splice(i, 1);
+                    const canceledQty = pm.remaining;
+                    pm.remaining = 0;
+                    pm.status = 'CANCELED_STP';
+                    stpCanceled.push({ order: pm, canceledQty });
+                    if (typeof this.onOrderCanceled === 'function') {
+                        this.onOrderCanceled(pm, 'STP', canceledQty);
+                    }
+                    continue;
+                }
+                let fillQty = Math.min(limitOrder.remaining, pm.remaining);
+                if (typeof this.canMatchMarketOrder === 'function') {
+                    fillQty = Math.min(fillQty, this.canMatchMarketOrder(pm, limitOrder.price, fillQty));
+                }
+                if (fillQty <= 0) {
+                    i++;
+                    continue;
+                }
+                const trade = this._executeMatchedTrade(limitOrder, pm, fillQty, realTs);
+                fills.push(trade);
+                if (pm.remaining <= 0) {
+                    pm.status = 'FILLED';
+                    this.pendingMarketOrders.splice(i, 1);
+                } else {
+                    pm.status = 'PARTIALLY_FILLED';
+                    i++;
+                }
+            }
+        }
+
+        sweepPendingMarketOrders() {
+            if (!this.pendingMarketOrders.length) return [];
+            const allFills = [];
+            let i = 0;
+            while (i < this.pendingMarketOrders.length) {
+                const pm = this.pendingMarketOrders[i];
+                if (!pm || pm.remaining <= 0) {
+                    this.pendingMarketOrders.splice(i, 1);
+                    continue;
+                }
+                const opp = pm.side === 'buy' ? this.asks : this.bids;
+                while (pm.remaining > 0 && opp.length > 0) {
+                    const top = opp[0];
+                    if (top.remaining <= 0) {
+                        opp.shift();
+                        continue;
+                    }
+                    if (pm.ownerId && top.ownerId === pm.ownerId) {
+                        opp.shift();
+                        const canceledQty = top.remaining;
+                        top.remaining = 0;
+                        top.status = 'CANCELED_STP';
+                        if (typeof this.onOrderCanceled === 'function') {
+                            this.onOrderCanceled(top, 'STP', canceledQty);
+                        }
+                        continue;
+                    }
+                    let fillQty = Math.min(pm.remaining, top.remaining);
+                    if (typeof this.canMatchMarketOrder === 'function') {
+                        fillQty = Math.min(fillQty, this.canMatchMarketOrder(pm, top.price, fillQty));
+                    }
+                    if (fillQty <= 0) break;
+                    const trade = this._executeMatchedTrade(top, pm, fillQty, Date.now());
+                    allFills.push(trade);
+                    if (top.remaining <= 0) opp.shift();
+                }
+                if (pm.remaining <= 0) {
+                    pm.status = 'FILLED';
+                    this.pendingMarketOrders.splice(i, 1);
+                } else {
+                    if (pm.filledQty > 0) pm.status = 'PARTIALLY_FILLED';
+                    i++;
+                }
+            }
+            if (allFills.length > 0) {
+                this.evaluateStops('last');
+            }
+            return allFills;
+        }
+
         /**
          * 非破坏性订单撮合模拟（准确反映真实深度、STP 排除自挂单、涨停限制与 FOK/Post-Only 校验）
          */
         simulateOrder(side, qty, opts = {}) {
             const type = String(opts.type || 'MARKET').toUpperCase();
-            const tif = type === 'MARKET' ? 'IOC' : String(opts.tif || 'GTC').toUpperCase();
+            const tif = type === 'MARKET'
+                ? (opts.tif ? String(opts.tif).toUpperCase() : 'GTC')
+                : String(opts.tif || 'GTC').toUpperCase();
             const ownerId = opts.ownerId || null;
             const targetQty = Math.floor(Number(qty) || 0);
             if (targetQty <= 0) {
@@ -417,12 +639,15 @@
 
             const opp = side === 'buy' ? this.asks : this.bids;
             const bestOpp = side === 'buy' ? this.bestAskOrder() : this.bestBidOrder();
+            const pendingHit = type === 'LIMIT' ? this._hasMatchingPendingMarket(side, ownerId, fromTicks(limitTicks)) : null;
 
-            if (type === 'LIMIT' && tif === 'POST_ONLY' && bestOpp && this._doesCross(side, limitTicks, bestOpp)) {
+            if (type === 'LIMIT' && tif === 'POST_ONLY' && (pendingHit || (bestOpp && this._doesCross(side, limitTicks, bestOpp)))) {
                 return {
                     filled: 0, unfilled: targetQty, avgPrice: fromTicks(limitTicks), cost: 0, slippagePct: 0, levelsUsed: 0,
                     wouldRejectLimit: false, wouldRejectFOK: false, wouldRejectPostOnly: true,
-                    reason: `只做 Maker 单会立即吃单（最优对手价 ¥${bestOpp.price.toFixed(2)}），将被交易所拒绝`
+                    reason: pendingHit
+                        ? '只做 Maker 单会立即与待成交市价单成交，将被交易所拒绝'
+                        : `只做 Maker 单会立即吃单（最优对手价 ¥${bestOpp.price.toFixed(2)}），将被交易所拒绝`
                 };
             }
 
@@ -473,7 +698,9 @@
                 wouldRejectPostOnly: false,
                 isLimitUpLocked: this.isLimitUpLocked(),
                 isLimitDownLocked: this.isLimitDownLocked(),
-                reason: filled === 0 ? '当前盘口无可成交对手单' : (rem > 0 ? `深度有限，预计成交 ${filled}，余 ${rem}` : '预计全部成交')
+                reason: filled === 0
+                    ? (tif === 'IOC' ? '当前盘口无可成交对手单' : '当前无对手单，提交后将持续吃单直至全部成交')
+                    : (rem > 0 ? `深度有限，即时成交 ${filled}，余 ${rem}${tif === 'IOC' ? ' 将撤单' : ' 将持续吃单'}` : '预计全部成交')
             };
         }
 
@@ -483,7 +710,9 @@
         submitOrder(rawOrder) {
             const side = rawOrder.side === 'sell' ? 'sell' : 'buy';
             const type = String(rawOrder.type || 'LIMIT').toUpperCase();
-            const tif = type === 'MARKET' ? 'IOC' : String(rawOrder.tif || 'GTC').toUpperCase();
+            const tif = type === 'MARKET'
+                ? (rawOrder.tif ? String(rawOrder.tif).toUpperCase() : 'GTC')
+                : String(rawOrder.tif || 'GTC').toUpperCase();
             const qty = Math.floor(Number(rawOrder.qty != null ? rawOrder.qty : rawOrder.quantity) || 0);
             const ownerId = rawOrder.ownerId || rawOrder.agentId || 'ANON';
             const ts = rawOrder.ts != null ? rawOrder.ts : Date.now();
@@ -515,14 +744,17 @@
                 price = fromTicks(priceTicks);
             }
 
-            // POST_ONLY：若立即触及对手最优价，原子拒单，绝不吃单也不触发 STP
+            // POST_ONLY：若立即触及对手最优价或待成交市价单，原子拒单，绝不吃单也不触发 STP
             if (type === 'LIMIT' && tif === 'POST_ONLY') {
+                const pendingHit = this._hasMatchingPendingMarket(side, ownerId, price);
                 const bestOpp = side === 'buy' ? this.bestAskOrder() : this.bestBidOrder();
-                if (bestOpp && this._doesCross(side, priceTicks, bestOpp)) {
+                if (pendingHit || (bestOpp && this._doesCross(side, priceTicks, bestOpp))) {
                     return {
                         ok: false,
                         status: 'REJECTED_POST_ONLY',
-                        reason: `只做 Maker (Post-Only) 拒单：委托价会与最优对手价 ¥${bestOpp.price.toFixed(2)} 立即成交`,
+                        reason: pendingHit
+                            ? '只做 Maker (Post-Only) 拒单：委托会立即与排队中的市价/强平单成交'
+                            : `只做 Maker (Post-Only) 拒单：委托价会与最优对手价 ¥${bestOpp.price.toFixed(2)} 立即成交`,
                         filled: 0,
                         remaining: qty,
                         fills: [],
@@ -572,6 +804,12 @@
             const opp = side === 'buy' ? this.asks : this.bids;
             const fills = [];
             const stpCanceled = [];
+            const realTs = rawOrder.realTs || Date.now();
+
+            // 若新来的是限价单，先让排队中的持续吃单市价/强平单吃掉它
+            if (type === 'LIMIT' && this.pendingMarketOrders.length > 0) {
+                this._matchLimitAgainstPendingMarkets(order, fills, stpCanceled, realTs);
+            }
 
             // 主撮合循环：严格按照对手盘价格-时间优先逐笔成交
             while (order.remaining > 0 && opp.length > 0) {
@@ -597,96 +835,32 @@
                     continue;
                 }
 
-                const fillQty = Math.min(order.remaining, top.remaining);
-                const execPrice = top.price; // 严格按 Maker (挂单方) 价格成交
-                const execTicks = top.priceTicks;
+                let fillQty = Math.min(order.remaining, top.remaining);
+                if (type === 'MARKET' && typeof this.canMatchMarketOrder === 'function') {
+                    fillQty = Math.min(fillQty, this.canMatchMarketOrder(order, top.price, fillQty));
+                    if (fillQty <= 0) break;
+                }
 
-                top.remaining -= fillQty;
-                top.filledQty = (top.filledQty || 0) + fillQty;
-                top.filledNotional = (top.filledNotional || 0) + execPrice * fillQty;
-                top.status = top.remaining <= 0 ? 'FILLED' : 'PARTIALLY_FILLED';
-
-                order.remaining -= fillQty;
-                order.filledQty += fillQty;
-                order.filledNotional += execPrice * fillQty;
-
+                const trade = this._executeMatchedTrade(top, order, fillQty, realTs);
                 if (top.remaining <= 0) {
                     opp.shift();
                 }
-
-                const buyOrder = side === 'buy' ? order : top;
-                const sellOrder = side === 'sell' ? order : top;
-
-                let oiDelta = 0;
-                let positionActionTag = '';
-                if (this.isFutures) {
-                    const bOpen = buyOrder.positionAction !== 'close';
-                    const sOpen = sellOrder.positionAction !== 'close';
-                    if (bOpen && sOpen) {
-                        oiDelta = fillQty;
-                        positionActionTag = '双开';
-                    } else if (!bOpen && !sOpen) {
-                        oiDelta = -fillQty;
-                        positionActionTag = '双平';
-                    } else if (bOpen && !sOpen) {
-                        oiDelta = 0;
-                        positionActionTag = '多换';
-                    } else {
-                        oiDelta = 0;
-                        positionActionTag = '空换';
-                    }
-                }
-
-                const trade = {
-                    tradeId: `${this.key}#T${this.tradeSeq++}`,
-                    seq: this.tradeSeq - 1,
-                    key: this.key,
-                    price: execPrice,
-                    priceTicks: execTicks,
-                    qty: fillQty,
-                    side, // taker side ('buy' | 'sell')
-                    takerSide: side,
-                    makerOrderId: top.orderId,
-                    takerOrderId: order.orderId,
-                    makerOwnerId: top.ownerId,
-                    takerOwnerId: order.ownerId,
-                    buyAgent: buyOrder.ownerId,
-                    sellAgent: sellOrder.ownerId,
-                    makerOrder: top,
-                    takerOrder: order,
-                    buyOrder,
-                    sellOrder,
-                    ts: rawOrder.realTs || Date.now(),
-                    isFutures: this.isFutures,
-                    oiDelta,
-                    positionActionTag
-                };
-
-                this.lastTradePrice = execPrice;
-                this.lastTradeQty = fillQty;
-                this.lastTradeTs = trade.ts;
-                this.dayVolume += fillQty;
-                this.dayTurnover += execPrice * fillQty;
-                this.dayHigh = this.dayHigh == null ? execPrice : Math.max(this.dayHigh, execPrice);
-                this.dayLow = this.dayLow == null ? execPrice : Math.min(this.dayLow, execPrice);
-                this.trades.push(trade);
-                if (this.trades.length > 100) this.trades.shift();
                 fills.push(trade);
-
-                if (typeof this.onTrade === 'function') {
-                    this.onTrade(trade, this);
-                }
             }
 
             // 处理未成交余量
             if (order.remaining <= 0) {
                 order.status = 'FILLED';
-            } else if (type === 'MARKET' || tif === 'IOC') {
+            } else if (tif === 'IOC') {
                 order.status = order.filledQty > 0 ? 'PARTIALLY_FILLED' : 'EXPIRED';
                 const expiredQty = order.remaining;
                 if (typeof this.onOrderCanceled === 'function' && expiredQty > 0) {
                     this.onOrderCanceled(order, type === 'MARKET' ? 'MARKET_UNFILLED' : 'IOC_EXPIRED', expiredQty);
                 }
+            } else if (type === 'MARKET') {
+                // 持续市价单 / 强制平仓单：一直挂在持续吃单队列吃掉后续对手价，直至全部成交
+                order.status = order.filledQty > 0 ? 'PARTIALLY_FILLED' : 'OPEN';
+                this._insertPendingMarket(order);
             } else {
                 // GTC 或 POST_ONLY 入簿排队
                 order.status = order.filledQty > 0 ? 'PARTIALLY_FILLED' : 'OPEN';
@@ -712,8 +886,10 @@
                 stpCanceled,
                 reason:
                     order.status === 'FILLED' ? '全部成交' :
+                    order.status === 'OPEN' && type === 'MARKET' ? '市价单已进入持续吃单队列，等待对手挂单自动吃单' :
                     order.status === 'OPEN' ? '已挂入盘口等待撮合' :
-                    order.status === 'PARTIALLY_FILLED' && (type === 'MARKET' || tif === 'IOC') ? `部分成交 ${order.filledQty}，其余 ${order.remaining} 已按 IOC 撤单` :
+                    order.status === 'PARTIALLY_FILLED' && tif === 'IOC' ? `部分成交 ${order.filledQty}，其余 ${order.remaining} 已按 IOC 撤单` :
+                    order.status === 'PARTIALLY_FILLED' && type === 'MARKET' ? `部分成交 ${order.filledQty}，余 ${order.remaining} 持续在市场吃单直至全部成交` :
                     order.status === 'PARTIALLY_FILLED' ? `部分成交 ${order.filledQty}，余 ${order.remaining} 继续排队` :
                     '当前盘口无对手单，已撤回'
             };
@@ -744,7 +920,7 @@
                 ownerId: rawStop.ownerId || 'PLAYER',
                 side,
                 type: orderType,
-                tif: orderType === 'STOP_MARKET' ? 'IOC' : (rawStop.tif || 'GTC'),
+                tif: orderType === 'STOP_MARKET' ? (rawStop.tif || 'GTC') : (rawStop.tif || 'GTC'),
                 triggerPrice,
                 triggerPriceTicks: toTicks(triggerPrice),
                 triggerDirection,
@@ -822,7 +998,7 @@
                     marketId: st.marketId,
                     side: st.side,
                     type: st.type === 'STOP_LIMIT' ? 'LIMIT' : 'MARKET',
-                    tif: st.type === 'STOP_LIMIT' ? (st.tif || 'GTC') : 'IOC',
+                    tif: st.type === 'STOP_LIMIT' ? (st.tif || 'GTC') : (st.tif || 'GTC'),
                     price: st.type === 'STOP_LIMIT' ? st.limitPrice : undefined,
                     qty: st.quantity,
                     frozenCash: st.frozenCash || 0,
@@ -838,7 +1014,7 @@
                     _fromStop: true
                 };
                 const childRes = this.submitOrder(childOrder);
-                if (childRes.order && childRes.order.remaining > 0 && (childRes.status === 'OPEN' || childRes.status === 'PARTIALLY_FILLED') && childRes.order.type === 'LIMIT' && childRes.order.tif !== 'IOC') {
+                if (childRes.order && childRes.order.remaining > 0 && (childRes.status === 'OPEN' || childRes.status === 'PARTIALLY_FILLED') && childRes.order.tif !== 'IOC') {
                     if (typeof this.onOrderRested === 'function') this.onOrderRested(childRes.order);
                 }
                 results.push(childRes);
@@ -847,10 +1023,15 @@
         }
 
         cancelOrder(orderId, reason = 'USER') {
-            for (const sideArr of [this.bids, this.asks]) {
+            for (const sideArr of [this.bids, this.asks, this.pendingMarketOrders]) {
                 const idx = sideArr.findIndex(o => o.orderId === orderId);
                 if (idx >= 0) {
-                    const [order] = sideArr.splice(idx, 1);
+                    const order = sideArr[idx];
+                    // 强平单严禁手动或常规撤单，必须持续吃单直至全部平仓
+                    if (order.isLiquidation && (reason === 'USER' || reason === 'LIQ_CANCEL' || reason === 'QUOTE_REFRESH')) {
+                        return null;
+                    }
+                    sideArr.splice(idx, 1);
                     const canceledQty = order.remaining;
                     order.remaining = 0;
                     order.status = 'CANCELED';
@@ -865,11 +1046,15 @@
 
         cancelByOwner(ownerId, side = null, predicate = null, reason = 'CANCEL') {
             const canceled = [];
-            const lists = side === 'buy' ? [this.bids] : side === 'sell' ? [this.asks] : [this.bids, this.asks];
+            const lists = side === 'buy' ? [this.bids, this.pendingMarketOrders] : side === 'sell' ? [this.asks, this.pendingMarketOrders] : [this.bids, this.asks, this.pendingMarketOrders];
             lists.forEach(arr => {
                 for (let i = arr.length - 1; i >= 0; i--) {
                     const o = arr[i];
+                    if (side && arr === this.pendingMarketOrders && o.side !== side) continue;
                     if (o.ownerId === ownerId && (!predicate || predicate(o))) {
+                        if (o.isLiquidation && (reason === 'USER' || reason === 'LIQ_CANCEL' || reason === 'QUOTE_REFRESH')) {
+                            continue;
+                        }
                         arr.splice(i, 1);
                         const rem = o.remaining;
                         o.remaining = 0;
@@ -1334,6 +1519,7 @@
 
             // 1. 初始化现货真实订单簿（仅保留 +10% 涨停，已取消跌停限制）
             markets.forEach(m => {
+                const tRate = this._getTransportRate(m.id);
                 allSpotProducts.forEach(pid => {
                     const key = this._bookKey(m.id, pid);
                     const stateMs = this.game.state?.markets?.[m.id];
@@ -1347,7 +1533,16 @@
                         onTrade: (t) => this._onSpotTrade(t),
                         onOrderCanceled: (o, reason, qty) => this._onSpotOrderCanceled(o, reason, qty),
                         onStopTriggered: (st, px) => this.game.onPlayerStopTriggered?.('spot', st, px),
-                        onOrderRested: (o) => { if (o.ownerId === 'PLAYER' && !this.playerOrders.some(x => x.orderId === o.orderId)) this.playerOrders.push(o); }
+                        onOrderRested: (o) => { if (o.ownerId === 'PLAYER' && !this.playerOrders.some(x => x.orderId === o.orderId)) this.playerOrders.push(o); },
+                        canMatchMarketOrder: (pm, px, maxQty) => {
+                            if (!pm || pm.isLiquidation || pm.ownerId === 'PLAYER' || pm.ownerId === 'STATE_RESERVE' || pm.ownerId === 'EXTERNAL_TRADE') return maxQty;
+                            if (pm.side === 'sell') return maxQty;
+                            const ag = this.agentMap.get(pm.ownerId);
+                            if (!ag) return 0;
+                            const unit = Math.max(0.05, px * (1 + tRate + EXCHANGE_FEES.spot.taker));
+                            const budget = (pm.frozenCash || 0) + ag.cash;
+                            return Math.min(maxQty, Math.floor(budget / unit));
+                        }
                     });
                     book.lastTradePrice = round2(clamp(curPx, book.limitDown || 0.01, book.limitUp || 999999));
                     book.dayHigh = book.lastTradePrice;
@@ -1373,7 +1568,16 @@
                     onTrade: (t) => this._onFuturesTrade(pid, t),
                     onOrderCanceled: (o, reason, qty) => this._onFutOrderCanceled(o, reason, qty),
                     onStopTriggered: (st, px) => this.game.onPlayerStopTriggered?.('futures', st, px),
-                    onOrderRested: (o) => { if (o.ownerId === 'PLAYER' && !this.playerFutOrders.some(x => x.orderId === o.orderId)) this.playerFutOrders.push(o); }
+                    onOrderRested: (o) => { if (o.ownerId === 'PLAYER' && !this.playerFutOrders.some(x => x.orderId === o.orderId)) this.playerFutOrders.push(o); },
+                    canMatchMarketOrder: (pm, px, maxQty) => {
+                        if (!pm || pm.isLiquidation || pm.positionAction === 'close' || pm.ownerId === 'PLAYER' || pm.ownerId === 'LIQUIDATION_ENGINE' || pm.ownerId === 'INSURANCE_FUND') return maxQty;
+                        const ag = this.agentMap.get(pm.ownerId);
+                        if (!ag) return 0;
+                        const mRate = pm.marginRate || 0.15;
+                        const unit = Math.max(0.01, px * (mRate + EXCHANGE_FEES.futures.taker));
+                        const budget = (pm.frozenCash || 0) + ag.cash;
+                        return Math.min(maxQty, Math.floor(budget / unit));
+                    }
                 });
                 const clampedInit = Math.max(0.05, round2(initPx));
                 book.lastTradePrice = clampedInit;
@@ -1587,7 +1791,9 @@
 
             const side = rawOrder.side === 'sell' ? 'sell' : 'buy';
             const type = String(rawOrder.type || 'LIMIT').toUpperCase();
-            const tif = type === 'MARKET' ? 'IOC' : String(rawOrder.tif || 'GTC').toUpperCase();
+            const tif = type === 'MARKET'
+                ? (rawOrder.tif ? String(rawOrder.tif).toUpperCase() : 'GTC')
+                : String(rawOrder.tif || 'GTC').toUpperCase();
             let qty = Math.floor(Number(rawOrder.qty) || 0);
             if (qty <= 0) return null;
 
@@ -1602,20 +1808,31 @@
                 agent.frozenInventory[prodId] = (agent.frozenInventory[prodId] || 0) + qty;
             } else {
                 if (type === 'MARKET') {
-                    const sim = book.simulateOrder('buy', qty, { type: 'MARKET', ownerId: agent.agentId });
-                    if (!sim || sim.filled <= 0) return null;
-                    qty = Math.min(qty, sim.filled);
-                    const estTotal = Math.ceil(sim.cost * (1 + transportRate + feeRate));
-                    if (agent.cash < estTotal) {
-                        const unitEst = Math.max(0.05, sim.avgPrice * (1 + transportRate + feeRate));
-                        qty = Math.floor(agent.cash / unitEst);
-                        if (qty <= 0) return null;
-                        const sim2 = book.simulateOrder('buy', qty, { type: 'MARKET', ownerId: agent.agentId });
-                        if (!sim2 || sim2.filled <= 0) return null;
-                        qty = sim2.filled;
-                        frozenCash = Math.min(agent.cash, Math.ceil(sim2.cost * (1 + transportRate + feeRate)));
+                    if (tif === 'IOC') {
+                        const sim = book.simulateOrder('buy', qty, { type: 'MARKET', tif: 'IOC', ownerId: agent.agentId });
+                        if (!sim || sim.filled <= 0) return null;
+                        qty = Math.min(qty, sim.filled);
+                        const estTotal = Math.ceil(sim.cost * (1 + transportRate + feeRate));
+                        if (agent.cash < estTotal) {
+                            const unitEst = Math.max(0.05, sim.avgPrice * (1 + transportRate + feeRate));
+                            qty = Math.floor(agent.cash / unitEst);
+                            if (qty <= 0) return null;
+                            const sim2 = book.simulateOrder('buy', qty, { type: 'MARKET', tif: 'IOC', ownerId: agent.agentId });
+                            if (!sim2 || sim2.filled <= 0) return null;
+                            qty = sim2.filled;
+                            frozenCash = Math.min(agent.cash, Math.ceil(sim2.cost * (1 + transportRate + feeRate)));
+                        } else {
+                            frozenCash = estTotal;
+                        }
                     } else {
-                        frozenCash = estTotal;
+                        const sim = book.simulateOrder('buy', qty, { type: 'MARKET', tif: 'GTC', ownerId: agent.agentId });
+                        let refPx = sim && sim.filled > 0 ? sim.avgPrice : (book.bestAsk() || book.lastTradePrice || 10);
+                        if (book.limitUp != null) refPx = Math.min(book.limitUp, Math.max(refPx, book.bestAsk() || refPx));
+                        const unitEst = Math.max(0.05, refPx * (1 + transportRate + feeRate));
+                        const maxQty = Math.floor(agent.cash / unitEst);
+                        qty = Math.min(qty, maxQty);
+                        if (qty <= 0) return null;
+                        frozenCash = Math.min(agent.cash, Math.ceil(unitEst * qty));
                     }
                 } else {
                     const px = round2(rawOrder.price);
@@ -1664,7 +1881,9 @@
 
             const side = rawOrder.side === 'sell' ? 'sell' : 'buy';
             const type = String(rawOrder.type || 'LIMIT').toUpperCase();
-            const tif = type === 'MARKET' ? 'IOC' : String(rawOrder.tif || 'GTC').toUpperCase();
+            const tif = type === 'MARKET'
+                ? (rawOrder.tif ? String(rawOrder.tif).toUpperCase() : 'GTC')
+                : String(rawOrder.tif || 'GTC').toUpperCase();
             const action = rawOrder.positionAction === 'close' ? 'close' : 'open';
             let qty = Math.floor(Number(rawOrder.qty) || 0);
             if (qty <= 0) return null;
@@ -1836,9 +2055,10 @@
                         const maxAfford = Math.floor((ag.cash * budgetFrac) / Math.max(0.05, bp * 1.05));
                         const qty = Math.min(desiredQty, maxAfford);
                         if (qty < minQty) continue;
-                        const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bp, qty });
+                        const hasWaitSell = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0);
+                        const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'buy', type: 'LIMIT', tif: hasWaitSell ? 'GTC' : 'POST_ONLY', price: bp, qty });
                         if (res && res.ok) {
-                            existingBidTicks.add(bt);
+                            if (res.remaining > 0) existingBidTicks.add(bt);
                             bCursor = (bCursor + tries + 1) % buyers.length;
                             placed = true;
                             break;
@@ -1869,9 +2089,10 @@
                             : isDeep
                                 ? Math.min(avail, 1 + Math.floor(Math.random() * 2))
                                 : Math.min(avail, Math.max(4, Math.floor(avail * 0.12) + Math.floor(lvl * 0.6)));
-                        const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty: sellQty });
+                        const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0);
+                        const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'sell', type: 'LIMIT', tif: hasWaitBuy ? 'GTC' : 'POST_ONLY', price: ap, qty: sellQty });
                         if (res && res.ok) {
-                            existingAskTicks.add(at);
+                            if (res.remaining > 0) existingAskTicks.add(at);
                             sCursor = (sCursor + tries + 1) % sellers.length;
                             placed = true;
                             break;
@@ -1932,6 +2153,26 @@
             const safeAsks = askPool.length ? askPool : pool;
 
             let bCursor = Math.floor(Math.random() * safeBids.length);
+            if (book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0)) {
+                let absorbBidTicks = Math.max(minTicks, bidStartTicks - bidStep);
+                if (bestAskTicks != null) absorbBidTicks = Math.min(absorbBidTicks, bestAskTicks - 1);
+                if (absorbBidTicks >= 1) {
+                    const absorbBp = fromTicks(absorbBidTicks);
+                    const absorbQty = Math.max(80, Math.round(180 * bidQtyScale));
+                    const maxIter = Math.min(safeBids.length, 24);
+                    for (let k = 0; k < maxIter; k++) {
+                        if (!book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0)) break;
+                        const ag = safeBids[(bCursor + k) % safeBids.length];
+                        const pos = ag.futPositions[prodId];
+                        if (pos && pos.side === 'short') continue;
+                        const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
+                        this._submitAgentFutOrder(ag, prodId, {
+                            side: 'buy', type: 'LIMIT', tif: 'GTC', price: absorbBp, qty: absorbQty, positionAction: 'open', marginRate
+                        });
+                    }
+                    bCursor = (bCursor + 1) % safeBids.length;
+                }
+            }
             let bLvl = 0;
             for (let bt = bidStartTicks - bidStep; bt >= minTicks && existingBidTicks.size < bidTarget; bt -= bidStep) {
                 bLvl += 1;
@@ -1946,11 +2187,12 @@
                     const pos = ag.futPositions[prodId];
                     if (pos && pos.side === 'short') continue;
                     const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
+                    const hasWaitSell = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0);
                     const res = this._submitAgentFutOrder(ag, prodId, {
-                        side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bp, qty, positionAction: 'open', marginRate
+                        side: 'buy', type: 'LIMIT', tif: hasWaitSell ? 'GTC' : 'POST_ONLY', price: bp, qty, positionAction: 'open', marginRate
                     });
                     if (res && res.ok) {
-                        existingBidTicks.add(bt);
+                        if (res.remaining > 0) existingBidTicks.add(bt);
                         bCursor = (bCursor + tries + 1) % safeBids.length;
                         break;
                     }
@@ -1958,6 +2200,26 @@
             }
 
             let aCursor = Math.floor(Math.random() * safeAsks.length);
+            if (book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0)) {
+                let absorbAskTicks = Math.min(maxTicks, askStartTicks + askStep);
+                if (bestBidTicks != null) absorbAskTicks = Math.max(absorbAskTicks, bestBidTicks + 1);
+                if (absorbAskTicks >= 1 && absorbAskTicks <= maxTicks) {
+                    const absorbAp = fromTicks(absorbAskTicks);
+                    const absorbQty = Math.max(80, Math.round(180 * askQtyScale));
+                    const maxIter = Math.min(safeAsks.length, 24);
+                    for (let k = 0; k < maxIter; k++) {
+                        if (!book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0)) break;
+                        const ag = safeAsks[(aCursor + k) % safeAsks.length];
+                        const pos = ag.futPositions[prodId];
+                        if (pos && pos.side === 'long') continue;
+                        const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
+                        this._submitAgentFutOrder(ag, prodId, {
+                            side: 'sell', type: 'LIMIT', tif: 'GTC', price: absorbAp, qty: absorbQty, positionAction: 'open', marginRate
+                        });
+                    }
+                    aCursor = (aCursor + 1) % safeAsks.length;
+                }
+            }
             let aLvl = 0;
             for (let at = askStartTicks + askStep; at <= maxTicks && existingAskTicks.size < askTarget; at += askStep) {
                 aLvl += 1;
@@ -1972,11 +2234,12 @@
                     const pos = ag.futPositions[prodId];
                     if (pos && pos.side === 'long') continue;
                     const marginRate = ag.leverageRange[0] + (ag.leverageRange[1] - ag.leverageRange[0]) * 0.5;
+                    const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0);
                     const res = this._submitAgentFutOrder(ag, prodId, {
-                        side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ap, qty, positionAction: 'open', marginRate
+                        side: 'sell', type: 'LIMIT', tif: hasWaitBuy ? 'GTC' : 'POST_ONLY', price: ap, qty, positionAction: 'open', marginRate
                     });
                     if (res && res.ok) {
-                        existingAskTicks.add(at);
+                        if (res.remaining > 0) existingAskTicks.add(at);
                         aCursor = (aCursor + tries + 1) % safeAsks.length;
                         break;
                     }
@@ -2036,7 +2299,21 @@
                 if (bgFut !== activeFutProd) this._runArbitrageur(bgFut, bgFut);
             }
 
-            // 4. 更新 Mark Price 并检查强平/破产
+            // 4. 持续推进排队中的市价/强平单吃单，更新 Mark Price 并检查强平/破产
+            Object.values(this.spotBooks).forEach(sb => {
+                if (sb.pendingMarketOrders && sb.pendingMarketOrders.length > 0) sb.sweepPendingMarketOrders();
+            });
+            Object.entries(this.futBooks).forEach(([pid, fb]) => {
+                if (fb.pendingMarketOrders && fb.pendingMarketOrders.length > 0) {
+                    const hasLiqBuy = fb.pendingMarketOrders.some(o => o.isLiquidation && o.side === 'buy' && o.remaining > 0);
+                    const hasLiqSell = fb.pendingMarketOrders.some(o => o.isLiquidation && o.side === 'sell' && o.remaining > 0);
+                    if ((hasLiqBuy && fb.asks.length === 0) || (hasLiqSell && fb.bids.length === 0)) {
+                        this._seedRealFutLiquidity(pid, true, Math.max(20, this.activeFutLevels || 50));
+                    }
+                    fb.sweepPendingMarketOrders();
+                }
+            });
+
             this._updateAllMarkPrices();
             if (this.simTimeMs - this._lastRiskMs >= 350) {
                 this._lastRiskMs = this.simTimeMs;
@@ -2666,6 +2943,7 @@
                 const isMaker = t.makerOwnerId === 'PLAYER';
                 const pOrder = isMaker ? t.makerOrder : t.takerOrder;
                 const role = isMaker ? 'maker' : 'taker';
+                this.playerOrders = this.playerOrders.filter(o => o.remaining > 0);
                 try { this.game.onPlayerSpotFill?.(t, marketId, prodId, pOrder, role); } catch (e) { console.error('[onPlayerSpotFill error]', e); }
             }
 
@@ -2815,6 +3093,7 @@
                 const isMaker = t.makerOwnerId === 'PLAYER';
                 const pOrder = isMaker ? t.makerOrder : t.takerOrder;
                 const role = isMaker ? 'maker' : 'taker';
+                this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0);
                 if (!pOrder?._skipPlayerFillCallback) {
                     try { this.game.onPlayerFuturesFill?.(t, prodId, pOrder, role); } catch (e) { console.error('[onPlayerFuturesFill error]', e); }
                 }
@@ -2980,13 +3259,12 @@
                 const closeSide = pos.side === 'long' ? 'sell' : 'buy';
                 const origQty = pos.qty;
                 pos.lockedQty = 0;
+                pos.liquidating = true;
 
-                const liqBoundPx = closeSide === 'buy' ? round2(spotIdx * 1.05) : Math.max(0.05, round2(spotIdx * 0.95));
                 const res = this._submitAgentFutOrder(ag, prodId, {
                     side: closeSide,
-                    type: 'LIMIT',
-                    tif: 'IOC',
-                    price: liqBoundPx,
+                    type: 'MARKET',
+                    tif: 'GTC',
                     qty: origQty,
                     positionAction: 'close',
                     isLiquidation: true,
@@ -2995,61 +3273,26 @@
                 });
 
                 const filledQty = res?.filled || 0;
-                const filledNotional = filledQty > 0 ? res.avgPrice * filledQty : 0;
-                const filledFee = filledQty > 0 ? Math.round(filledNotional * delivLiqRate) : 0;
+                const remQty = res?.remaining || 0;
+                const filledAvgPx = filledQty > 0 ? round2(res.avgPrice) : spotIdx;
+                const estFee = Math.round(filledAvgPx * origQty * delivLiqRate);
 
-                let remQty = 0;
-                let remNotional = 0;
-                let remFee = 0;
-                const remPos = ag.futPositions[prodId];
-                if (remPos && remPos.qty > 0) {
-                    remQty = remPos.qty;
-                    const fallbackPx = spotIdx;
-                    remNotional = fallbackPx * remQty;
-                    remFee = Math.round(remNotional * delivLiqRate);
-                    const remPnl = Math.round((fallbackPx - remPos.entryPrice) * remQty * (remPos.side === 'long' ? 1 : -1));
-                    const rawEq = Math.round(remPos.margin + remPnl - remFee);
-                    if (rawEq < 0) {
-                        const owed = Math.abs(rawEq);
-                        const paidFromCash = Math.min(ag.cash, owed);
-                        ag.cash -= paidFromCash;
-                        const bankruptShortfall = owed - paidFromCash;
-                        if (this.game.state?.futures) {
-                            if (bankruptShortfall > 0) {
-                                this.game.state.futures.insuranceFund = Math.max(0, (this.game.state.futures.insuranceFund || 500000) - bankruptShortfall);
-                            } else {
-                                this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + remFee;
-                            }
-                        }
-                    } else {
-                        ag.cash += rawEq;
-                        if (this.game.state?.futures) {
-                            this.game.state.futures.insuranceFund = (this.game.state.futures.insuranceFund || 500000) + remFee;
-                        }
-                    }
-                    ag.realizedPnL += (remPnl - remFee);
-                    // 仅核销未在订单簿成交的剩余部分 OI（已成交部分已由 _onFuturesTrade 的 oiDelta 核销），并生成真实对手方接管成交记录
-                    this._executeCounterpartyTakeover(prodId, ag.agentId, closeSide, remQty, fallbackPx, { skipOiUpdate: true });
-                    if (this.futuresState[prodId]) {
-                        this.futuresState[prodId].oi = Math.max(0, (this.futuresState[prodId].oi || 0) - remQty);
-                    }
-                    delete ag.futPositions[prodId];
-                }
-
-                const avgClosePx = round2((filledNotional + remNotional) / Math.max(1, origQty));
-                const totalFee = filledFee + remFee;
                 ag.liquidationCount += 1;
                 ag.defaultCount += 1;
                 defaultCount += 1;
                 this.totalAgentDefaults += 1;
-                ag.lastAction = `⚠️ 交割强平 ${prodId} ${origQty}kg (费¥${totalFee})`;
-                return `${reasonLabel}：强制平仓 ${origQty}kg @ ¥${avgClosePx.toFixed(2)}（扣总价值5%强平费 ¥${totalFee}）`;
+                if (remQty > 0) {
+                    ag.lastAction = `⚠️ 交割持续强平 ${prodId} 余${remQty}/${origQty}kg`;
+                    return `${reasonLabel}：已成交 ${filledQty}kg，余 ${remQty}kg 持续吃单直至全部平仓（5%强平费）`;
+                }
+                ag.lastAction = `⚠️ 交割强平 ${prodId} ${origQty}kg (费¥${estFee})`;
+                return `${reasonLabel}：强制平仓 ${origQty}kg @ ¥${filledAvgPx.toFixed(2)}（扣总价值5%强平费 ¥${estFee}）`;
             };
 
             this.agents.forEach(ag => {
                 if (ag.status === 'BANKRUPT') return;
                 Object.entries({ ...ag.futPositions }).forEach(([prodId, pos]) => {
-                    if (!pos || pos.qty <= 0 || (pos.deliveryDay || 999999) > today) return;
+                    if (!pos || pos.qty <= 0 || pos.liquidating || (pos.deliveryDay || 999999) > today) return;
 
                     // 先撤销该账户在该期货合约的挂单，释放冻结资源
                     const book = this.futBooks[prodId];
@@ -3104,7 +3347,7 @@
                             }
                             delete ag.futPositions[prodId];
                         } else {
-                            // 货物不足：整笔强制平仓并扣平仓总价值 5% 强平手续费
+                            // 货物不足：整笔持续市价强平并扣平仓总价值 5% 强平手续费
                             evKind = 'DELIVERY_DEFAULT';
                             detail = forceCloseDeliveryPosition(ag, prodId, pos, '空头交割货物不足', spotIdx);
                         }
@@ -3137,7 +3380,7 @@
             this.agents.forEach(ag => {
                 if (ag.status === 'BANKRUPT') return;
                 Object.entries({ ...ag.futPositions }).forEach(([prodId, pos]) => {
-                    if (!pos || pos.qty <= 0) return;
+                    if (!pos || pos.qty <= 0 || pos.liquidating) return;
                     const book = this.futBooks[prodId];
                     if (!book) return;
                     const markPx = this._getMarkPrice(prodId);
@@ -3146,17 +3389,20 @@
                     const maint = markPx * pos.qty * pos.maintRate;
                     if (eq <= maint) {
                         book.cancelByOwner(ag.agentId, null, null, 'LIQ_CANCEL');
+                        pos.lockedQty = 0;
+                        pos.liquidating = true;
                         const closeSide = pos.side === 'long' ? 'sell' : 'buy';
                         const res = this._submitAgentFutOrder(ag, prodId, {
-                            side: closeSide, type: 'MARKET', tif: 'IOC', qty: pos.qty,
+                            side: closeSide, type: 'MARKET', tif: 'GTC', qty: pos.qty,
                             positionAction: 'close', isLiquidation: true
                         });
-                        if (res && res.filled > 0) {
+                        if (res) {
                             ag.liquidationCount += 1;
                             const ev = {
                                 ts: Date.now(), agentId: ag.agentId, name: ag.name,
                                 type: TYPE_LABELS[ag.type] || ag.type, prodId, side: pos.side,
-                                qty: res.filled, price: res.avgPrice, markPrice: markPx,
+                                qty: res.filled || pos.qty, remaining: res.remaining || 0,
+                                price: res.avgPrice || markPx, markPrice: markPx,
                                 remainingCash: Math.round(ag.cash), kind: 'LIQUIDATION'
                             };
                             this.liquidationFeed.unshift(ev);
@@ -3221,13 +3467,15 @@
             return book ? book.simulateOrder(side, qty, { ...opts, ownerId: 'PLAYER' }) : null;
         }
         simulateMarketOrder(marketId, prodId, side, qty) {
-            return this.simulateSpotOrder(marketId, prodId, side, qty, { type: 'MARKET', tif: 'IOC' });
+            return this.simulateSpotOrder(marketId, prodId, side, qty, { type: 'MARKET' });
         }
         submitPlayerSpotOrder(marketId, prodId, params) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return { ok: false, reason: '无对应现货订单簿' };
             const res = book.submitOrder({ ...params, ownerId: 'PLAYER', agentId: 'PLAYER', marketId, productId: prodId, isPlayer: true, ts: this.simTimeMs, realTs: Date.now() });
-            if (res.order && res.order.remaining > 0 && res.order.type === 'LIMIT' && (res.order.tif === 'GTC' || res.order.tif === 'POST_ONLY')) this.playerOrders.push(res.order);
+            if (res.order && res.order.remaining > 0 && res.order.tif !== 'IOC' && !this.playerOrders.some(o => o.orderId === res.order.orderId)) {
+                this.playerOrders.push(res.order);
+            }
             this.playerOrders = this.playerOrders.filter(o => o.remaining > 0);
             this._updateAllMarkPrices();
             this._checkAgentLiquidationsAndBankruptcy();
@@ -3259,7 +3507,9 @@
             const book = this.futBooks[prodId];
             if (!book) return { ok: false, reason: '无对应期货订单簿' };
             const res = book.submitOrder({ ...params, ownerId: 'PLAYER', agentId: 'PLAYER', productId: prodId, isPlayer: true, ts: this.simTimeMs, realTs: Date.now() });
-            if (res.order && res.order.remaining > 0 && res.order.type === 'LIMIT' && (res.order.tif === 'GTC' || res.order.tif === 'POST_ONLY')) this.playerFutOrders.push(res.order);
+            if (res.order && res.order.remaining > 0 && res.order.tif !== 'IOC' && !this.playerFutOrders.some(o => o.orderId === res.order.orderId)) {
+                this.playerFutOrders.push(res.order);
+            }
             this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0);
             this._updateAllMarkPrices();
             this._checkAgentLiquidationsAndBankruptcy();
@@ -3273,7 +3523,9 @@
         cancelPlayerFuturesOrder(orderId) {
             let found = null;
             Object.values(this.futBooks).forEach(b => { if (!found) found = b.cancelOrder(orderId, 'USER'); });
-            this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0 && o.orderId !== orderId);
+            if (found) {
+                this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0 && o.orderId !== orderId);
+            }
             return found;
         }
         cancelPlayerFuturesStopOrder(orderId) {
@@ -3281,37 +3533,22 @@
             Object.values(this.futBooks).forEach(b => { if (!found) found = b.cancelStopOrder(orderId, 'USER'); });
             return found;
         }
-        executeLiquidationOrder(prodId, closeSide, qtyKg, ownerId = 'PLAYER') {
+        executeLiquidationOrder(prodId, closeSide, qtyKg, ownerId = 'PLAYER', opts = {}) {
             const book = this.futBooks[prodId];
             if (!book) return { ok: false, filled: 0, avgPrice: 0, remaining: qtyKg, fills: [] };
-            const oppSide = closeSide === 'buy' ? 'sell' : 'buy';
-            if (book.totalQty(oppSide) < qtyKg) {
-                this.ensureFutBookDepth(prodId, Math.max(50, this.activeFutLevels || 50));
-            }
+            const skipPlayerCb = ownerId === 'PLAYER' && !opts.usePlayerCallback;
             const res = book.submitOrder({
+                ...opts,
                 ownerId, agentId: ownerId,
-                side: closeSide, type: 'MARKET', tif: 'IOC', qty: qtyKg,
+                side: closeSide, type: 'MARKET', tif: 'GTC', qty: qtyKg,
                 productId: prodId, positionAction: 'close', isLiquidation: true,
-                _skipPlayerFillCallback: ownerId === 'PLAYER',
+                _skipPlayerFillCallback: skipPlayerCb,
                 ts: this.simTimeMs, realTs: Date.now()
             });
-            const allFills = [...(res.fills || [])];
-            let filled = res.filled || 0;
-            let notional = filled > 0 ? (res.avgPrice * filled) : 0;
-            if ((res.remaining || 0) > 0) {
-                const markPx = this._getMarkPrice(prodId) || book.lastTradePrice || 15;
-                const takeover = this._executeCounterpartyTakeover(prodId, ownerId, closeSide, res.remaining, markPx, { takerOrderId: res.orderId });
-                for (let i = 0; i < takeover.length; i++) {
-                    allFills.push(takeover[i]);
-                    filled += takeover[i].qty;
-                    notional += takeover[i].price * takeover[i].qty;
-                }
-                res.remaining = 0;
-                res.filled = filled;
-                res.avgPrice = filled > 0 ? round2(notional / filled) : markPx;
-                res.fills = allFills;
-                res.ok = filled > 0;
+            if (ownerId === 'PLAYER' && res.order && res.order.remaining > 0 && !this.playerFutOrders.some(o => o.orderId === res.order.orderId)) {
+                this.playerFutOrders.push(res.order);
             }
+            this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0);
             this._updateAllMarkPrices();
             this._checkAgentLiquidationsAndBankruptcy();
             this._syncAllPricesToGame();

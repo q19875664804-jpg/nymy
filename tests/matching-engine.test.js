@@ -83,20 +83,47 @@ test('4. MARKET (IOC) strictly consumes real depth with NO fake fallback liquidi
     book.submitOrder({ orderId: 'S1', ownerId: 'M1', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.10, qty: 7 });
 
     const r1 = book.submitOrder({ orderId: 'B1', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 20 });
+    assert.strictEqual(r1.ok, true);
     assert.strictEqual(r1.filled, 7);
     assert.strictEqual(r1.remaining, 13);
     assert.strictEqual(r1.status, 'PARTIALLY_FILLED');
     assert.strictEqual(book.asks.length, 0);
-    assert.strictEqual(book.bids.length, 0); // market order never rests
+    assert.strictEqual(book.bids.length, 0); // never fakes a limit bid price
+    assert.strictEqual(book.pendingMarketOrders.length, 1, 'Unfilled market order stays in pendingMarketOrders');
+    assert.strictEqual(canceled.length, 0, 'Persistent market order must NOT auto-cancel');
+
+    // Arriving opposing asks are automatically eaten until B1 is 100% filled
+    book.submitOrder({ orderId: 'S2', ownerId: 'M2', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.40, qty: 8 });
+    assert.strictEqual(r1.order.filledQty, 15);
+    assert.strictEqual(r1.order.remaining, 5);
+    assert.strictEqual(book.asks.length, 0);
+    book.submitOrder({ orderId: 'S3', ownerId: 'M3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.80, qty: 10 });
+    assert.strictEqual(r1.order.filledQty, 20);
+    assert.strictEqual(r1.order.remaining, 0);
+    assert.strictEqual(r1.order.status, 'FILLED');
+    assert.strictEqual(book.pendingMarketOrders.length, 0);
+    assert.strictEqual(book.bestAsk(), 50.80);
+    assert.strictEqual(book.asks[0].remaining, 5);
+
+    // Empty opposite book -> MARKET order waits in pendingMarketOrders and fills when sell arrives
+    book.asks = [];
+    const r2 = book.submitOrder({ orderId: 'B2', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 5 });
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.filled, 0);
+    assert.strictEqual(r2.status, 'OPEN');
+    assert.strictEqual(book.pendingMarketOrders.length, 1);
+    book.submitOrder({ orderId: 'S4', ownerId: 'M4', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 51.00, qty: 5 });
+    assert.strictEqual(r2.order.remaining, 0);
+    assert.strictEqual(r2.order.status, 'FILLED');
+    assert.strictEqual(book.pendingMarketOrders.length, 0);
+
+    // Explicit IOC market order still expires remainder immediately
+    book.asks = [];
+    const r3 = book.submitOrder({ orderId: 'B3', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', tif: 'IOC', qty: 5 });
+    assert.strictEqual(r3.ok, false);
+    assert.strictEqual(r3.status, 'EXPIRED');
     assert.strictEqual(canceled.length, 1);
     assert.strictEqual(canceled[0].reason, 'MARKET_UNFILLED');
-    assert.strictEqual(canceled[0].qty, 13);
-
-    // Empty opposite book -> EXPIRED, zero fills
-    const r2 = book.submitOrder({ orderId: 'B2', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 5 });
-    assert.strictEqual(r2.filled, 0);
-    assert.strictEqual(r2.status, 'EXPIRED');
-    assert.strictEqual(r2.ok, false);
 });
 
 // 5. IOC / FOK / POST_ONLY atomic semantics
@@ -931,16 +958,19 @@ test('25. Spot rejects +15% but accepts -15% / -60% (no limit-down); Futures sta
     assert.strictEqual(fHigh2.ok, true);
 });
 
-// 26. Empty-book delivery forced liquidation fallback closes full position, charges 5% total value, and decrements OI accurately
-test('26. Empty-book delivery default fallback closes full position with 5% total-value fee and exact OI drop', () => {
+// 26. Empty-book delivery forced liquidation persists in pendingMarketOrders, refuses cancel, and eats arriving quotes until 100% filled with 5% fee
+test('26. Empty-book delivery default persists until arriving opposing orders fill 100% with 5% total-value fee', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
 
     const ag = mkt.activeRetail[0];
+    const maker1 = mkt.activeFunds[0];
+    const maker2 = mkt.activeFunds[1];
     mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
     mkt.futBooks.wheat.bids = [];
     mkt.futBooks.wheat.asks = [];
+    mkt.futBooks.wheat.pendingMarketOrders = [];
     Object.keys(mkt.spotBooks).forEach(k => { if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 10.00; });
 
     ag.inventory.wheat = 0;
@@ -954,11 +984,26 @@ test('26. Empty-book delivery default fallback closes full position with 5% tota
     assert.strictEqual(res.defaultCount, 1);
     assert.strictEqual(ag.liquidationCount, 1);
     assert.strictEqual(ag.defaultCount, 1);
+    assert.strictEqual(ag.futPositions.wheat.liquidating, true);
+    assert.strictEqual(mkt.futBooks.wheat.pendingMarketOrders.length, 1, 'Delivery liquidation must wait in pendingMarketOrders');
+
+    const liqOrd = mkt.futBooks.wheat.pendingMarketOrders[0];
+    assert.strictEqual(mkt.futBooks.wheat.cancelOrder(liqOrd.orderId, 'USER'), null, 'Liquidation order must refuse USER cancellation');
+
+    // Feed two arriving opposing asks totaling 100kg @ ¥10.00 -> eats 40kg then 60kg until 100% closed
+    maker1.cash = 200000;
+    maker2.cash = 200000;
+    mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 40, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+    assert.strictEqual(ag.futPositions.wheat.qty, 60);
+    assert.strictEqual(mkt.futBooks.wheat.pendingMarketOrders.length, 1);
+
+    mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 60, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
     assert.strictEqual(ag.futPositions.wheat, undefined);
-    // 5% of total value (10.00 * 100 = 1000) -> ¥50 fee into insuranceFund, cash = 1000 + 200 - 50 = 1150
+    assert.strictEqual(mkt.futBooks.wheat.pendingMarketOrders.length, 0);
+    // 5% of total value (10.00 * 40 = 400 -> ¥20; 10.00 * 60 = 600 -> ¥30) -> ¥50 fee into insuranceFund, cash = 1000 + 200 - 50 = 1150
     assert.strictEqual(game.state.futures.insuranceFund, ins0 + 50);
     assert.strictEqual(ag.cash, 1150);
-    assert.strictEqual(mkt.futuresState.wheat.oi, 200);
+    assert.strictEqual(mkt.futuresState.wheat.oi, 300); // 空换对真实 maker 开仓，净 OI 不变
 });
 
 // 27. Futures-Spot tight convergence: spiking futures +45% above spot pulls back within ±6% via hedging & basis gravity
@@ -1219,6 +1264,100 @@ test('32. Every executed trade across Spot, Futures, Player, Liquidation, and De
         assert.ok(typeof t.makerRole === 'string' && t.makerRole.length > 0, 'Missing makerRole');
         assert.ok(typeof t.takerRole === 'string' && t.takerRole.length > 0, 'Missing takerRole');
         assert.ok(validMatchTypes.has(t.matchType || 'CLOB'), `Invalid matchType: ${t.matchType}`);
+    }
+});
+
+// 33. Persistent forced liquidation for NPC intraday liquidation and player executeLiquidationOrder
+test('33. Persistent forced liquidation eats partial/arriving book depth until 100% filled and refuses cancel', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const ag = mkt.activeFunds[0];
+    const maker1 = mkt.activeFunds[1];
+    const maker2 = mkt.activeFunds[2];
+    const fBook = mkt.futBooks.wheat;
+
+    // Clear all existing positions and orders on wheat futures
+    mkt.agents.forEach(a => { a.futPositions = {}; a.frozenCash = 0; a.frozenInventory = {}; });
+    mkt.playerFutOrders = [];
+    fBook.bids = [];
+    fBook.asks = [];
+    fBook.pendingMarketOrders = [];
+    Object.keys(mkt.spotBooks).forEach(k => {
+        if (k.endsWith('|wheat')) mkt.spotBooks[k].lastTradePrice = 8.80;
+    });
+    fBook.setPriceLimits(9.50, 0.20);
+    fBook.lastTradePrice = 8.80;
+    fBook.updateMarkPrice(8.80, 8.80);
+    mkt.futuresState.wheat.markPrice = 8.80;
+    mkt.futuresState.wheat.indexPrice = 8.80;
+
+    // Part A: NPC intraday liquidation against partial 40kg bid, leaving 60kg waiting in pendingMarketOrders
+    ag.cash = 1000;
+    ag.futPositions.wheat = { side: 'long', qty: 100, lockedQty: 20, entryPrice: 10.00, margin: 150, marginRate: 0.15, maintRate: 0.10, deliveryDay: 10 };
+    maker1.cash = 200000;
+    maker2.cash = 200000;
+    mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.80, qty: 40, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+
+    mkt._checkAgentLiquidationsAndBankruptcy();
+    assert.ok(ag.futPositions.wheat, 'NPC position must remain open for unfilled 60kg remainder');
+    assert.strictEqual(ag.futPositions.wheat.liquidating, true);
+    assert.strictEqual(ag.futPositions.wheat.qty, 60);
+    assert.strictEqual(ag.futPositions.wheat.lockedQty, 60);
+    assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+
+    const npcLiqOrd = fBook.pendingMarketOrders[0];
+    assert.strictEqual(npcLiqOrd.type, 'MARKET');
+    assert.strictEqual(npcLiqOrd.tif, 'GTC');
+    assert.strictEqual(npcLiqOrd.isLiquidation, true);
+    assert.strictEqual(npcLiqOrd.remaining, 60);
+    assert.strictEqual(fBook.cancelOrder(npcLiqOrd.orderId, 'USER'), null);
+    assert.strictEqual(fBook.cancelOrder(npcLiqOrd.orderId, 'LIQ_CANCEL'), null);
+    assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'USER').length, 0);
+    assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'LIQ_CANCEL').length, 0);
+    assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'QUOTE_REFRESH').length, 0);
+    assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+
+    // Feed remaining 60kg opposing bid -> closes position completely
+    mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.75, qty: 60, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+    assert.strictEqual(ag.futPositions.wheat, undefined, 'NPC position must be deleted after 100% fill');
+    assert.strictEqual(fBook.pendingMarketOrders.length, 0);
+
+    // Part B: Player executeLiquidationOrder across partial 50kg + arriving 70kg bids
+    const fillsSeen = [];
+    const origCb = game.onPlayerFuturesFill;
+    game.onPlayerFuturesFill = (fill, _prodId, ord) => {
+        fillsSeen.push({ qty: fill.qty, remaining: ord.remaining, isLiq: ord.isLiquidation });
+    };
+    try {
+        mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.80, qty: 50, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+        const pRes = mkt.executeLiquidationOrder('wheat', 'sell', 120, 'PLAYER', { usePlayerCallback: true });
+        assert.strictEqual(pRes.filled, 50);
+        assert.strictEqual(pRes.remaining, 70);
+        assert.strictEqual(fBook.pendingMarketOrders.length, 1);
+        assert.strictEqual(mkt.playerFutOrders.length, 1);
+        assert.strictEqual(fBook.cancelOrder(pRes.order.orderId, 'USER'), null);
+
+        mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.70, qty: 70, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+        assert.strictEqual(fBook.pendingMarketOrders.length, 0);
+        assert.strictEqual(mkt.playerFutOrders.length, 0);
+        assert.strictEqual(fillsSeen.reduce((s, f) => s + f.qty, 0), 120);
+        assert.strictEqual(fillsSeen[fillsSeen.length - 1].remaining, 0);
+        assert.ok(fillsSeen.every(f => f.isLiq === true));
+    } finally {
+        game.onPlayerFuturesFill = origCb;
+    }
+
+    // Strict balance-sheet conservation
+    for (const a of [ag, maker1, maker2]) {
+        assert.ok(Number.isFinite(a.cash) && a.cash >= 0, `${a.name} invalid cash: ${a.cash}`);
+        assert.ok(Number.isFinite(a.frozenCash) && a.frozenCash >= 0, `${a.name} invalid frozenCash: ${a.frozenCash}`);
+        Object.entries(a.inventory).forEach(([pid, q]) => {
+            const fz = a.frozenInventory[pid] || 0;
+            assert.ok(Number.isFinite(q) && q >= 0, `${a.name} invalid inventory ${pid}: ${q}`);
+            assert.ok(Number.isFinite(fz) && fz >= 0 && fz <= q + 1e-9, `${a.name} invalid frozenInventory ${pid}: ${fz} > ${q}`);
+        });
     }
 });
 

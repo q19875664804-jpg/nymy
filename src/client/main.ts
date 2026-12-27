@@ -86,7 +86,16 @@ class GameApp {
         this._renderHud();
         this._renderHotbar();
         this._updateTouchActionButton();
-        this.ui.render();
+        if (this.ui.isOpen) {
+          if (
+            this.ui.hasRenderedCurrentTab() &&
+            (this.ui.activeTab === 'tab-market' || this.ui.activeTab === 'tab-futures' || this.ui.isEditingInput())
+          ) {
+            this.ui.applyLivePatches(state, undefined, true);
+          } else {
+            this.ui.render();
+          }
+        }
       },
       onDelta: (patches, plotPatches, workerPatches, ticker, sub, notices, eco, tel) => {
         if (!this.state) return;
@@ -134,14 +143,7 @@ class GameApp {
         this._renderHotbar();
         this._updateTouchActionButton();
         if (this.ui.isOpen) {
-          const heavyChange = Object.keys(patches).some(k =>
-            ['warehouse', 'orders', 'workshop', 'upgrades', 'workerUpgrades', 'finance', 'progression', 'spotLimitOrders', 'spotStopOrders', 'spotFills', 'futures'].includes(k)
-          );
-          if (heavyChange || (plotPatches?.length && this.ui.activeTab === 'tab-farm')) {
-            this.ui.render();
-          } else {
-            this.ui.refreshLiveMarket();
-          }
+          this.ui.applyLivePatches(patches, plotPatches);
         }
       }
     });
@@ -399,7 +401,7 @@ class GameApp {
     this._renderHotbar();
     this._updateZoneLabel();
     this._updateTouchActionButton();
-    if (this.ui.isOpen) this.ui.render();
+    if (this.ui.isOpen && !this.ui.isEditingInput()) this.ui.render();
   }
 
   private _selectSlot(idx: number): void {

@@ -89,7 +89,17 @@ export class DeviceManager {
     root.dataset.modePref = this.pref;
   }
 
+  private _isTextInputFocused(): boolean {
+    if (typeof document === 'undefined') return false;
+    const el = document.activeElement as HTMLElement | null;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+
   private _refresh(forceEmit = false): void {
+    // Prevent mobile virtual keyboard height changes from flipping orientation and rebuilding active forms
+    if (!forceEmit && this._isTextInputFocused()) return;
     const prev = this.state;
     const next = this._compute();
     this.state = next;
