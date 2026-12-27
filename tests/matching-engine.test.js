@@ -605,20 +605,27 @@ function createFourMarketGame() {
     return game;
 }
 
-console.log('\nRunning 160-Trader, Arbitrageur & 50-Level Depth Tests (18-24)...\n');
+console.log('\nRunning 240-Trader (12 Roles), Arbitrageur & 500-Level Depth Tests (18-32)...\n');
 
-// 18. Exact 160 distinct named real-balance-sheet traders across 4 regions
-test('18. Scaled 160-trader ecosystem (48 farmers, 20 merchants, 20 funds, 32 retail, 40 arbitrageurs, zero MM)', () => {
+// 18. Exact 240 distinct named real-balance-sheet traders across 4 regions & 12 roles
+test('18. Scaled 240-trader ecosystem (12 financial roles, unique names, zero infinite MM)', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
-    assert.strictEqual(mkt.agents.length, 160, `Expected 160 traders, got ${mkt.agents.length}`);
+    assert.strictEqual(mkt.agents.length, 240, `Expected 240 traders, got ${mkt.agents.length}`);
     assert.strictEqual(mkt.activeFarmers.length, 48);
     assert.strictEqual(mkt.activeMerchants.length, 20);
     assert.strictEqual(mkt.activeFunds.length, 20);
     assert.strictEqual(mkt.activeRetail.length, 32);
     assert.strictEqual(mkt.activeArbitrageurs.length, 40);
-    assert.strictEqual(new Set(mkt.agents.map(a => a.name)).size, 160, 'All 160 trader names must be unique');
+    assert.strictEqual(mkt.activeProcessors.length, 12);
+    assert.strictEqual(mkt.activeMarketMakers.length, 12);
+    assert.strictEqual(mkt.activeHft.length, 12);
+    assert.strictEqual(mkt.activeCta.length, 12);
+    assert.strictEqual(mkt.activeHedgeFunds.length, 12);
+    assert.strictEqual(mkt.activeBankDesks.length, 12);
+    assert.strictEqual(mkt.activePensions.length, 8);
+    assert.strictEqual(new Set(mkt.agents.map(a => a.name)).size, 240, 'All 240 trader names must be unique');
     assert.strictEqual(mkt.agents.filter(a => a.isMarketMaker).length, 0, 'Zero infinite market makers allowed');
 });
 
@@ -801,27 +808,31 @@ test('22. Arbitrageurs pick max-spread spot market below futures and place paire
     });
 });
 
-// 23. Spot and Futures order books genuinely populate and return up to 50 sorted, uncrossed price levels
-test('23. Spot and Futures order books return up to 50 distinct, sorted, uncrossed price levels', () => {
+// 23. Spot and Futures order books genuinely populate and return up to 500 sorted, uncrossed price levels
+test('23. Spot and Futures order books return up to 500 distinct, sorted, uncrossed price levels', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
 
-    mkt.ensureBookDepth('local', 'wheat');
-    mkt.ensureFutBookDepth('wheat');
+    mkt.ensureBookDepth('local', 'wheat', 500);
+    mkt.ensureFutBookDepth('wheat', 500);
 
-    const sSnap = mkt.getOrderBookSnapshot('local', 'wheat', 50);
-    const fSnap = mkt.getFuturesBookSnapshot('wheat', 50);
+    const sSnap = mkt.getOrderBookSnapshot('local', 'wheat', 500);
+    const fSnap = mkt.getFuturesBookSnapshot('wheat', 500);
+    const sBook = mkt.spotBooks['local|wheat'];
+    const bestAskTicks = Math.round(sSnap.asks[0].price * 100);
+    const askRoom = sBook.limitUpTicks - bestAskTicks + 1;
 
-    assert.strictEqual(sSnap.maxLevels, 50);
-    assert.strictEqual(fSnap.maxLevels, 50);
-    assert.strictEqual(sSnap.bids.length, 50, `Expected 50 spot bid levels, got ${sSnap.bids.length}`);
-    assert.strictEqual(sSnap.asks.length, 50, `Expected 50 spot ask levels, got ${sSnap.asks.length}`);
-    assert.strictEqual(fSnap.bids.length, 50, `Expected 50 futures bid levels, got ${fSnap.bids.length}`);
-    assert.strictEqual(fSnap.asks.length, 50, `Expected 50 futures ask levels, got ${fSnap.asks.length}`);
+    assert.strictEqual(sSnap.maxLevels, 500);
+    assert.strictEqual(fSnap.maxLevels, 500);
+    assert.strictEqual(sSnap.bids.length, 500, `Expected 500 spot bid levels, got ${sSnap.bids.length}`);
+    assert.ok(sSnap.asks.length >= Math.min(500, Math.max(50, askRoom - 2)), `Expected spot asks near +10% ceiling (${askRoom} ticks from ask0 ${sSnap.asks[0].price} to ${sBook.limitUp}), got ${sSnap.asks.length}`);
+    assert.strictEqual(fSnap.bids.length, 500, `Expected 500 futures bid levels, got ${fSnap.bids.length}`);
+    assert.strictEqual(fSnap.asks.length, 500, `Expected 500 futures ask levels, got ${fSnap.asks.length}`);
 
-    // Strictly sorted & uncrossed; spot retains ±10% limits while futures has NO daily price limit
-    assert.ok(sSnap.limitDown != null && sSnap.limitUp != null, 'Spot must retain daily ±10% price limits');
+    // Strictly sorted & uncrossed; spot retains +10% limit-up ONLY (no limit-down), futures has NO daily price limit
+    assert.strictEqual(sSnap.limitDown, null, 'Spot must have NO lower daily price limit');
+    assert.ok(sSnap.limitUp != null, 'Spot must retain daily +10% upper price limit');
     assert.strictEqual(fSnap.limitDown, null, 'Futures must have no lower daily price limit');
     assert.strictEqual(fSnap.limitUp, null, 'Futures must have no upper daily price limit');
     const verifySnap = (snap, label) => {
@@ -833,8 +844,11 @@ test('23. Spot and Futures order books return up to 50 distinct, sorted, uncross
             assert.ok(snap.asks[i].price > snap.asks[i - 1].price, `${label} asks must be strictly ascending`);
         }
         snap.bids.concat(snap.asks).forEach(r => {
-            if (snap.limitDown != null && snap.limitUp != null) {
-                assert.ok(r.price >= snap.limitDown && r.price <= snap.limitUp, `${label} price ${r.price} outside limits`);
+            if (snap.limitUp != null) {
+                assert.ok(r.price <= snap.limitUp, `${label} price ${r.price} above upper limit ${snap.limitUp}`);
+            }
+            if (snap.limitDown != null) {
+                assert.ok(r.price >= snap.limitDown, `${label} price ${r.price} below lower limit ${snap.limitDown}`);
             }
             assert.ok(r.qty > 0, `${label} level qty must be positive`);
         });
@@ -842,10 +856,10 @@ test('23. Spot and Futures order books return up to 50 distinct, sorted, uncross
     verifySnap(sSnap, 'Spot');
     verifySnap(fSnap, 'Futures');
 
-    // Also confirm smaller slice selector works cleanly (e.g., 10 or 20 levels)
+    // Also confirm smaller slice selector works cleanly (e.g., 10 levels) while reporting full 500 bid depth
     const s10 = mkt.getOrderBookSnapshot('local', 'wheat', 10);
     assert.strictEqual(s10.bids.length, 10);
-    assert.strictEqual(s10.bidLevels, 50);
+    assert.strictEqual(s10.bidLevels, 500);
 });
 
 // 24. Deeper resting quantities & strict 160-trader balance-sheet conservation across ticks and daily reset
@@ -876,26 +890,28 @@ test('24. Deeper resting order volume & closed balance-sheet conservation across
     });
 });
 
-// 25. Futures has NO daily price limits (+60% / -45% accepted even after daily reset) while Spot enforces ±10%
-test('25. Futures allows orders far beyond ±10% while Spot strictly rejects out-of-band orders', () => {
+// 25. Futures has NO daily price limits; Spot enforces +10% limit-up ONLY (NO limit-down!)
+test('25. Spot rejects +15% but accepts -15% / -60% (no limit-down); Futures stays unlimited', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
 
     const sBook = mkt.spotBooks['local|wheat'];
     const fBook = mkt.futBooks.wheat;
-    sBook.setPriceLimits(10.00, 0.10);
+    sBook.setPriceLimits(10.00, 0.10, null);
     fBook.bids = [];
     fBook.asks = [];
-    fBook.setPriceLimits(10.00, null);
+    fBook.setPriceLimits(10.00, null, null);
 
-    // Spot strictly rejects +15% and -15%
+    // Spot strictly rejects +15%, while ACCEPTING -15% and -60% (no limit-down)
     const sHigh = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 11.50, qty: 1 });
-    const sLow = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 8.50, qty: 1 });
+    const sLow15 = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.50, qty: 1 });
+    const sLow60 = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 4.00, qty: 1 });
     assert.strictEqual(sHigh.ok, false);
     assert.strictEqual(sHigh.status, 'REJECTED_PRICE_LIMIT');
-    assert.strictEqual(sLow.ok, false);
-    assert.strictEqual(sLow.status, 'REJECTED_PRICE_LIMIT');
+    assert.strictEqual(sLow15.ok, true, `Spot -15% must be accepted: ${sLow15.reason}`);
+    assert.strictEqual(sLow60.ok, true, `Spot -60% must be accepted: ${sLow60.reason}`);
+    assert.strictEqual(sBook.isLimitDownLocked(), false, 'Spot must never lock limit-down');
 
     // Futures accepts +60% (¥16.00) and -45% (¥5.50) and never locks limit-up/down
     const fHigh = fBook.submitOrder({ orderId: 'FH1', ownerId: 'P1', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 16.00, qty: 10, positionAction: 'open' });
@@ -905,11 +921,12 @@ test('25. Futures allows orders far beyond ±10% while Spot strictly rejects out
     assert.strictEqual(fBook.isLimitUpLocked(), false);
     assert.strictEqual(fBook.isLimitDownLocked(), false);
 
-    // After onDailyReset(), futures must remain unlimited while spot refreshes ±10%
+    // After onDailyReset(), futures remains unlimited while spot refreshes +10% limit-up with NO limit-down
     mkt.onDailyReset();
     assert.strictEqual(fBook.limitUp, null);
     assert.strictEqual(fBook.limitDown, null);
-    assert.ok(sBook.limitUp != null && sBook.limitDown != null);
+    assert.ok(sBook.limitUp != null, 'Spot must keep +10% upper limit after daily reset');
+    assert.strictEqual(sBook.limitDown, null, 'Spot must keep limitDown === null after daily reset');
     const fHigh2 = fBook.submitOrder({ orderId: 'FH2', ownerId: 'P3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 25.00, qty: 10, positionAction: 'open' });
     assert.strictEqual(fHigh2.ok, true);
 });
@@ -1119,6 +1136,90 @@ test('30. Closed-loop treasury flows, 4 speculator subtypes, whale extraction, a
     assert.ok(Number.isFinite(snap.treasuryCash) && snap.treasuryCash > 0);
     assert.ok(Number.isFinite(snap.elasticDemandMult) && snap.elasticDemandMult > 0);
     assert.ok(Number.isFinite(snap.yieldMult) && snap.yieldMult >= 0.70 && snap.yieldMult <= 1.25);
+});
+
+// 31. All 7 new financial trading roles participate with strict balance-sheet conservation
+test('31. All 7 new financial roles trade actively with strict balance-sheet conservation', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    const newRoles = ['processor', 'market_maker', 'hft', 'cta', 'hedge_fund', 'bank_desk', 'pension'];
+    newRoles.forEach(r => {
+        const list = mkt.agents.filter(a => a.type === r);
+        assert.ok(list.length >= 8, `Expected >=8 agents for role ${r}, got ${list.length}`);
+        list.forEach(a => assert.strictEqual(a.isMarketMaker, false, `${a.name} must not be infinite MM`));
+    });
+
+    for (let i = 0; i < 60; i++) mkt.tick(0.5);
+    game.state.time.totalDaysPassed += 1;
+    mkt.onDailyReset();
+
+    const activeTradesByRole = {};
+    newRoles.forEach(r => { activeTradesByRole[r] = 0; });
+    mkt.agents.forEach(a => {
+        if (newRoles.includes(a.type)) {
+            activeTradesByRole[a.type] += (a.tradeCount || 0);
+        }
+        assert.ok(Number.isFinite(a.cash) && a.cash >= 0, `${a.name} negative cash: ${a.cash}`);
+        assert.ok(Number.isFinite(a.frozenCash) && a.frozenCash >= 0, `${a.name} negative frozenCash: ${a.frozenCash}`);
+        Object.entries(a.inventory).forEach(([pid, q]) => {
+            const fz = a.frozenInventory[pid] || 0;
+            assert.ok(q >= 0, `${a.name} negative inventory ${pid}: ${q}`);
+            assert.ok(fz >= 0 && fz <= q + 1e-9, `${a.name} invalid frozenInventory ${pid}: ${fz} > ${q}`);
+        });
+    });
+
+    const totalNewRoleTrades = Object.values(activeTradesByRole).reduce((s, n) => s + n, 0);
+    assert.ok(totalNewRoleTrades > 0, `Expected new financial roles to participate in trades: ${JSON.stringify(activeTradesByRole)}`);
+});
+
+// 32. Strict counterparty audit across Spot, Futures, Player trades, Liquidations & Empty-book Delivery Default
+test('32. Every executed trade across Spot, Futures, Player, Liquidation, and Default has a real distinct counterparty', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    mkt.ensureBookDepth('local', 'wheat', 500);
+    mkt.ensureFutBookDepth('wheat', 500);
+    for (let i = 0; i < 20; i++) mkt.tick(0.5);
+
+    const pSpot = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'MARKET', qty: 10 });
+    assert.ok(pSpot.filled > 0);
+    const pFut = mkt.submitPlayerFuturesOrder('wheat', { side: 'buy', type: 'MARKET', qty: 100, positionAction: 'open' });
+    assert.ok(pFut.filled > 0);
+    const pLiq = mkt.executeLiquidationOrder('wheat', 'sell', 100, 'PLAYER');
+    assert.ok(pLiq.filled > 0);
+
+    // Explicitly verify ADL / INSURANCE_TAKEOVER counterparty records on empty-book takeover
+    const takeoverFills = mkt._executeCounterpartyTakeover('wheat', 'PLAYER', 'sell', 50, 10.0, { skipOiUpdate: true });
+    assert.ok(takeoverFills.length >= 1, 'Takeover must emit explicit counterparty fills');
+    assert.strictEqual(takeoverFills.reduce((s, f) => s + f.qty, 0), 50);
+    assert.ok(takeoverFills.every(f => f.matchType === 'ADL' || f.matchType === 'INSURANCE_TAKEOVER'));
+
+    const allTrades = [
+        ...(mkt.spotBooks['local|wheat']?.trades || []),
+        ...(mkt.futBooks.wheat?.trades || []),
+        ...pSpot.fills,
+        ...pFut.fills,
+        ...pLiq.fills,
+        ...takeoverFills,
+        ...(mkt.tradeTape || [])
+    ];
+    assert.ok(allTrades.length >= 10, 'Expected substantial trade sample to audit');
+
+    const validMatchTypes = new Set(['CLOB', 'ADL', 'INSURANCE_TAKEOVER']);
+    for (const t of allTrades) {
+        assert.ok(t.makerOwnerId && t.takerOwnerId, `Missing owner IDs: ${JSON.stringify(t)}`);
+        assert.notStrictEqual(t.makerOwnerId, t.takerOwnerId, `Self-trade detected: ${t.makerOwnerId}`);
+        assert.ok(t.buyAgent && t.sellAgent, `Missing buyAgent/sellAgent: ${JSON.stringify(t)}`);
+        assert.notStrictEqual(t.buyAgent, t.sellAgent, `Same buyAgent and sellAgent: ${t.buyAgent}`);
+        assert.ok(typeof t.makerName === 'string' && t.makerName.length > 0, 'Missing makerName');
+        assert.ok(typeof t.takerName === 'string' && t.takerName.length > 0, 'Missing takerName');
+        assert.ok(typeof t.makerRole === 'string' && t.makerRole.length > 0, 'Missing makerRole');
+        assert.ok(typeof t.takerRole === 'string' && t.takerRole.length > 0, 'Missing takerRole');
+        assert.ok(validMatchTypes.has(t.matchType || 'CLOB'), `Invalid matchType: ${t.matchType}`);
+    }
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

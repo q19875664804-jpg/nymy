@@ -85,6 +85,11 @@ export interface OrderBookSnapshot {
     ts: number;
     makerName?: string;
     takerName?: string;
+    makerRole?: string;
+    takerRole?: string;
+    buyAgent?: string;
+    sellAgent?: string;
+    matchType?: string;
     positionActionTag?: string;
   }>;
 }

@@ -78,6 +78,8 @@ export class AuthoritativeGameCore {
   currentSpotCategory = 'agri';
   currentSpotProductId = 'wheat';
   currentFutureProductId = 'wheat';
+  activeSpotLevels = 50;
+  activeFutLevels = 50;
   rev = 1;
 
   state: Record<string, any>;
@@ -116,7 +118,7 @@ export class AuthoritativeGameCore {
     try {
       this.multiAgentMarket = new MultiAgentMarketCtor(this);
       this.multiAgentMarket.bootstrap(16);
-      this.addLog(`云端多智能体撮合引擎已启动：160 位真实交易者 · ${getAllMarketProductIds().length} 种商品 · 4 大区域市场。`);
+      this.addLog(`云端多智能体撮合引擎已启动：240 位真实金融交易者（12类角色）· ${getAllMarketProductIds().length} 种商品 · 4 大区域市场 · 最高500档深度。`);
     } catch (e) {
       console.error('MultiAgentMarket init failed:', e);
     }
@@ -201,6 +203,14 @@ export class AuthoritativeGameCore {
       this.recordProgress('sold', qty);
     }
 
+    const isMakerFill = fill.makerOwnerId === 'PLAYER';
+    const cpId = isMakerFill ? fill.takerOwnerId : fill.makerOwnerId;
+    const cpName = isMakerFill
+      ? (fill.takerName || this.multiAgentMarket?.getParticipantName?.(cpId) || '市场对手方')
+      : (fill.makerName || this.multiAgentMarket?.getParticipantName?.(cpId) || '市场对手方');
+    const cpRole = isMakerFill
+      ? (fill.takerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(cpId) || '')
+      : (fill.makerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(cpId) || '');
     const fillRec = {
       id: fill.tradeId || `SF_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       marketId,
@@ -209,7 +219,12 @@ export class AuthoritativeGameCore {
       price: round2(px),
       qty,
       fee: round2(fee + transport),
-      counterparty: fill.makerOwnerId === 'PLAYER' ? (fill.takerName || '交易者') : (fill.makerName || '交易者'),
+      counterparty: cpName,
+      counterpartyId: cpId,
+      counterpartyRole: cpRole,
+      makerOrderId: fill.makerOrderId || '',
+      takerOrderId: fill.takerOrderId || '',
+      matchType: fill.matchType || 'CLOB',
       time: formatGameTime(this.state.time),
       ts: Date.now()
     };
@@ -219,7 +234,7 @@ export class AuthoritativeGameCore {
     this._syncSpotOrdersState();
     this.markDirty('cash', 'warehouse', 'finance', 'spotFills', 'spotOrders', 'progression');
     this.notify(
-      `${side === 'buy' ? '买入' : '卖出'}成交：${getProductName(prodId)} ${qty}${getMarketUnit(prodId)} @ ¥${px.toFixed(2)}`,
+      `${side === 'buy' ? '买入' : '卖出'}成交：${getProductName(prodId)} ${qty}${getMarketUnit(prodId)} @ ¥${px.toFixed(2)}（对手：${cpName}）`,
       'success',
       'coin'
     );
@@ -309,6 +324,14 @@ export class AuthoritativeGameCore {
       }
     }
 
+    const isMakerFill = fill.makerOwnerId === 'PLAYER';
+    const cpId = isMakerFill ? fill.takerOwnerId : fill.makerOwnerId;
+    const cpName = isMakerFill
+      ? (fill.takerName || this.multiAgentMarket?.getParticipantName?.(cpId) || '市场对手方')
+      : (fill.makerName || this.multiAgentMarket?.getParticipantName?.(cpId) || '市场对手方');
+    const cpRole = isMakerFill
+      ? (fill.takerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(cpId) || '')
+      : (fill.makerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(cpId) || '');
     this.state.futures.fills.unshift({
       id: fill.tradeId || `FF_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       productId: prodId,
@@ -318,6 +341,12 @@ export class AuthoritativeGameCore {
       qty,
       fee: round2(fee),
       tag: fill.positionActionTag || '',
+      counterparty: cpName,
+      counterpartyId: cpId,
+      counterpartyRole: cpRole,
+      makerOrderId: fill.makerOrderId || '',
+      takerOrderId: fill.takerOrderId || '',
+      matchType: fill.matchType || 'CLOB',
       time: formatGameTime(this.state.time),
       ts: Date.now()
     });
@@ -326,7 +355,7 @@ export class AuthoritativeGameCore {
     this._syncFuturesOrdersState();
     this.markDirty('cash', 'futures', 'finance', 'warehouse');
     this.notify(
-      `期货${order.positionAction === 'close' ? '平仓' : '开仓'}成交：${getProductName(prodId)} ${qty}kg @ ¥${px.toFixed(2)}`,
+      `期货${order.positionAction === 'close' ? '平仓' : '开仓'}成交：${getProductName(prodId)} ${qty}kg @ ¥${px.toFixed(2)}（对手：${cpName}）`,
       'success',
       'coin'
     );
@@ -1707,15 +1736,6 @@ export class AuthoritativeGameCore {
     let reservedStockQty = 0;
     const isCross = this.state.futures.marginMode === 'cross';
     if (action === 'open') {
-      // Covered Short Selling rule: player MUST hold enough available warehouse goods to open a short position
-      if (side === 'sell') {
-        const availStock = this.getWarehouseItemCount(prodId, true);
-        if (availStock < qty) {
-          const msg = `期货卖空必须仓库持有对应数量货物：当前可用 ${availStock}kg，需 ${qty}kg`;
-          this.notify(msg, 'error', 'error');
-          return { ok: false, error: msg };
-        }
-      }
       const refPx = type === 'LIMIT'
         ? round2(payload.price)
         : (this.multiAgentMarket.futBooks[prodId]?.lastTradePrice || this.state.futures.quotes[prodId]?.price || 10);
@@ -1730,10 +1750,6 @@ export class AuthoritativeGameCore {
           : `可用现金不足，预计需要保证金+手续费 ¥${need.toFixed(2)}`;
         this.notify(msg, 'error', 'error');
         return { ok: false, error: msg };
-      }
-      if (side === 'sell') {
-        this._reserveWarehouseItem(prodId, qty);
-        reservedStockQty = qty;
       }
       if (type === 'LIMIT' || type === 'STOP_MARKET' || type === 'STOP_LIMIT') {
         this.state.cash -= need;
@@ -1825,6 +1841,42 @@ export class AuthoritativeGameCore {
     return { ok: true, count: orders.length + stops.length };
   }
 
+  private _recordLiquidationFills(prodId: string, closeSide: 'buy' | 'sell', fills: any[] | undefined, feeRate: number): void {
+    if (!Array.isArray(fills) || !fills.length) return;
+    for (const fill of fills) {
+      const qty = Number(fill.qty) || 0;
+      const px = Number(fill.price) || 0;
+      if (qty <= 0) continue;
+      const isMakerFill = fill.makerOwnerId === 'PLAYER';
+      const cpId = isMakerFill ? fill.takerOwnerId : fill.makerOwnerId;
+      const cpName = isMakerFill
+        ? (fill.takerName || this.multiAgentMarket?.getParticipantName?.(cpId) || '市场对手方')
+        : (fill.makerName || this.multiAgentMarket?.getParticipantName?.(cpId) || '市场对手方');
+      const cpRole = isMakerFill
+        ? (fill.takerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(cpId) || '')
+        : (fill.makerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(cpId) || '');
+      this.state.futures.fills.unshift({
+        id: fill.tradeId || `FL_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        productId: prodId,
+        side: closeSide,
+        action: 'liquidation',
+        price: round2(px),
+        qty,
+        fee: round2(px * qty * feeRate),
+        tag: fill.positionActionTag || '强平',
+        counterparty: cpName,
+        counterpartyId: cpId,
+        counterpartyRole: cpRole,
+        makerOrderId: fill.makerOrderId || '',
+        takerOrderId: fill.takerOrderId || '',
+        matchType: fill.matchType || 'CLOB',
+        time: formatGameTime(this.state.time),
+        ts: Date.now()
+      });
+    }
+    if (this.state.futures.fills.length > 80) this.state.futures.fills.length = 80;
+  }
+
   checkIntradayFuturesRisk(): void {
     const f = this.state.futures;
     if (!f.positions?.length) return;
@@ -1840,7 +1892,9 @@ export class AuthoritativeGameCore {
       for (const pos of f.positions) {
         const q = f.quotes[pos.productId];
         const mark = q?.markPrice || q?.price || pos.entryPrice;
-        const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, pos.side === 'long' ? 'sell' : 'buy', pos.contracts);
+        const closeSide: 'buy' | 'sell' = pos.side === 'long' ? 'sell' : 'buy';
+        const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, closeSide, pos.contracts, 'PLAYER');
+        this._recordLiquidationFills(pos.productId, closeSide, res?.fills, EXCHANGE_FEES.futures.liquidation);
         const closePx = res?.filled > 0 ? res.avgPrice : mark;
         const pnl = pos.side === 'long' ? (closePx - pos.entryPrice) * pos.contracts : (pos.entryPrice - closePx) * pos.contracts;
         const liqFee = Math.round(closePx * pos.contracts * EXCHANGE_FEES.futures.liquidation);
@@ -1872,7 +1926,9 @@ export class AuthoritativeGameCore {
       const mark = q?.markPrice || q?.price || pos.entryPrice;
       const unreal = pos.side === 'long' ? (mark - pos.entryPrice) * pos.contracts : (pos.entryPrice - mark) * pos.contracts;
       if (pos.margin + unreal <= mark * pos.contracts * pos.maintenanceMarginRate) {
-        const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, pos.side === 'long' ? 'sell' : 'buy', pos.contracts);
+        const closeSide: 'buy' | 'sell' = pos.side === 'long' ? 'sell' : 'buy';
+        const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, closeSide, pos.contracts, 'PLAYER');
+        this._recordLiquidationFills(pos.productId, closeSide, res?.fills, EXCHANGE_FEES.futures.liquidation);
         const closePx = res?.filled > 0 ? res.avgPrice : mark;
         const pnl = pos.side === 'long' ? (closePx - pos.entryPrice) * pos.contracts : (pos.entryPrice - closePx) * pos.contracts;
         const liqFee = Math.round(closePx * pos.contracts * EXCHANGE_FEES.futures.liquidation);
@@ -1945,16 +2001,14 @@ export class AuthoritativeGameCore {
 
   private _deliveryDefaultForceClose(pos: any): void {
     const f = this.state.futures;
-    const book = this.multiAgentMarket?.futBooks?.[pos.productId];
     const mark = f.quotes[pos.productId]?.markPrice || f.quotes[pos.productId]?.indexPrice || pos.entryPrice;
+    const closeSide: 'buy' | 'sell' = pos.side === 'long' ? 'sell' : 'buy';
     let closePx = mark;
-    if (book) {
-      const res = book.submitOrder({
-        ownerId: 'LIQUIDATION_ENGINE', side: pos.side === 'long' ? 'sell' : 'buy',
-        type: 'MARKET', tif: 'IOC', qty: pos.contracts, positionAction: 'close', isLiquidation: true
-      });
-      if (res.filled > 0) closePx = res.avgPrice;
+    const res = this.multiAgentMarket?.executeLiquidationOrder?.(pos.productId, closeSide, pos.contracts, 'PLAYER');
+    if (res?.fills?.length) {
+      this._recordLiquidationFills(pos.productId, closeSide, res.fills, EXCHANGE_FEES.futures.deliveryLiquidation);
     }
+    if (res?.filled > 0) closePx = res.avgPrice;
     const pnl = pos.side === 'long' ? (closePx - pos.entryPrice) * pos.contracts : (pos.entryPrice - closePx) * pos.contracts;
     const penaltyFee = Math.round(closePx * pos.contracts * EXCHANGE_FEES.futures.deliveryLiquidation); // 5.00%
     f.insuranceFund += penaltyFee;
@@ -1968,6 +2022,7 @@ export class AuthoritativeGameCore {
     }
     this.addNews('交割违约强平', `${getProductName(pos.productId)} 交割不足强平 @ ¥${closePx.toFixed(2)}，扣除 5% 强平费 ¥${penaltyFee}`);
     this.notify(`交割违约强平：扣除5%手续费 ¥${penaltyFee}`, 'error', 'error');
+    this.markDirty('cash', 'futures', 'warehouse', 'news');
   }
 
   // ==========================================
@@ -2087,10 +2142,12 @@ export class AuthoritativeGameCore {
 
     let list = (this.multiAgentMarket.agents || []).map((a: any) => {
       const equity = round2(a.computeEquity ? a.computeEquity(getSpot, getMark) : a.cash);
+      const typeLabel = this.multiAgentMarket?.getParticipantRoleLabel?.(a.agentId) || a.type;
       return {
         agentId: a.agentId,
         name: a.name,
         type: a.type,
+        typeLabel,
         homeMarket: a.homeMarket,
         status: a.status,
         cash: round2(a.cash),
@@ -2105,7 +2162,14 @@ export class AuthoritativeGameCore {
     });
     if (filter === 'bankrupt') list = list.filter((x: any) => x.status === 'BANKRUPT');
     else if (filter !== 'all') list = list.filter((x: any) => x.type === filter);
-    if (search) list = list.filter((x: any) => x.name.toLowerCase().includes(search) || x.type.toLowerCase().includes(search) || x.homeMarket.toLowerCase().includes(search));
+    if (search) {
+      list = list.filter((x: any) =>
+        x.name.toLowerCase().includes(search) ||
+        x.type.toLowerCase().includes(search) ||
+        String(x.typeLabel || '').toLowerCase().includes(search) ||
+        x.homeMarket.toLowerCase().includes(search)
+      );
+    }
 
     list.sort((a: any, b: any) => {
       if (sort === 'pnl') return b.pnl - a.pnl;
@@ -2131,6 +2195,11 @@ export class AuthoritativeGameCore {
       tradeId: t.tradeId, price: t.price, qty: t.qty, side: t.side, ts: t.ts,
       makerName: this.multiAgentMarket?.getParticipantName?.(t.makerOwnerId) || t.makerName,
       takerName: this.multiAgentMarket?.getParticipantName?.(t.takerOwnerId) || t.takerName,
+      makerRole: t.makerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(t.makerOwnerId) || '',
+      takerRole: t.takerRole || this.multiAgentMarket?.getParticipantRoleLabel?.(t.takerOwnerId) || '',
+      buyAgent: t.buyAgent || (t.side === 'buy' ? t.takerOwnerId : t.makerOwnerId),
+      sellAgent: t.sellAgent || (t.side === 'sell' ? t.takerOwnerId : t.makerOwnerId),
+      matchType: t.matchType || 'CLOB',
       positionActionTag: t.positionActionTag
     });
     return {
@@ -2143,8 +2212,18 @@ export class AuthoritativeGameCore {
     if (!this.multiAgentMarket || !sub.terminalOpen) return undefined;
     const out: Record<string, any> = {};
     const limit = fullKlines ? 240 : 4;
+    const spotLv = clamp(Number(sub.spotLevels) || 50, 1, 500);
+    const futLv = clamp(Number(sub.futLevels) || 50, 1, 500);
+    this.activeSpotLevels = spotLv;
+    this.activeFutLevels = futLv;
+    this.multiAgentMarket.activeSpotLevels = spotLv;
+    this.multiAgentMarket.activeFutLevels = futLv;
     if (sub.activeTab === 'tab-market') {
-      const sRaw = this.multiAgentMarket.getOrderBookSnapshot(sub.spotMarketId, sub.spotProductId, sub.spotLevels || 50);
+      const sb = this.multiAgentMarket.spotBooks[`${sub.spotMarketId}|${sub.spotProductId}`];
+      if (spotLv > 50 && sb && (sb.countDistinctLevels?.('buy', spotLv) < spotLv || sb.countDistinctLevels?.('sell', spotLv) < Math.min(spotLv, 50))) {
+        this.multiAgentMarket.ensureBookDepth?.(sub.spotMarketId, sub.spotProductId, spotLv);
+      }
+      const sRaw = this.multiAgentMarket.getOrderBookSnapshot(sub.spotMarketId, sub.spotProductId, spotLv);
       out.spotBook = this._enrichBook(sRaw, `${sub.spotMarketId}|${sub.spotProductId}`);
       out.spotKlines = sub.spotKlineInterval === 'day'
         ? (this.state.markets[sub.spotMarketId]?.klineHistory?.[sub.spotProductId] || []).slice(-limit)
@@ -2157,7 +2236,11 @@ export class AuthoritativeGameCore {
       }
       out.spotArb = arb;
     } else if (sub.activeTab === 'tab-futures') {
-      const fRaw = this.multiAgentMarket.getFuturesBookSnapshot(sub.futProductId, sub.futLevels || 50);
+      const fb = this.multiAgentMarket.futBooks[sub.futProductId];
+      if (futLv > 50 && fb && (fb.countDistinctLevels?.('buy', futLv) < futLv || fb.countDistinctLevels?.('sell', futLv) < futLv)) {
+        this.multiAgentMarket.ensureFutBookDepth?.(sub.futProductId, futLv);
+      }
+      const fRaw = this.multiAgentMarket.getFuturesBookSnapshot(sub.futProductId, futLv);
       out.futBook = this._enrichBook(fRaw, `FUT|${sub.futProductId}`);
       out.futKlines = sub.futKlineInterval === 'day'
         ? (this.state.futures.quotes[sub.futProductId]?.history || []).slice(-limit)
@@ -2335,7 +2418,7 @@ export class AuthoritativeGameCore {
         savedEstPct,
         deltaBytes,
         fullBytesEst,
-        ecoActiveCount: ecoSummary?.active ?? 160,
+        ecoActiveCount: ecoSummary?.active ?? 240,
         lastIntervalMs: intervalMs
       }
     };
@@ -2449,13 +2532,17 @@ export class AuthoritativeGameCore {
         return { ok: true, data: { klines: arr.slice(-300), full: true } };
       }
       case 'book_snapshot': {
+        const lv = clamp(Number(params.levels) || 50, 1, 500);
         if (params.isFutures) {
-          const raw = this.multiAgentMarket?.getFuturesBookSnapshot(params.productId || 'wheat', params.levels || 50);
-          return { ok: true, data: raw ? this._enrichBook(raw, `FUT|${params.productId || 'wheat'}`) : null };
+          const pid = String(params.productId || 'wheat');
+          this.multiAgentMarket?.ensureFutBookDepth?.(pid, lv);
+          const raw = this.multiAgentMarket?.getFuturesBookSnapshot(pid, lv);
+          return { ok: true, data: raw ? this._enrichBook(raw, `FUT|${pid}`) : null };
         }
-        const m = params.marketId || 'local';
-        const p = params.productId || 'wheat';
-        const raw = this.multiAgentMarket?.getOrderBookSnapshot(m, p, params.levels || 50);
+        const m = String(params.marketId || 'local');
+        const p = String(params.productId || 'wheat');
+        this.multiAgentMarket?.ensureBookDepth?.(m, p, lv);
+        const raw = this.multiAgentMarket?.getOrderBookSnapshot(m, p, lv);
         return { ok: true, data: raw ? this._enrichBook(raw, `${m}|${p}`) : null };
       }
       default:

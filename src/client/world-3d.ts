@@ -213,7 +213,7 @@ export class FarmWorld3D {
     const bLoads = [
       this._placeBuilding(manifest.buildings.warehouse, 'warehouse', '立体仓库 / 粮仓', '查看库存与品质', [-17.5, 0, 2.5], Math.PI / 2),
       this._placeBuilding(manifest.buildings.workshop, 'workshop', '深加工工坊', '19种深加工配方', [17.5, 0, 1.5], -Math.PI / 2),
-      this._placeBuilding(manifest.buildings.market_terminal, 'market', '现货 / 期货交易所终端', '50档 CLOB 撮合大厅', [0, 0, -14.8], 0),
+      this._placeBuilding(manifest.buildings.market_terminal, 'market', '现货 / 期货交易所终端', '500档 CLOB 撮合大厅', [0, 0, -14.8], 0),
       this._placeBuilding(manifest.buildings.order_board, 'orders', '商贸直供订单栏', '交付大宗订单', [8.2, 0, -13.0], -0.25),
       this._placeBuilding(manifest.buildings.upgrade_kiosk, 'expansion', '扩建与自动化处', '千亩良田与14名工人', [-8.2, 0, -13.0], 0.25),
       this._placeBuilding(manifest.buildings.sleep_cabin, 'cabin', '农场主木屋', '休息进入下一天 / 财务存档', [-14.0, 0, 16.5], 0.72)

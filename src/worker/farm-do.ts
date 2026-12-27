@@ -559,12 +559,18 @@ export class FarmRoomDO extends DurableObject<Env> {
       att.sub = { ...att.sub, ...msg.sub };
       ws.serializeAttachment(att);
       if (att.sub.terminalOpen) {
+        att.sub.spotLevels = Math.max(1, Math.min(500, Number(att.sub.spotLevels) || 50));
+        att.sub.futLevels = Math.max(1, Math.min(500, Number(att.sub.futLevels) || 50));
         core.currentSpotMarketId = (att.sub.spotMarketId as any) || 'local';
         core.currentSpotProductId = att.sub.spotProductId || 'wheat';
         core.currentFutureProductId = att.sub.futProductId || 'wheat';
+        core.activeSpotLevels = att.sub.spotLevels;
+        core.activeFutLevels = att.sub.futLevels;
         if (core.multiAgentMarket) {
-          core.multiAgentMarket.ensureBookDepth(core.currentSpotMarketId, core.currentSpotProductId);
-          core.multiAgentMarket.ensureFutBookDepth(core.currentFutureProductId);
+          core.multiAgentMarket.activeSpotLevels = att.sub.spotLevels;
+          core.multiAgentMarket.activeFutLevels = att.sub.futLevels;
+          core.multiAgentMarket.ensureBookDepth(core.currentSpotMarketId, core.currentSpotProductId, att.sub.spotLevels);
+          core.multiAgentMarket.ensureFutBookDepth(core.currentFutureProductId, att.sub.futLevels);
         }
         // Send immediate fresh subscribed book once upon open/switch!
         const subscribed = core.buildSubscribedMarketData(att.sub, true);

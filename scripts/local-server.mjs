@@ -344,11 +344,19 @@ server.on('upgrade', (req, socket) => {
         else if (msg.type === 'subscribe') {
           client.sub = { ...client.sub, ...msg.sub };
           if (client.sub.terminalOpen) {
+            client.sub.spotLevels = Math.max(1, Math.min(500, Number(client.sub.spotLevels) || 50));
+            client.sub.futLevels = Math.max(1, Math.min(500, Number(client.sub.futLevels) || 50));
             core.currentSpotMarketId = client.sub.spotMarketId || 'local';
             core.currentSpotProductId = client.sub.spotProductId || 'wheat';
             core.currentFutureProductId = client.sub.futProductId || 'wheat';
-            core.multiAgentMarket?.ensureBookDepth(core.currentSpotMarketId, core.currentSpotProductId);
-            core.multiAgentMarket?.ensureFutBookDepth(core.currentFutureProductId);
+            core.activeSpotLevels = client.sub.spotLevels;
+            core.activeFutLevels = client.sub.futLevels;
+            if (core.multiAgentMarket) {
+              core.multiAgentMarket.activeSpotLevels = client.sub.spotLevels;
+              core.multiAgentMarket.activeFutLevels = client.sub.futLevels;
+              core.multiAgentMarket.ensureBookDepth(core.currentSpotMarketId, core.currentSpotProductId, client.sub.spotLevels);
+              core.multiAgentMarket.ensureFutBookDepth(core.currentFutureProductId, client.sub.futLevels);
+            }
             const subData = core.buildSubscribedMarketData(client.sub, true);
             const eco = core.getEcoSummary();
             wsSendText(socket, JSON.stringify({
