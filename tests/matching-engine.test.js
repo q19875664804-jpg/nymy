@@ -73,8 +73,8 @@ test('3. GTC Limit partial fill rests remainder and preserves priority', () => {
     assert.strictEqual(trades.length, 2);
 });
 
-// 4. MARKET orders place visible LIMIT GTC orders at Opponent-1 and re-peg until 100% filled; explicit IOC still expires
-test('4. MARKET places visible Opponent-1 LIMIT order, re-pegs until FILLED, and explicit IOC still expires', () => {
+// 4. MARKET orders place visible LIMIT GTC orders at the farthest opposing order (OPP_FAR) and re-peg until 100% filled; explicit IOC still expires
+test('4. MARKET places visible farthest-opposing (OPP_FAR) LIMIT order, sweeps levels, re-pegs until FILLED, and explicit IOC still expires', () => {
     const canceled = [];
     const book = new CLOBOrderBook('local|apple', {
         prevClose: 50.00,
@@ -82,50 +82,69 @@ test('4. MARKET places visible Opponent-1 LIMIT order, re-pegs until FILLED, and
     });
     book.submitOrder({ orderId: 'S1', ownerId: 'M1', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.10, qty: 7 });
     book.submitOrder({ orderId: 'S2', ownerId: 'M2', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.40, qty: 8 });
+    book.submitOrder({ orderId: 'S3', ownerId: 'M3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 51.20, qty: 3 });
 
-    // Buying 20kg MARKET pegs to Opponent-1 (50.10): fills 7 @ 50.10, rests 13 visibly on book.bids at 50.10 without sweeping 50.40
-    const r1 = book.submitOrder({ orderId: 'B1', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 20 });
+    // Buying 25kg MARKET pegs to farthest ask (51.20): sweeps all 3 levels (18 filled @ maker prices), rests 7 visibly on book.bids at 51.20
+    const r1 = book.submitOrder({ orderId: 'B1', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 25 });
     assert.strictEqual(r1.ok, true);
-    assert.strictEqual(r1.filled, 7);
-    assert.strictEqual(r1.remaining, 13);
+    assert.strictEqual(r1.filled, 18);
+    assert.strictEqual(r1.remaining, 7);
     assert.strictEqual(r1.status, 'PARTIALLY_FILLED');
     assert.strictEqual(r1.order.type, 'LIMIT');
     assert.strictEqual(r1.order.originalType, 'MARKET');
-    assert.strictEqual(r1.order.pegMode, 'OPP_1');
-    assert.strictEqual(r1.order.price, 50.10);
-    assert.strictEqual(book.asks.length, 1, 'Must NOT sweep deeper level 50.40 immediately');
-    assert.strictEqual(book.asks[0].price, 50.40);
-    assert.strictEqual(book.bids.length, 1, 'Unfilled remainder MUST rest visibly on book.bids at Opponent-1');
+    assert.strictEqual(r1.order.pegMode, 'OPP_FAR');
+    assert.strictEqual(r1.order.price, 51.20);
+    assert.deepStrictEqual(r1.fills.map(f => [f.price, f.qty]), [[50.10, 7], [50.40, 8], [51.20, 3]]);
+    assert.strictEqual(book.asks.length, 0, 'Must sweep all available opposing levels up to farthest ask');
+    assert.strictEqual(book.bids.length, 1, 'Unfilled remainder MUST rest visibly on book.bids at farthest opposing price');
     assert.strictEqual(book.bids[0].orderId, 'B1');
     assert.strictEqual(book.pendingMarketOrders.length, 0);
     assert.strictEqual(canceled.length, 0);
 
-    // Re-peg moves B1 to new Opponent-1 (50.40) and fills 8 @ 50.40, resting 5 @ 50.40
-    book.repegOpp1Orders();
-    assert.strictEqual(r1.order.filledQty, 15);
-    assert.strictEqual(r1.order.remaining, 5);
-    assert.strictEqual(r1.order.price, 50.40);
+    // Arriving asks (52.00 x 4, then 53.50 x 6) wake up B1, re-pegging to farthest opposing order and filling until 100% FILLED
+    book.submitOrder({ orderId: 'S4', ownerId: 'M4', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 52.00, qty: 4 });
+    assert.strictEqual(r1.order.filledQty, 22);
+    assert.strictEqual(r1.order.remaining, 3);
+    assert.strictEqual(r1.order.price, 52.00);
     assert.strictEqual(book.asks.length, 0);
     assert.strictEqual(book.bids.length, 1);
 
-    // Empty opposing side receives S3 @ 50.80 x 10 -> wakes up B1, re-pegs to 50.80 and fills remaining 5
-    book.submitOrder({ orderId: 'S3', ownerId: 'M3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 50.80, qty: 10 });
-    assert.strictEqual(r1.order.filledQty, 20);
+    book.submitOrder({ orderId: 'S5', ownerId: 'M5', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 53.50, qty: 6 });
+    assert.strictEqual(r1.order.filledQty, 25);
     assert.strictEqual(r1.order.remaining, 0);
     assert.strictEqual(r1.order.status, 'FILLED');
+    assert.strictEqual(r1.order.price, 53.50);
     assert.strictEqual(book.bids.length, 0);
-    assert.strictEqual(book.bestAsk(), 50.80);
-    assert.strictEqual(book.asks[0].remaining, 5);
+    assert.strictEqual(book.bestAsk(), 53.50);
+    assert.strictEqual(book.asks[0].remaining, 3);
 
-    // Empty opposite book -> MARKET order rests visibly on book.bids and wakes up when sell arrives
+    // SELL MARKET pegs to lowest (farthest) bid, sweeps across multiple bid levels, and rests remaining at farthest bid
+    book.bids = [];
+    book.asks = [];
+    book.submitOrder({ orderId: 'BD1', ownerId: 'M1', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 50.00, qty: 4 });
+    book.submitOrder({ orderId: 'BD2', ownerId: 'M2', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 49.50, qty: 5 });
+    book.submitOrder({ orderId: 'BD3', ownerId: 'M3', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 48.00, qty: 2 });
+    const rs = book.submitOrder({ orderId: 'MS1', ownerId: 'PLAYER', side: 'sell', type: 'MARKET', qty: 15 });
+    assert.strictEqual(rs.ok, true);
+    assert.strictEqual(rs.filled, 11);
+    assert.strictEqual(rs.remaining, 4);
+    assert.strictEqual(rs.order.pegMode, 'OPP_FAR');
+    assert.strictEqual(rs.order.price, 48.00);
+    assert.deepStrictEqual(rs.fills.map(f => [f.price, f.qty]), [[50.00, 4], [49.50, 5], [48.00, 2]]);
+    assert.strictEqual(book.bids.length, 0);
+    assert.strictEqual(book.asks.length, 1);
+    assert.strictEqual(book.asks[0].price, 48.00);
+
+    // Empty opposite book -> MARKET order rests visibly with OPP_FAR and wakes up when sell arrives
+    book.bids = [];
     book.asks = [];
     const r2 = book.submitOrder({ orderId: 'B2', ownerId: 'PLAYER', side: 'buy', type: 'MARKET', qty: 5 });
     assert.strictEqual(r2.ok, true);
     assert.strictEqual(r2.filled, 0);
     assert.strictEqual(r2.status, 'OPEN');
-    assert.strictEqual(r2.order.pegMode, 'OPP_1');
+    assert.strictEqual(r2.order.pegMode, 'OPP_FAR');
     assert.strictEqual(book.bids.length, 1);
-    book.submitOrder({ orderId: 'S4', ownerId: 'M4', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 51.00, qty: 5 });
+    book.submitOrder({ orderId: 'S6', ownerId: 'M6', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 51.00, qty: 5 });
     assert.strictEqual(r2.order.remaining, 0);
     assert.strictEqual(r2.order.status, 'FILLED');
     assert.strictEqual(book.bids.length, 0);
@@ -864,20 +883,17 @@ test('23. Spot and Futures order books return up to 500 distinct, sorted, uncros
 
     const sSnap = mkt.getOrderBookSnapshot('local', 'wheat', 500);
     const fSnap = mkt.getFuturesBookSnapshot('wheat', 500);
-    const sBook = mkt.spotBooks['local|wheat'];
-    const bestAskTicks = Math.round(sSnap.asks[0].price * 100);
-    const askRoom = sBook.limitUpTicks - bestAskTicks + 1;
 
     assert.strictEqual(sSnap.maxLevels, 500);
     assert.strictEqual(fSnap.maxLevels, 500);
     assert.strictEqual(sSnap.bids.length, 500, `Expected 500 spot bid levels, got ${sSnap.bids.length}`);
-    assert.ok(sSnap.asks.length >= Math.min(500, Math.max(50, askRoom - 2)), `Expected spot asks near +10% ceiling (${askRoom} ticks from ask0 ${sSnap.asks[0].price} to ${sBook.limitUp}), got ${sSnap.asks.length}`);
+    assert.strictEqual(sSnap.asks.length, 500, `Expected 500 spot ask levels, got ${sSnap.asks.length}`);
     assert.strictEqual(fSnap.bids.length, 500, `Expected 500 futures bid levels, got ${fSnap.bids.length}`);
     assert.strictEqual(fSnap.asks.length, 500, `Expected 500 futures ask levels, got ${fSnap.asks.length}`);
 
-    // Strictly sorted & uncrossed; spot retains +10% limit-up ONLY (no limit-down), futures has NO daily price limit
+    // Strictly sorted & uncrossed; BOTH spot and futures have NO daily price limits
     assert.strictEqual(sSnap.limitDown, null, 'Spot must have NO lower daily price limit');
-    assert.ok(sSnap.limitUp != null, 'Spot must retain daily +10% upper price limit');
+    assert.strictEqual(sSnap.limitUp, null, 'Spot must have NO upper daily price limit');
     assert.strictEqual(fSnap.limitDown, null, 'Futures must have no lower daily price limit');
     assert.strictEqual(fSnap.limitUp, null, 'Futures must have no upper daily price limit');
     const verifySnap = (snap, label) => {
@@ -935,27 +951,32 @@ test('24. Resting order volume & closed balance-sheet conservation across 240 tr
     });
 });
 
-// 25. Futures has NO daily price limits; Spot enforces +10% limit-up ONLY (NO limit-down!)
-test('25. Spot rejects +15% but accepts -15% / -60% (no limit-down); Futures stays unlimited', () => {
+// 25. Both Spot and Futures have NO daily price limits
+test('25. Spot accepts +15%/+60% and -15%/-60% (no price limits); Futures stays unlimited', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
 
     const sBook = mkt.spotBooks['local|wheat'];
     const fBook = mkt.futBooks.wheat;
-    sBook.setPriceLimits(10.00, 0.10, null);
+    sBook.bids = [];
+    sBook.asks = [];
+    sBook.setPriceLimits(10.00, null, null);
     fBook.bids = [];
     fBook.asks = [];
     fBook.setPriceLimits(10.00, null, null);
 
-    // Spot strictly rejects +15%, while ACCEPTING -15% and -60% (no limit-down)
-    const sHigh = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 11.50, qty: 1 });
+    // Spot accepts +15%, +60%, -15%, and -60% (no daily price limits)
+    game.state.cash = 1000;
+    const sHigh15 = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 11.50, qty: 1 });
+    const sHigh60 = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 16.00, qty: 1 });
     const sLow15 = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.50, qty: 1 });
     const sLow60 = mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 4.00, qty: 1 });
-    assert.strictEqual(sHigh.ok, false);
-    assert.strictEqual(sHigh.status, 'REJECTED_PRICE_LIMIT');
+    assert.strictEqual(sHigh15.ok, true, `Spot +15% must be accepted: ${sHigh15.reason}`);
+    assert.strictEqual(sHigh60.ok, true, `Spot +60% must be accepted: ${sHigh60.reason}`);
     assert.strictEqual(sLow15.ok, true, `Spot -15% must be accepted: ${sLow15.reason}`);
     assert.strictEqual(sLow60.ok, true, `Spot -60% must be accepted: ${sLow60.reason}`);
+    assert.strictEqual(sBook.isLimitUpLocked(), false, 'Spot must never lock limit-up');
     assert.strictEqual(sBook.isLimitDownLocked(), false, 'Spot must never lock limit-down');
 
     // Futures accepts +60% (¥16.00) and -45% (¥5.50) and never locks limit-up/down
@@ -966,17 +987,17 @@ test('25. Spot rejects +15% but accepts -15% / -60% (no limit-down); Futures sta
     assert.strictEqual(fBook.isLimitUpLocked(), false);
     assert.strictEqual(fBook.isLimitDownLocked(), false);
 
-    // After onDailyReset(), futures remains unlimited while spot refreshes +10% limit-up with NO limit-down
+    // After onDailyReset(), both spot and futures remain completely unlimited
     mkt.onDailyReset();
     assert.strictEqual(fBook.limitUp, null);
     assert.strictEqual(fBook.limitDown, null);
-    assert.ok(sBook.limitUp != null, 'Spot must keep +10% upper limit after daily reset');
+    assert.strictEqual(sBook.limitUp, null, 'Spot must keep limitUp === null after daily reset');
     assert.strictEqual(sBook.limitDown, null, 'Spot must keep limitDown === null after daily reset');
     const fHigh2 = fBook.submitOrder({ orderId: 'FH2', ownerId: 'P3', side: 'sell', type: 'LIMIT', tif: 'GTC', price: 25.00, qty: 10, positionAction: 'open' });
     assert.strictEqual(fHigh2.ok, true);
 });
 
-// 26. Empty-book delivery forced liquidation persists in pendingMarketOrders, refuses cancel, and eats arriving quotes until 100% filled with 5% fee
+// 26. Empty-book delivery forced liquidation rests visibly as OPP_FAR LIMIT, refuses cancel, and eats arriving quotes until 100% filled with 5% fee
 test('26. Empty-book delivery default persists until arriving opposing orders fill 100% with 5% total-value fee', () => {
     const game = createFourMarketGame();
     const mkt = new MultiAgentMarket(game);
@@ -1004,14 +1025,14 @@ test('26. Empty-book delivery default persists until arriving opposing orders fi
     assert.strictEqual(ag.liquidationCount, 1);
     assert.strictEqual(ag.defaultCount, 1);
     assert.strictEqual(ag.futPositions.wheat.liquidating, true);
-    assert.strictEqual(mkt.futBooks.wheat.bids.length, 1, 'Delivery liquidation must rest visibly on book.bids as OPP_1 LIMIT');
+    assert.strictEqual(mkt.futBooks.wheat.bids.length, 1, 'Delivery liquidation must rest visibly on book.bids as OPP_FAR LIMIT');
 
     const liqOrd = mkt.futBooks.wheat.bids[0];
-    assert.strictEqual(liqOrd.pegMode, 'OPP_1');
+    assert.strictEqual(liqOrd.pegMode, 'OPP_FAR');
     assert.strictEqual(liqOrd.type, 'LIMIT');
     assert.strictEqual(mkt.futBooks.wheat.cancelOrder(liqOrd.orderId, 'USER'), null, 'Liquidation order must refuse USER cancellation');
 
-    // Feed two arriving opposing asks totaling 100kg @ ¥10.00 -> wakes up OPP_1, fills 40kg then 60kg until 100% closed
+    // Feed two arriving opposing asks totaling 100kg @ ¥10.00 -> wakes up OPP_FAR, fills 40kg then 60kg until 100% closed
     maker1.cash = 200000;
     maker2.cash = 200000;
     mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.00, qty: 40, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
@@ -1314,23 +1335,25 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
     mkt.futuresState.wheat.markPrice = 8.80;
     mkt.futuresState.wheat.indexPrice = 8.80;
 
-    // Part A: NPC intraday liquidation against partial 40kg bid, leaving 60kg waiting in pendingMarketOrders
+    // Part A: NPC intraday liquidation against multi-level bids (8.80 x 25, 8.40 x 15 = 40kg), leaving 60kg resting visibly at farthest bid (8.40) as OPP_FAR LIMIT
     ag.cash = 1000;
     ag.futPositions.wheat = { side: 'long', qty: 100, lockedQty: 20, entryPrice: 10.00, margin: 150, marginRate: 0.15, maintRate: 0.10, deliveryDay: 10 };
     maker1.cash = 200000;
     maker2.cash = 200000;
-    mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.80, qty: 40, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+    mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.80, qty: 25, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+    mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.40, qty: 15, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
 
     mkt._checkAgentLiquidationsAndBankruptcy();
     assert.ok(ag.futPositions.wheat, 'NPC position must remain open for unfilled 60kg remainder');
     assert.strictEqual(ag.futPositions.wheat.liquidating, true);
     assert.strictEqual(ag.futPositions.wheat.qty, 60);
     assert.strictEqual(ag.futPositions.wheat.lockedQty, 60);
-    assert.strictEqual(fBook.asks.length, 1, 'NPC liquidation remainder must rest visibly on fBook.asks as OPP_1 LIMIT');
+    assert.strictEqual(fBook.asks.length, 1, 'NPC liquidation remainder must rest visibly on fBook.asks as OPP_FAR LIMIT');
 
     const npcLiqOrd = fBook.asks[0];
     assert.strictEqual(npcLiqOrd.type, 'LIMIT');
-    assert.strictEqual(npcLiqOrd.pegMode, 'OPP_1');
+    assert.strictEqual(npcLiqOrd.pegMode, 'OPP_FAR');
+    assert.strictEqual(npcLiqOrd.price, 8.40);
     assert.strictEqual(npcLiqOrd.tif, 'GTC');
     assert.strictEqual(npcLiqOrd.isLiquidation, true);
     assert.strictEqual(npcLiqOrd.remaining, 60);
@@ -1341,23 +1364,25 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
     assert.strictEqual(fBook.cancelByOwner(ag.agentId, null, null, 'QUOTE_REFRESH').length, 0);
     assert.strictEqual(fBook.asks.length, 1);
 
-    // Feed remaining 60kg opposing bid -> wakes up OPP_1, closes position completely
+    // Feed remaining 60kg opposing bid -> wakes up OPP_FAR, closes position completely
     mkt._submitAgentFutOrder(maker2, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.75, qty: 60, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
     assert.strictEqual(ag.futPositions.wheat, undefined, 'NPC position must be deleted after 100% fill');
     assert.strictEqual(fBook.asks.length, 0);
 
-    // Part B: Player executeLiquidationOrder across partial 50kg + arriving 70kg bids
+    // Part B: Player executeLiquidationOrder across partial multi-level 50kg + arriving 70kg bids
     const fillsSeen = [];
     const origCb = game.onPlayerFuturesFill;
     game.onPlayerFuturesFill = (fill, _prodId, ord) => {
         fillsSeen.push({ qty: fill.qty, remaining: ord.remaining, isLiq: ord.isLiquidation });
     };
     try {
-        mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.80, qty: 50, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+        mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.80, qty: 30, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
+        mkt._submitAgentFutOrder(maker1, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 8.50, qty: 20, positionAction: 'open', marginRate: 0.20, isFullBudget: true });
         const pRes = mkt.executeLiquidationOrder('wheat', 'sell', 120, 'PLAYER', { usePlayerCallback: true });
         assert.strictEqual(pRes.filled, 50);
         assert.strictEqual(pRes.remaining, 70);
-        assert.strictEqual(pRes.order.pegMode, 'OPP_1');
+        assert.strictEqual(pRes.order.pegMode, 'OPP_FAR');
+        assert.strictEqual(pRes.order.price, 8.50);
         assert.strictEqual(fBook.asks.length, 1);
         assert.strictEqual(mkt.playerFutOrders.length, 1);
         assert.strictEqual(fBook.cancelOrder(pRes.order.orderId, 'USER'), null);

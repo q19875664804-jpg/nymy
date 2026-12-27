@@ -1784,11 +1784,11 @@ export class AuthoritativeGameCore {
       }
       this.notify(res?.reason || '委托未成交/被拒', 'warn', 'error');
     } else if (type === 'MARKET' && (res?.remaining || 0) > 0 && res?.order?.tif !== 'IOC') {
-      const oppPx = res?.order?.price != null ? `¥${Number(res.order.price).toFixed(2)}` : '对手价1';
+      const oppPx = res?.order?.price != null ? `¥${Number(res.order.price).toFixed(2)}` : '最远对手价';
       this.notify(
         res.filled > 0
-          ? `市价单已成交 ${res.filled}，余 ${res.remaining} 已按对手价1限价（${oppPx}）持续追价直至全部成交`
-          : `市价单 ${res.orderId} 已按对手价1限价（${oppPx}）挂单，随盘口追价直至全部成交`,
+          ? `市价单已成交 ${res.filled}，余 ${res.remaining} 已按市场最远对手价限价（${oppPx}）挂单追价直至全部成交`
+          : `市价单 ${res.orderId} 已按市场最远对手价限价（${oppPx}）挂单，随盘口追价直至全部成交`,
         'info',
         'click'
       );
@@ -2010,11 +2010,11 @@ export class AuthoritativeGameCore {
       }
       this.notify(res?.reason || '期货委托未成交', 'warn', 'error');
     } else if (type === 'MARKET' && (res?.remaining || 0) > 0 && res?.order?.tif !== 'IOC') {
-      const oppPx = res?.order?.price != null ? `¥${Number(res.order.price).toFixed(2)}` : '对手价1';
+      const oppPx = res?.order?.price != null ? `¥${Number(res.order.price).toFixed(2)}` : '最远对手价';
       this.notify(
         res.filled > 0
-          ? `期货市价单已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（${oppPx}）持续追价直至全部成交`
-          : `期货市价单 ${res.orderId} 已按对手价1限价（${oppPx}）挂单，随盘口追价直至全部成交`,
+          ? `期货市价单已成交 ${res.filled}kg，余 ${res.remaining}kg 按市场最远对手价限价（${oppPx}）持续追价直至全部成交`
+          : `期货市价单 ${res.orderId} 已按市场最远对手价限价（${oppPx}）挂单，随盘口追价直至全部成交`,
         'info',
         'click'
       );
@@ -2099,8 +2099,8 @@ export class AuthoritativeGameCore {
         }
       }
       this._syncFuturesOrdersState();
-      this.addNews('全仓强平', `您的全仓账户总权益归零，全部期货持仓已按对手价1挂限价单持续追价直至全部平仓`);
-      this.notify('全仓强平：全部资金已亏完，强平单已按对手价1限价挂单持续追价直至全部平仓', 'error', 'error');
+      this.addNews('全仓强平', `您的全仓账户总权益归零，全部期货持仓已按市场最远对手价挂限价单持续追价直至全部平仓`);
+      this.notify('全仓强平：全部资金已亏完，强平单已按市场最远对手价限价挂单持续追价直至全部平仓', 'error', 'error');
       this.markDirty('cash', 'futures', 'warehouse', 'news');
       return;
     }
@@ -2130,7 +2130,7 @@ export class AuthoritativeGameCore {
         });
         this._syncFuturesOrdersState();
         const statusDesc = (res?.remaining || 0) > 0
-          ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓`
+          ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按市场最远对手价限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓`
           : `已按均价 ¥${(res?.avgPrice || mark).toFixed(2)} 全部清算`;
         this.addNews('爆仓强平', `您的 ${getProductName(pos.productId)} ${pos.side === 'long' ? '多' : '空'}头触发强平：${statusDesc}`);
         this.notify(`期货强平：${getProductName(pos.productId)} ${statusDesc}`, 'error', 'error');
@@ -2188,7 +2188,7 @@ export class AuthoritativeGameCore {
     });
     this._syncFuturesOrdersState();
     const statusDesc = (res?.remaining || 0) > 0
-      ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按对手价1限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓（扣 5% 强平费）`
+      ? `已成交 ${res.filled}kg，余 ${res.remaining}kg 按市场最远对手价限价（¥${Number(res?.order?.price || mark).toFixed(2)}）持续追价直至全部平仓（扣 5% 强平费）`
       : `强平 ${qtyToClose}kg @ ¥${(res?.avgPrice || mark).toFixed(2)}（扣 5% 强平费）`;
     this.addNews(isPartial ? '交割前强制减仓' : '交割违约强平', `${getProductName(pos.productId)} ${reasonPrefix}：${statusDesc}`);
     this.notify(`${reasonPrefix}：${getProductName(pos.productId)} ${statusDesc}`, 'error', 'error');

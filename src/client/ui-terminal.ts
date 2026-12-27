@@ -801,7 +801,7 @@ export class TerminalUI {
             <button class="btn up" style="flex:1" id="btn-spot-buy" ${isClosed ? 'disabled' : ''}>买入 ${getProductName(this.spotProductId)}</button>
             <button class="btn down" style="flex:1" id="btn-spot-sell" ${isClosed ? 'disabled' : ''}>卖出</button>
           </div>
-          <div class="muted" style="font-size:10px">Maker 0.05% · Taker 0.10% + 区域运费 · 现货仅设 +10% 涨停（已取消跌停）· 市价单与强平单均以对手价1挂限价单持续追价直至全部成交 · 最高 500 档</div>
+          <div class="muted" style="font-size:10px">Maker 0.05% · Taker 0.10% + 区域运费 · 现货已取消涨跌幅限制 · 市价单与强平单均以市场最远对手单价挂限价单持续追价直至全部成交 · 最高 500 档</div>
         </div>
       </div>
     `;
@@ -862,11 +862,11 @@ export class TerminalUI {
           ? '<span class="side-pill buy">买入</span>'
           : '<span class="side-pill sell">卖出</span>';
         const pxNum = Number(o.price ?? 0);
-        const isOpp1 = o.pegMode === 'OPP_1' || o.originalType === 'MARKET' || o.type === 'MARKET';
-        const pxHtml = isOpp1
+        const isOppFar = o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1' || o.originalType === 'MARKET' || o.type === 'MARKET';
+        const pxHtml = isOppFar
           ? (o.isLiquidation
-            ? `<b class="red">强平·对手价1限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`
-            : `<b class="gold">对手价1限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`)
+            ? `<b class="red">强平·最远对手价限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`
+            : `<b class="gold">最远对手价限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`)
           : `限价 ¥${pxNum.toFixed(2)}`;
         const amtRem = pxNum * Number(o.remaining || 0);
         const amtTot = pxNum * Number(o.quantity || 0);
@@ -1099,7 +1099,7 @@ export class TerminalUI {
           </div>
         </div>
         <canvas id="fut-kline-canvas" class="kline-canvas"></canvas>
-        <div class="muted" style="font-size:10px;margin-top:5px">滚轮/双指缩放，拖拽查看历史 · 固定 30 天统一实物交割 · 交割前 3 天检测资金/现货不足强制减仓 · 交割日超额强平费 <b class="red">5.00%</b> · 市价单与强平单以对手价1限价单持续追价</div>
+        <div class="muted" style="font-size:10px;margin-top:5px">滚轮/双指缩放，拖拽查看历史 · 固定 30 天统一实物交割 · 交割前 3 天检测资金/现货不足强制减仓 · 交割日超额强平费 <b class="red">5.00%</b> · 市价单与强平单以市场最远对手单价挂限价单持续追价直至全部成交</div>
       </div>
     `;
 
@@ -1232,11 +1232,11 @@ export class TerminalUI {
       if (!rows.length) return '<div class="muted">暂无挂单</div>';
       return `<div class="table-wrap"><table><tr><th>单号</th><th>品种</th><th>买卖方向</th><th>委托价与方式</th><th>数量</th><th>金额与保证金</th><th>操作</th></tr>${rows.map((o: any) => {
         const pxNum = Number(o.price ?? 0);
-        const isOpp1 = o.pegMode === 'OPP_1' || o.originalType === 'MARKET' || o.type === 'MARKET';
-        const pxHtml = isOpp1
+        const isOppFar = o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1' || o.originalType === 'MARKET' || o.type === 'MARKET';
+        const pxHtml = isOppFar
           ? (o.isLiquidation
-            ? `<b class="red">强平·对手价1限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`
-            : `<b class="gold">市价·对手价1限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`)
+            ? `<b class="red">强平·最远对手价限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`
+            : `<b class="gold">市价·最远对手价限价</b> ${pxNum > 0 ? `¥${pxNum.toFixed(2)}` : ''}`)
           : `限价 ¥${pxNum.toFixed(2)}`;
         const amtRem = pxNum * Number(o.remaining || 0);
         const amtHtml = pxNum > 0

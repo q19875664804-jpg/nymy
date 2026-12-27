@@ -29,7 +29,7 @@
         }
     };
 
-    const PRICE_LIMIT_BAND = 0.10; // 现货每日仅保留 +10% 涨停（已取消跌停限制）；期货取消单日涨跌幅限制
+    const PRICE_LIMIT_BAND = 0.10; // 仅保留供显式传参的独立限价测试使用；现货与期货均已取消单日涨跌幅限制
     const MAX_BOOK_LEVELS = 500;   // 现货与期货均支持最高 500 档真实挂单深度
     const FUTURES_DELIVERY_CYCLE_DAYS = 30; // 全服统一固定 30 天实物交割周期
     const INITIAL_AGENT_CAPITAL = 500;      // 全服模拟玩家/做市商统一初始资金 ¥500
@@ -149,14 +149,14 @@
                 this.upperBandPct = options.bandPct;
                 this.lowerBandPct = options.noLowerLimit ? null : options.bandPct;
             } else {
-                this.upperBandPct = this.isFutures ? null : PRICE_LIMIT_BAND;
+                this.upperBandPct = null;
                 this.lowerBandPct = null;
             }
             this.bandPct = this.upperBandPct;
 
             this.bids = []; // 买盘：priceTicks 降序，seq 升序
             this.asks = []; // 卖盘：priceTicks 升序，seq 升序
-            this.pendingMarketOrders = []; // 兼容旧版队列（现市价单/强平单均以 OPP_1 限价单直接挂在盘口）
+            this.pendingMarketOrders = []; // 兼容旧版队列（现市价单/强平单均以 OPP_FAR 最远对手价限价单直接挂在盘口）
             this._inRepeg = false;
             this.stopOrders = []; // 活跃条件止盈止损单
             this.trades = []; // 最近成交记录
@@ -415,10 +415,14 @@
             this.pendingMarketOrders.splice(idx, 0, order);
         }
 
-        _resolveOpp1Ticks(side, ownerId = null) {
+        _isPeggedOrder(o) {
+            return !!(o && (o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1') && o.remaining > 0);
+        }
+
+        _resolveFarthestOppTicks(side, ownerId = null) {
             const oppArr = side === 'buy' ? this.asks : this.bids;
             let ref = null;
-            for (let i = 0; i < oppArr.length; i++) {
+            for (let i = oppArr.length - 1; i >= 0; i--) {
                 const o = oppArr[i];
                 if (!o || o.remaining <= 0) continue;
                 if (ownerId && o.ownerId === ownerId) continue;
@@ -436,15 +440,19 @@
             return Math.max(1, t);
         }
 
+        _resolveOpp1Ticks(side, ownerId = null) {
+            return this._resolveFarthestOppTicks(side, ownerId);
+        }
+
         hasOpp1Orders(side = null) {
             if (side !== 'sell') {
                 for (let i = 0; i < this.bids.length; i++) {
-                    if (this.bids[i].pegMode === 'OPP_1' && this.bids[i].remaining > 0) return true;
+                    if (this._isPeggedOrder(this.bids[i])) return true;
                 }
             }
             if (side !== 'buy') {
                 for (let i = 0; i < this.asks.length; i++) {
-                    if (this.asks[i].pegMode === 'OPP_1' && this.asks[i].remaining > 0) return true;
+                    if (this._isPeggedOrder(this.asks[i])) return true;
                 }
             }
             return false;
@@ -617,6 +625,10 @@
             }
         }
 
+        repegOppOrders(onlySide = null) {
+            return this.repegOpp1Orders(onlySide);
+        }
+
         repegOpp1Orders(onlySide = null) {
             if (this._inRepeg) return [];
             this._inRepeg = true;
@@ -626,13 +638,13 @@
                 if (onlySide !== 'sell') {
                     for (let i = 0; i < this.bids.length; i++) {
                         const o = this.bids[i];
-                        if (o && o.pegMode === 'OPP_1' && o.remaining > 0) candidates.push(o);
+                        if (this._isPeggedOrder(o)) candidates.push(o);
                     }
                 }
                 if (onlySide !== 'buy') {
                     for (let i = 0; i < this.asks.length; i++) {
                         const o = this.asks[i];
-                        if (o && o.pegMode === 'OPP_1' && o.remaining > 0) candidates.push(o);
+                        if (this._isPeggedOrder(o)) candidates.push(o);
                     }
                 }
                 if (!candidates.length) return allFills;
@@ -651,18 +663,18 @@
                     const mySide = ord.side === 'buy' ? this.bids : this.asks;
                     const oppSide = ord.side === 'buy' ? this.asks : this.bids;
 
-                    // 找对手价1（忽略零余量及同账户挂单）
-                    let oppTop = null;
-                    for (let j = 0; j < oppSide.length; j++) {
+                    // 找市场距离最远的对手挂单（忽略零余量及同账户挂单）
+                    let oppFar = null;
+                    for (let j = oppSide.length - 1; j >= 0; j--) {
                         const x = oppSide[j];
                         if (!x || x.remaining <= 0) continue;
                         if (ord.ownerId && x.ownerId === ord.ownerId) continue;
-                        oppTop = x;
+                        oppFar = x;
                         break;
                     }
-                    if (!oppTop) continue;
+                    if (!oppFar) continue;
 
-                    let targetTicks = oppTop.priceTicks;
+                    let targetTicks = oppFar.priceTicks;
                     if (this.limitDownTicks != null && targetTicks < this.limitDownTicks) targetTicks = this.limitDownTicks;
                     if (this.limitUpTicks != null && targetTicks > this.limitUpTicks) targetTicks = this.limitUpTicks;
                     targetTicks = Math.max(1, targetTicks);
@@ -677,7 +689,7 @@
                         ord.seq = this.seq++;
                     }
 
-                    // 仅按对手价1撮合，不一次性扫穿更深档位
+                    // 持续吃掉所有价格穿过 targetTicks 的对手挂单直至成交完毕或盘口吃尽
                     while (ord.remaining > 0 && oppSide.length > 0) {
                         const top = oppSide[0];
                         if (!top || top.remaining <= 0) {
@@ -961,7 +973,7 @@
                 side,
                 type: effType,
                 originalType: type === 'MARKET' ? 'MARKET' : (rawOrder.originalType || type),
-                pegMode: isOpp1Peg ? 'OPP_1' : (rawOrder.pegMode || null),
+                pegMode: isOpp1Peg ? 'OPP_FAR' : (rawOrder.pegMode || null),
                 tif: effTif,
                 price: effType === 'MARKET' ? null : price,
                 priceTicks: effType === 'MARKET' ? null : priceTicks,
@@ -1045,7 +1057,7 @@
                     this.onOrderRested(order);
                 }
                 // 当原本为空的一侧迎来新普通限价单时，立即唤醒对侧 OPP_1 追价挂单
-                if (!isOpp1Peg && !this._inRepeg && sideWasEmpty) {
+                if (!isOpp1Peg && !this._inRepeg) {
                     const oppSideName = side === 'buy' ? 'sell' : 'buy';
                     if (this.hasOpp1Orders(oppSideName)) {
                         const wakeFills = this.repegOpp1Orders(oppSideName);
@@ -1074,10 +1086,10 @@
                 stpCanceled,
                 reason:
                     order.status === 'FILLED' ? '全部成交' :
-                    order.status === 'OPEN' && isOpp1Peg ? `已按对手价1限价 ${oppPxText} 挂单排队，随盘口自动追价直至全部成交` :
+                    order.status === 'OPEN' && isOpp1Peg ? `已按市场最远对手价限价 ${oppPxText} 挂单排队，随盘口自动追价直至全部成交` :
                     order.status === 'OPEN' ? '已挂入盘口等待撮合' :
                     order.status === 'PARTIALLY_FILLED' && effTif === 'IOC' ? `部分成交 ${order.filledQty}，其余 ${order.remaining} 已按 IOC 撤单` :
-                    order.status === 'PARTIALLY_FILLED' && isOpp1Peg ? `部分成交 ${order.filledQty}，余 ${order.remaining} 按对手价1限价 ${oppPxText} 挂单追价` :
+                    order.status === 'PARTIALLY_FILLED' && isOpp1Peg ? `部分成交 ${order.filledQty}，余 ${order.remaining} 按市场最远对手价限价 ${oppPxText} 挂单追价` :
                     order.status === 'PARTIALLY_FILLED' ? `部分成交 ${order.filledQty}，余 ${order.remaining} 继续排队` :
                     '当前盘口无对手单，已撤回'
             };
@@ -1737,7 +1749,7 @@
                     const book = new CLOBOrderBook(key, {
                         isFutures: false,
                         prevClose,
-                        upperBandPct: PRICE_LIMIT_BAND,
+                        upperBandPct: null,
                         lowerBandPct: null,
                         onTrade: (t) => this._onSpotTrade(t),
                         onOrderCanceled: (o, reason, qty) => this._onSpotOrderCanceled(o, reason, qty),
@@ -2656,7 +2668,7 @@
                             ? Math.min(avail, Math.max(4, Math.floor(avail * 0.25)))
                             : isDeep
                                 ? Math.min(avail, 1 + Math.floor(Math.random() * 2))
-                                : Math.min(avail, Math.max(4, Math.floor(avail * 0.12) + Math.floor(lvl * 0.6)));
+                                : Math.min(avail, Math.max(4, Math.min(20, Math.floor(avail * 0.06) + Math.floor(lvl * 0.25))));
                         const hasWaitBuy = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0) || book.hasOpp1Orders('buy');
                         const res = this._submitAgentSpotOrder(ag, marketId, prodId, { side: 'sell', type: 'LIMIT', tif: hasWaitBuy ? 'GTC' : 'POST_ONLY', price: ap, qty: sellQty });
                         if (res && res.ok) {
@@ -2724,7 +2736,7 @@
 
             let bCursor = Math.floor(Math.random() * safeBids.length);
             const waitSellPm = book.pendingMarketOrders.some(o => o.side === 'sell' && o.remaining > 0);
-            const waitSellOpp1 = book.asks.find(o => o.pegMode === 'OPP_1' && o.remaining > 0);
+            const waitSellOpp1 = book.asks.find(o => (o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1') && o.remaining > 0);
             if (waitSellPm || waitSellOpp1) {
                 let absorbBidTicks = waitSellOpp1
                     ? waitSellOpp1.priceTicks
@@ -2776,7 +2788,7 @@
 
             let aCursor = Math.floor(Math.random() * safeAsks.length);
             const waitBuyPm = book.pendingMarketOrders.some(o => o.side === 'buy' && o.remaining > 0);
-            const waitBuyOpp1 = book.bids.find(o => o.pegMode === 'OPP_1' && o.remaining > 0);
+            const waitBuyOpp1 = book.bids.find(o => (o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1') && o.remaining > 0);
             if (waitBuyPm || waitBuyOpp1) {
                 let absorbAskTicks = waitBuyOpp1
                     ? waitBuyOpp1.priceTicks
@@ -2879,7 +2891,7 @@
                 if (bgFut !== activeFutProd) this._runArbitrageur(bgFut, bgFut);
             }
 
-            // 4. 持续推进排队中的市价/强平单（对手价1限价单自动追价直至全部成交），更新风险指标
+            // 4. 持续推进排队中的市价/强平单（市场最远对手价限价单自动追价直至全部成交），更新风险指标
             Object.values(this.spotBooks).forEach(sb => {
                 if ((sb.pendingMarketOrders && sb.pendingMarketOrders.length > 0) || sb.hasOpp1Orders()) {
                     sb.sweepPendingMarketOrders();
@@ -2890,9 +2902,9 @@
                 const hasOpp1 = fb.hasOpp1Orders();
                 if (hasPending || hasOpp1) {
                     const hasLiqBuy = (fb.pendingMarketOrders || []).some(o => o.isLiquidation && o.side === 'buy' && o.remaining > 0)
-                        || fb.bids.some(o => o.pegMode === 'OPP_1' && o.isLiquidation && o.remaining > 0);
+                        || fb.bids.some(o => (o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1') && o.isLiquidation && o.remaining > 0);
                     const hasLiqSell = (fb.pendingMarketOrders || []).some(o => o.isLiquidation && o.side === 'sell' && o.remaining > 0)
-                        || fb.asks.some(o => o.pegMode === 'OPP_1' && o.isLiquidation && o.remaining > 0);
+                        || fb.asks.some(o => (o.pegMode === 'OPP_FAR' || o.pegMode === 'OPP_1') && o.isLiquidation && o.remaining > 0);
                     if ((hasLiqBuy && fb.asks.length === 0) || (hasLiqSell && fb.bids.length === 0)) {
                         this._seedRealFutLiquidity(pid, true, Math.max(20, this.activeFutLevels || 50));
                     }
@@ -4024,7 +4036,7 @@
                     ag.lastAction = `⚠️ 临期强减 ${prodId} ${qtyToClose}kg (余${Math.max(0, pos.qty - filledQty)}kg)`;
                     if ((pos.lockedQty || 0) >= pos.qty && pos.qty > 0) pos.liquidating = true;
                     return remQty > 0
-                        ? `${reasonLabel}：已强减 ${filledQty}kg，余 ${remQty}kg 按对手价1限价持续追价`
+                        ? `${reasonLabel}：已强减 ${filledQty}kg，余 ${remQty}kg 按市场最远对手价限价持续追价`
                         : `${reasonLabel}：强制减仓 ${qtyToClose}kg @ ¥${filledAvgPx.toFixed(2)}（5%强平费 ¥${estFee}）`;
                 }
 
@@ -4034,7 +4046,7 @@
                 this.totalAgentDefaults += 1;
                 if (remQty > 0) {
                     ag.lastAction = `⚠️ 交割强平追价 ${prodId} 余${remQty}/${qtyToClose}kg`;
-                    return `${reasonLabel}：已成交 ${filledQty}kg，余 ${remQty}kg 按对手价1挂限价单持续追价直至全部平仓（5%强平费）`;
+                    return `${reasonLabel}：已成交 ${filledQty}kg，余 ${remQty}kg 按市场最远对手价挂限价单持续追价直至全部平仓（5%强平费）`;
                 }
                 ag.lastAction = `⚠️ 交割强平 ${prodId} ${qtyToClose}kg (费¥${estFee})`;
                 return `${reasonLabel}：强制平仓 ${qtyToClose}kg @ ¥${filledAvgPx.toFixed(2)}（扣总价值5%强平费 ¥${estFee}）`;
@@ -4852,10 +4864,10 @@
             if (today % 10 === 0) this._extractWhaleProfits();
             this._spawnEvolutionarySpeculators();
 
-            // 3. 更新全部现货订单簿新一日 +10% 涨停（无跌停）；期货保持无单日涨跌幅限制（仅更新昨结价与阶梯提保刹车，不引用 markPrice）
+            // 3. 现货与期货均取消单日涨跌幅限制（每日仅刷新昨收盘/昨结价与阶梯提保刹车，不引用 markPrice）
             Object.values(this.spotBooks).forEach(book => {
                 const close = book.lastTradePrice || book.prevClose || 15;
-                book.setPriceLimits(close, PRICE_LIMIT_BAND, null);
+                book.setPriceLimits(close, null, null);
                 book.dayVolume = 0;
                 book.dayTurnover = 0;
                 book.dayHigh = close;

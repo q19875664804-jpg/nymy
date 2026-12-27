@@ -79,16 +79,16 @@ test('3. Delta-sync sends ONLY sparse changed plot & saves >95% bandwidth (0 byt
   assert.ok(delta.telemetry.savedEstPct >= 95, `Expected >=95% saved, got ${delta.telemetry.savedEstPct}%`);
 });
 
-test('4. Interest-filtered terminal subscription & book_snapshot support up to 500 levels (spot no limit-down)', () => {
+test('4. Interest-filtered terminal subscription & book_snapshot support up to 500 levels (spot unlimited)', () => {
   const core = new AuthoritativeGameCore();
   const termSub = { ...defaultSub, terminalOpen: true, activeTab: 'tab-market', spotMarketId: 'local', spotProductId: 'wheat', spotLevels: 500 };
   const d = core.harvestDelta(termSub, Date.now(), true);
   assert.ok(d?.subscribed?.spotBook);
   assert.strictEqual(d.subscribed.spotBook.maxLevels, 500);
   assert.strictEqual(d.subscribed.spotBook.limitDown, null, 'Spot must have no limit-down');
-  assert.ok(d.subscribed.spotBook.limitUp != null, 'Spot must retain +10% limit-up');
+  assert.strictEqual(d.subscribed.spotBook.limitUp, null, 'Spot must have no limit-up');
   assert.ok(d.subscribed.spotBook.bids.length >= 200, `Expected >=200 spot bids, got ${d.subscribed.spotBook.bids.length}`);
-  assert.ok(d.subscribed.spotBook.asks.length >= 20);
+  assert.ok(d.subscribed.spotBook.asks.length >= 200, `Expected >=200 spot asks, got ${d.subscribed.spotBook.asks.length}`);
 
   const futSub = { ...defaultSub, terminalOpen: true, activeTab: 'tab-futures', futProductId: 'wheat', futLevels: 500 };
   const df = core.harvestDelta(futSub, Date.now(), true);
@@ -304,9 +304,9 @@ test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arri
   assert.strictEqual(core.state.spotLimitOrders.length, 1);
   assert.strictEqual(core.state.spotLimitOrders[0].type, 'LIMIT');
   assert.strictEqual(core.state.spotLimitOrders[0].originalType, 'MARKET');
-  assert.strictEqual(core.state.spotLimitOrders[0].pegMode, 'OPP_1');
+  assert.strictEqual(core.state.spotLimitOrders[0].pegMode, 'OPP_FAR');
   assert.strictEqual(sBook.bids.length, 1);
-  assert.strictEqual(sBook.bids[0].pegMode, 'OPP_1');
+  assert.strictEqual(sBook.bids[0].pegMode, 'OPP_FAR');
   assert.strictEqual(core.state.spotLimitOrders[0].remaining, 6);
 
   // New ask of 10kg arrives -> eats remaining 6kg automatically and removes from openOrders
@@ -341,9 +341,9 @@ test('12. Persistent Spot/Futures MARKET orders and forced liquidations eat arri
   const liqOrderId = core.state.futures.openOrders[0].orderId;
   assert.strictEqual(core.cancelFuturesOrder(liqOrderId).ok, false, 'Liquidation order must NOT be manually cancelable');
   assert.strictEqual(core.cancelAllFuturesOrders().count, 0, 'cancelAllFuturesOrders must skip liquidation orders');
-  assert.strictEqual(fBook.pendingMarketOrders.length, 0, 'OPP_1 liquidation must rest visibly on book rather than pendingMarketOrders');
-  assert.strictEqual(fBook.asks.length, 1, 'Liquidation OPP_1 ask must rest visibly on fBook.asks');
-  assert.strictEqual(fBook.asks[0].pegMode, 'OPP_1');
+  assert.strictEqual(fBook.pendingMarketOrders.length, 0, 'OPP_FAR liquidation must rest visibly on book rather than pendingMarketOrders');
+  assert.strictEqual(fBook.asks.length, 1, 'Liquidation OPP_FAR ask must rest visibly on fBook.asks');
+  assert.strictEqual(fBook.asks[0].pegMode, 'OPP_FAR');
   assert.strictEqual(fBook.asks[0].type, 'LIMIT');
   assert.strictEqual(fBook.asks[0].isLiquidation, true);
 
