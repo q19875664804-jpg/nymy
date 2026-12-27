@@ -50,6 +50,30 @@
         return Math.max(lo, Math.min(hi, v));
     }
 
+    function createSeededPrng(seed) {
+        let state = (Number(seed) >>> 0) || 0x9e3779b9;
+        let hasSpare = false;
+        let spare = 0;
+        const next = () => {
+            state = (state + 0x6d2b79f5) >>> 0;
+            let t = Math.imul(state ^ (state >>> 15), 1 | state);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        const nextGaussian = (mean = 0, std = 1) => {
+            if (std <= 0) return mean;
+            if (hasSpare) { hasSpare = false; return mean + std * spare; }
+            let u = 0, v = 0;
+            while (u <= 1e-12) u = next();
+            while (v <= 1e-12) v = next();
+            const mag = Math.sqrt(-2.0 * Math.log(u));
+            spare = mag * Math.sin(2.0 * Math.PI * v);
+            hasSpare = true;
+            return mean + std * (mag * Math.cos(2.0 * Math.PI * v));
+        };
+        return { next, nextGaussian };
+    }
+
     function formatClock(ts) {
         const d = new Date(ts || Date.now());
         const pad = x => (x < 10 ? '0' + x : String(x));
@@ -957,7 +981,33 @@
             this.isMarketMaker = false; // 严禁无限资金做市商
             this.riskAppetite = opts.riskAppetite || (type === 'retail' ? 0.55 : type === 'fund' ? 0.36 : type === 'merchant' ? 0.25 : 0.16);
             this.leverageRange = opts.leverageRange || (type === 'retail' ? [0.04, 0.10] : type === 'fund' ? [0.08, 0.18] : [0.12, 0.25]);
+            this.specSubtype = opts.specSubtype || (type === 'arbitrageur' ? 'fundamental' : 'trend');
+            this.newsDelayTicks = opts.newsDelayTicks || 800;
+            this.estimationNoiseStd = opts.estimationNoiseStd || 0.04;
+            this.sentiment = 0;
+            this.perceivedYield = 1.0;
+            this.lastSeenNewsId = 0;
+            this.loanBalance = 0;
+            this.roiHistory = [];
+            this.lastEquity = this.initialCapital;
+            this.specParams = opts.specParams || { fomoThreshold: 0.025, herdSusceptibility: 0.25, riskScale: 1.0 };
             this.lastAction = '初始化入场';
+        }
+
+        computeSharpe() {
+            const arr = this.roiHistory;
+            if (!arr || arr.length < 4) return 0;
+            let sum = 0;
+            for (let i = 0; i < arr.length; i++) sum += arr[i];
+            const mean = sum / arr.length;
+            let v = 0;
+            for (let i = 0; i < arr.length; i++) {
+                const d = arr[i] - mean;
+                v += d * d;
+            }
+            const std = Math.sqrt(v / arr.length);
+            if (std < 1e-6) return mean > 0 ? 1.0 : 0;
+            return clamp((mean / std) * Math.sqrt(120), -10, 10);
         }
 
         availInventory(prodId) {
@@ -1067,6 +1117,8 @@
         getParticipantName(ownerId) {
             if (ownerId === 'PLAYER') return '玩家(我)';
             if (ownerId === 'LIQUIDATION_ENGINE') return '强平清算引擎';
+            if (ownerId === 'STATE_RESERVE') return '国储局';
+            if (ownerId === 'EXTERNAL_TRADE') return '进出口平价';
             const a = this.agentMap.get(ownerId);
             return a ? a.name : String(ownerId || '匿名账户');
         }
@@ -1089,6 +1141,45 @@
             this.totalAgentDefaults = 0;
             this._entrantSeq = 1;
             this.orderSeq = 1;
+
+            const seed = Number(this.game?.state?.meta?.worldSeed || 42);
+            this._macroPrng = createSeededPrng(seed);
+            const allFutIdsForInit = this.game.getAllFuturesProductIds();
+            const intlRefPrices = {};
+            const stateReserveStock = {};
+            allFutIdsForInit.forEach(pid => {
+                const base = this._getProdBaseCost(pid);
+                intlRefPrices[pid] = round2(base * 1.18);
+                stateReserveStock[pid] = 1200;
+            });
+            this.macroEnv = {
+                rainfallIndex: 0.52,
+                droughtIndex: 0.10,
+                pestIndex: 0.05,
+                trueYieldMultiplier: 1.0,
+                macroNews: [],
+                newsSeq: 0,
+                intlRefPrices,
+                stateReserveStock,
+                totalImports: 0,
+                totalExports: 0,
+                dailyConsumption: 80,
+                stockToUseDays: 60
+            };
+            this.macroMonetary = {
+                treasuryCash: 20000000,
+                reserveCash: 2000000,
+                totalFeesCollected: 0,
+                totalStorageFees: 0,
+                totalInterestCollected: 0,
+                totalTaxesCollected: 0,
+                whaleExtractions: 0,
+                totalWhaleExtractedCash: 0,
+                marginBrakeTriggers: 0,
+                stateReserveBuys: 0,
+                stateReserveSells: 0,
+                specSpawns: 0
+            };
 
             const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
             const allSpotProducts = this.game.getAllMarketProductIds();
@@ -1155,11 +1246,18 @@
                     basisEMA: +(clampedInit - anchor).toFixed(4),
                     basis: anchor > 0 ? (clampedInit - anchor) / anchor : 0,
                     oi: 0, // 严格从 0 开始，随真实双开/双平/交割核算
-                    volume: existingQuote?.volume || 0
+                    volume: existingQuote?.volume || 0,
+                    marginStepIndex: 0,
+                    dynamicMarginRate: 0.10,
+                    consecutiveBigUpDays: 0,
+                    consecutiveBigDownDays: 0,
+                    calmDays: 0
                 };
             });
 
             // 3. 创建 160 位具名真实账户参与者（每区域 40 位 × 4 区域）
+            let specCounter = 0;
+            const specPoolOrder = ['fundamental', 'trend', 'trend', 'mean_reversion', 'noise'];
             markets.forEach((m, mIdx) => {
                 const roster = buildRegionalRoster(m.id);
                 roster.forEach((def, idx) => {
@@ -1172,13 +1270,23 @@
                             specCrops.push(cropIds[(start + c) % cropIds.length]);
                         }
                     }
+                    const isSpec = def.type === 'fund' || def.type === 'retail';
+                    const sub = isSpec ? specPoolOrder[(specCounter++) % specPoolOrder.length] : (def.type === 'arbitrageur' ? 'fundamental' : 'trend');
                     const agent = new MarketParticipant(id, def.type, def.name, def.cap, m.id, {
                         farmPlots: def.plots,
                         specialtyCrops: specCrops,
                         style: def.style,
                         riskAppetite: def.risk,
                         leverageRange: def.lev,
-                        reactionMs: def.reaction
+                        reactionMs: def.reaction,
+                        specSubtype: sub,
+                        newsDelayTicks: Math.round(400 + this._macroPrng.next() * 3200),
+                        estimationNoiseStd: 0.02 + this._macroPrng.next() * 0.07,
+                        specParams: {
+                            fomoThreshold: 0.02 + this._macroPrng.next() * 0.03,
+                            herdSusceptibility: 0.15 + this._macroPrng.next() * 0.45,
+                            riskScale: 0.8 + this._macroPrng.next() * 0.4
+                        }
                     });
                     // 真实初始实物库存分布（覆盖全部 57 种商品，确保深盘口真实卖盘充足）
                     allSpotProducts.forEach(pid => {
@@ -1711,6 +1819,7 @@
                     if (fpid !== activeFutProd) this._maintainRealFutQuotes(fpid);
                     this._bgFutCursor = (this._bgFutCursor + 1) % allFutProds.length;
                 }
+                this._runTradeParityAndStateReserve(activeSpotProd);
             }
 
             // 2. 活跃品种多智能体并发博弈（每区域 2-3 笔现货，期货 3-4 笔）
@@ -1849,19 +1958,60 @@
             agent.nextDecisionAt = this.simTimeMs + agent.reactionMs * (Math.abs(basisPct) > 0.035 ? 0.3 : (0.5 + Math.random() * 0.85));
 
             const trend = ((this.emaShort[fkey] || cur) - (this.emaLong[fkey] || cur)) / Math.max(0.01, this.emaLong[fkey] || cur);
-            let trendAdj = clamp(trend * 10, -0.22, 0.22);
-            if (basisPct > 0.02 && trendAdj > 0) trendAdj = basisPct > 0.04 ? 0 : trendAdj * 0.35;
-            if (basisPct < -0.02 && trendAdj < 0) trendAdj = basisPct < -0.04 ? 0 : trendAdj * 0.35;
+            // 更新延迟/带噪气候新闻感知与情绪指标 (FOMO / Panic)
+            if (this.macroEnv?.macroNews?.length && (agent.type === 'fund' || agent.type === 'retail')) {
+                const newsList = this.macroEnv.macroNews;
+                for (let ni = newsList.length - 1; ni >= 0; ni--) {
+                    const n = newsList[ni];
+                    if (n.newsId <= (agent.lastSeenNewsId || 0)) break;
+                    if (this.simTimeMs - n.publishedTick >= (agent.newsDelayTicks || 800)) {
+                        const noise = this._macroPrng ? this._macroPrng.nextGaussian(0, agent.estimationNoiseStd || 0.04) : 0;
+                        agent.perceivedYield = clamp(n.trueYieldEstimate + noise, 0.65, 1.35);
+                        agent.lastSeenNewsId = n.newsId;
+                        break;
+                    }
+                }
+            }
+            agent.sentiment = clamp((agent.sentiment || 0) * 0.90 + clamp(trend * 12, -0.45, 0.45), -1, 1);
 
-            const basisStrength = (agent.style === 'basis_arb' || agent.style === 'value' || agent.type === 'arbitrageur') ? 16 : 9;
-            const buyProb = 0.5 + trendAdj - clamp(basisPct * basisStrength, -0.46, 0.46);
+            let strategyAdj = 0;
+            const sub = agent.specSubtype || 'trend';
+            const fomoTh = agent.specParams?.fomoThreshold || 0.025;
+            const herding = (agent.type === 'fund' || agent.type === 'retail') &&
+                sub !== 'trend' &&
+                Math.abs(trend) > fomoTh &&
+                Math.abs(agent.sentiment) > 0.45 &&
+                Math.random() < (agent.specParams?.herdSusceptibility || 0.25);
+
+            if (herding) {
+                strategyAdj = agent.sentiment > 0 ? 0.20 : -0.20;
+            } else if (sub === 'fundamental') {
+                const stu = this.macroEnv?.stockToUseDays || 60;
+                const yEst = agent.perceivedYield || 1.0;
+                const estFair = spotIdx * Math.pow(1 / Math.max(0.6, yEst), 0.35) * clamp(1.12 - (stu - 60) * 0.001, 0.94, 1.08);
+                strategyAdj = clamp(((estFair - cur) / Math.max(0.1, estFair)) * 6, -0.22, 0.22);
+            } else if (sub === 'mean_reversion') {
+                strategyAdj = -clamp(trend * 11, -0.22, 0.22);
+            } else if (sub === 'noise') {
+                strategyAdj = (Math.random() - 0.5) * 0.24;
+            } else {
+                strategyAdj = clamp(trend * 10, -0.22, 0.22);
+            }
+
+            if (basisPct > 0.02 && strategyAdj > 0) strategyAdj = basisPct > 0.04 ? 0 : strategyAdj * 0.35;
+            if (basisPct < -0.02 && strategyAdj < 0) strategyAdj = basisPct < -0.04 ? 0 : strategyAdj * 0.35;
+
+            const basisStrength = (agent.style === 'basis_arb' || agent.style === 'value' || agent.type === 'arbitrageur' || sub === 'fundamental') ? 16 : 9;
+            const buyProb = 0.5 + strategyAdj - clamp(basisPct * basisStrength, -0.46, 0.46);
             const side = Math.random() < clamp(buyProb, 0.04, 0.96) ? 'buy' : 'sell';
 
             const pos = agent.futPositions[prodId];
             const stretchedProfit = pos && ((pos.side === 'long' && basisPct > 0.025) || (pos.side === 'short' && basisPct < -0.025));
             const closeProb = stretchedProfit ? 0.90 : 0.60;
             const shouldClose = pos && pos.qty >= 50 && ((pos.side === 'long' && side === 'sell' && Math.random() < closeProb) || (pos.side === 'short' && side === 'buy' && Math.random() < closeProb));
-            const marginRate = agent.leverageRange[0] + Math.random() * (agent.leverageRange[1] - agent.leverageRange[0]);
+            const dynFloor = this.futuresState[prodId]?.dynamicMarginRate || 0.10;
+            const rawMargin = agent.leverageRange[0] + Math.random() * (agent.leverageRange[1] - agent.leverageRange[0]);
+            const marginRate = Math.max(dynFloor, rawMargin);
             const qty = shouldClose ? Math.min(pos.qty, 80 + Math.floor(Math.random() * 140)) : (60 + Math.floor(Math.random() * 140));
 
             if (Math.random() < (Math.abs(basisPct) > 0.03 ? 0.62 : 0.44) || forceActive) {
@@ -1901,7 +2051,8 @@
             const fAsk = fBook.bestAsk();
             const fLast = fBook.lastTradePrice || 15;
             const spotIdx = this._multiMarketSpotAnchor(futProdId) || fLast;
-            const basisPct = (fLast - spotIdx) / Math.max(0.01, spotIdx);
+            const fairIdx = this.computeCostOfCarryFairPrice(futProdId, spotIdx, 5);
+            const basisPct = (fLast - fairIdx) / Math.max(0.01, fairIdx);
             const futMakerFee = EXCHANGE_FEES.futures.maker;
             const futTakerFee = EXCHANGE_FEES.futures.taker;
 
@@ -2193,11 +2344,36 @@
             const transportRate = this._getTransportRate(marketId);
             const settleAgent = (ownerId, isMaker, order, isBuyer) => {
                 if (ownerId === 'PLAYER') return;
+                const gross = t.price * t.qty;
+                if (ownerId === 'STATE_RESERVE') {
+                    if (this.macroMonetary && this.macroEnv) {
+                        const cost = Math.round(gross);
+                        if (isBuyer) {
+                            this.macroMonetary.reserveCash = Math.max(0, this.macroMonetary.reserveCash - cost);
+                            this.macroEnv.stateReserveStock[prodId] = (this.macroEnv.stateReserveStock[prodId] || 0) + t.qty;
+                        } else {
+                            this.macroMonetary.reserveCash += cost;
+                            this.macroEnv.stateReserveStock[prodId] = Math.max(0, (this.macroEnv.stateReserveStock[prodId] || 0) - t.qty);
+                        }
+                    }
+                    return;
+                }
+                if (ownerId === 'EXTERNAL_TRADE') {
+                    if (this.macroMonetary) {
+                        const val = Math.round(gross);
+                        if (isBuyer) this.macroMonetary.treasuryCash = Math.max(0, this.macroMonetary.treasuryCash - val);
+                        else this.macroMonetary.treasuryCash += val;
+                    }
+                    return;
+                }
                 const ag = this.agentMap.get(ownerId);
                 if (!ag) return;
                 const feeRate = isMaker ? EXCHANGE_FEES.spot.maker : EXCHANGE_FEES.spot.taker;
-                const gross = t.price * t.qty;
                 const totalFee = Math.round(gross * (feeRate + transportRate));
+                if (totalFee > 0 && this.macroMonetary) {
+                    this.macroMonetary.treasuryCash += totalFee;
+                    this.macroMonetary.totalFeesCollected += totalFee;
+                }
                 ag.tradeCount += 1;
 
                 if (isBuyer) {
@@ -2271,6 +2447,10 @@
                     ? order.feeRateOverride
                     : (order?.isLiquidation ? EXCHANGE_FEES.futures.liquidation : (isMaker ? EXCHANGE_FEES.futures.maker : EXCHANGE_FEES.futures.taker));
                 const fee = Math.round(t.price * t.qty * feeRate);
+                if (fee > 0 && this.macroMonetary) {
+                    this.macroMonetary.treasuryCash += fee;
+                    this.macroMonetary.totalFeesCollected += fee;
+                }
                 ag.tradeCount += 1;
 
                 if (order?.positionAction === 'close') {
@@ -2385,6 +2565,7 @@
                 this.game.onPlayerSpotOrderDone?.(order, reason, canceledQty, order.type === 'STOP_MARKET' || order.type === 'STOP_LIMIT');
                 return;
             }
+            if (order.ownerId === 'STATE_RESERVE' || order.ownerId === 'EXTERNAL_TRADE') return;
             const ag = this.agentMap.get(order.ownerId);
             if (!ag) return;
             if (order.side === 'buy' && order.frozenCash > 0) {
@@ -2754,61 +2935,412 @@
             return arr;
         }
 
-        // ====== 每日日终结算：强制到期实物交割 + 有机农场采收 + 新人补位 + 更新 ±10% 涨跌停 ======
+        // ====== 四层宏观环境 / 闭环货币 / 国储 / 进出口平价 / 阶梯提保 / 进化孵化 ======
+        _getProdBaseCost(prodId) {
+            const cfg = typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG[prodId] : null;
+            if (cfg && cfg.basePrice > 0) return cfg.basePrice;
+            const raw = this.game?.getRawMarketPrice?.(prodId);
+            return raw > 0 ? raw : 15;
+        }
+
+        _getSeasonPhase() {
+            const totalDays = this._getToday();
+            const d = ((totalDays - 1) % 120) + 1; // 4 seasons × 30 days in game
+            if (d <= 20) return 'PLANTING';
+            if (d <= 70) return 'GROWING';
+            if (d <= 95) return 'HARVEST';
+            return 'OFF_SEASON';
+        }
+
+        computeElasticDemandMultiplier(spotPrice, baseCost) {
+            const cost = Math.max(0.1, Number(baseCost) || 15);
+            const r = clamp((Number(spotPrice) || cost) / cost, 0.1, 6.0);
+            const highSig = 1 / (1 + Math.exp(clamp(6.5 * (r - 2.0), -30, 30)));
+            const highFactor = 0.25 + 0.75 * highSig;
+            const lowSig = 1 / (1 + Math.exp(clamp(11.0 * (r - 0.80), -30, 30)));
+            const lowBoost = 1 + 0.48 * lowSig;
+            return clamp(highFactor * lowBoost, 0.25, 1.48);
+        }
+
+        computeCostOfCarryFairPrice(prodId, spotPrice, daysToExpiry = 5) {
+            const s = Math.max(0.05, Number(spotPrice) || 15);
+            const t = Math.max(0, Number(daysToExpiry) || 0);
+            const storagePerDay = s * 0.00035;
+            const spoilCost = s * 0.0005 * t;
+            const carryInterest = s * 0.00010 * t;
+            return round2(s + storagePerDay * t + spoilCost + carryInterest);
+        }
+
+        _collectToTreasury(ag, amount, bucket) {
+            if (!ag || !this.macroMonetary || !Number.isFinite(amount) || amount <= 0) return 0;
+            const paid = Math.min(ag.cash, amount);
+            if (paid <= 0) return 0;
+            ag.cash = Math.max(0, ag.cash - paid);
+            this.macroMonetary.treasuryCash += paid;
+            if (bucket === 'fee') this.macroMonetary.totalFeesCollected += paid;
+            else if (bucket === 'storage') this.macroMonetary.totalStorageFees += paid;
+            else if (bucket === 'interest') this.macroMonetary.totalInterestCollected += paid;
+            else if (bucket === 'tax') this.macroMonetary.totalTaxesCollected += paid;
+            else if (bucket === 'whale') {
+                this.macroMonetary.whaleExtractions += 1;
+                this.macroMonetary.totalWhaleExtractedCash += paid;
+            }
+            return paid;
+        }
+
+        _disburseFromTreasury(ag, amount) {
+            if (!ag || !this.macroMonetary || !Number.isFinite(amount) || amount <= 0) return 0;
+            const paid = Math.min(this.macroMonetary.treasuryCash, amount);
+            if (paid <= 0) return 0;
+            this.macroMonetary.treasuryCash -= paid;
+            ag.cash += paid;
+            return paid;
+        }
+
+        _updateStockToUseDays(prodId = 'wheat') {
+            let totalInv = 0;
+            for (let i = 0; i < this.agents.length; i++) {
+                const a = this.agents[i];
+                if (a.status === 'ACTIVE') totalInv += (a.inventory[prodId] || 0);
+            }
+            const dailyCons = Math.max(20, this.macroEnv?.dailyConsumption || 80);
+            const stu = clamp(totalInv / dailyCons, 1, 999);
+            if (this.macroEnv) this.macroEnv.stockToUseDays = stu;
+            return stu;
+        }
+
+        _updateMacroEnvironmentOnDailyReset() {
+            const env = this.macroEnv;
+            if (!env) return;
+            const rng = this._macroPrng;
+            const phase = this._getSeasonPhase();
+            if (phase === 'PLANTING') {
+                env.rainfallIndex = clamp(0.52 + rng.nextGaussian(0, 0.05), 0.15, 0.90);
+                env.droughtIndex = clamp(0.10 + rng.nextGaussian(0, 0.04), 0, 0.45);
+                env.pestIndex = clamp(0.05 + rng.nextGaussian(0, 0.02), 0, 0.25);
+            } else if (phase === 'GROWING') {
+                env.rainfallIndex = clamp(env.rainfallIndex + 0.04 * (0.50 - env.rainfallIndex) + rng.nextGaussian(0, 0.045), 0.05, 0.98);
+                const dTarget = clamp(0.65 - env.rainfallIndex, 0, 0.95);
+                env.droughtIndex = clamp(env.droughtIndex * 0.85 + dTarget * 0.15 + rng.nextGaussian(0, 0.03), 0, 0.95);
+                env.pestIndex = clamp(env.pestIndex * 0.88 + rng.nextGaussian(0.006, 0.02), 0, 0.85);
+                if (rng.next() < 0.18) {
+                    const roll = rng.next();
+                    let headline = '';
+                    if (roll < 0.38) {
+                        const d = 0.08 + rng.next() * 0.16;
+                        env.droughtIndex = clamp(env.droughtIndex + d, 0, 0.95);
+                        headline = d > 0.16 ? '主产区遭遇阶段性旱情预警' : '主产区降雨偏少，墒情偏干';
+                    } else if (roll < 0.72) {
+                        const b = 0.08 + rng.next() * 0.14;
+                        env.rainfallIndex = clamp(env.rainfallIndex + b, 0.1, 0.95);
+                        env.droughtIndex = clamp(env.droughtIndex - b * 0.65, 0, 0.95);
+                        headline = '主产区迎来充沛降雨，单产预期改善';
+                    } else {
+                        const p = 0.06 + rng.next() * 0.14;
+                        env.pestIndex = clamp(env.pestIndex + p, 0, 0.85);
+                        headline = '局部产区出现病虫害防治通报';
+                    }
+                    env.newsSeq += 1;
+                    env.macroNews.push({
+                        newsId: env.newsSeq,
+                        day: this._getToday(),
+                        publishedTick: this.simTimeMs,
+                        season: phase,
+                        trueYieldEstimate: env.trueYieldMultiplier,
+                        headline
+                    });
+                    if (env.macroNews.length > 40) env.macroNews.shift();
+                    try { this.game.addNews?.(`🌦 气候宏观·${headline}`, `单产预期 ${(env.trueYieldMultiplier * 100).toFixed(1)}%`); } catch (e) {}
+                }
+            }
+            const rainPenalty = Math.abs(env.rainfallIndex - 0.52) * 0.42;
+            env.trueYieldMultiplier = +clamp(1.24 - rainPenalty - env.droughtIndex * 0.34 - env.pestIndex * 0.25, 0.70, 1.25).toFixed(3);
+
+            // 缓慢均值回归随机游走的国际参考价
+            const allProds = this.game.getAllFuturesProductIds();
+            allProds.forEach(pid => {
+                const base = this._getProdBaseCost(pid);
+                const mean = base * 1.18;
+                const cur = env.intlRefPrices[pid] || mean;
+                const next = cur * (1 + 0.03 * ((mean - cur) / mean) + rng.nextGaussian(0, 0.012));
+                env.intlRefPrices[pid] = round2(clamp(next, base * 0.82, base * 1.85));
+            });
+        }
+
+        _runTradeParityAndStateReserve(prodId) {
+            const env = this.macroEnv;
+            const mon = this.macroMonetary;
+            if (!env || !mon) return;
+            const book = this.spotBooks[this._bookKey('port', prodId)] || this.spotBooks[this._bookKey('local', prodId)];
+            if (!book) return;
+            const mId = book.key.split('|')[0];
+            const spotPx = book.lastTradePrice || this._getProdBaseCost(prodId);
+            const baseCost = this._getProdBaseCost(prodId);
+            const intl = env.intlRefPrices[prodId] || baseCost * 1.18;
+            const freight = baseCost * 0.12;
+            const tariff = baseCost * 0.16;
+            const importTrig = intl + freight + tariff;
+            const exportTrig = Math.max(0.5, intl - freight);
+
+            // 1. 进出口平价阀门（闭环资金流经 macroMonetary.treasuryCash）
+            if (spotPx > importTrig && book.bestBid() != null) {
+                const px = Math.max(book.limitDown || 0.05, round2(spotPx * 0.99));
+                const qty = Math.min(28, Math.max(4, Math.round((spotPx - importTrig) / Math.max(1, baseCost) * 120)));
+                const res = book.submitOrder({
+                    ownerId: 'EXTERNAL_TRADE', agentId: 'EXTERNAL_TRADE',
+                    marketId: mId, productId: prodId, side: 'sell', type: 'LIMIT', tif: 'IOC',
+                    price: px, qty, ts: this.simTimeMs, realTs: Date.now()
+                });
+                if (res && res.filled > 0) env.totalImports = (env.totalImports || 0) + res.filled;
+            } else if (spotPx < exportTrig && book.bestAsk() != null && mon.treasuryCash > spotPx * 20) {
+                const px = Math.min(book.limitUp || 999999, round2(spotPx * 1.01));
+                const qty = Math.min(24, Math.max(4, Math.round((exportTrig - spotPx) / Math.max(1, baseCost) * 100)));
+                const res = book.submitOrder({
+                    ownerId: 'EXTERNAL_TRADE', agentId: 'EXTERNAL_TRADE',
+                    marketId: mId, productId: prodId, side: 'buy', type: 'LIMIT', tif: 'IOC',
+                    price: px, qty, ts: this.simTimeMs, realTs: Date.now()
+                });
+                if (res && res.filled > 0) env.totalExports = (env.totalExports || 0) + res.filled;
+            }
+
+            // 2. 国储局极端托底收储 / 高位抛储
+            const floorPx = baseCost * 0.85;
+            const ceilPx = baseCost * 2.50;
+            const stu = this._updateStockToUseDays(prodId);
+            const curStock = env.stateReserveStock[prodId] || 0;
+            if (spotPx < floorPx && mon.reserveCash >= spotPx * 10 && book.bestAsk() != null) {
+                const qty = Math.min(40, Math.floor(mon.reserveCash / Math.max(0.1, spotPx * 1.05)));
+                if (qty >= 4) {
+                    const res = book.submitOrder({
+                        ownerId: 'STATE_RESERVE', agentId: 'STATE_RESERVE',
+                        marketId: mId, productId: prodId, side: 'buy', type: 'LIMIT', tif: 'IOC',
+                        price: Math.min(book.limitUp || 999999, round2(floorPx * 1.04)), qty, ts: this.simTimeMs, realTs: Date.now()
+                    });
+                    if (res && res.filled > 0) {
+                        mon.stateReserveBuys += 1;
+                        try { this.game.addNews?.(`🏛 国储局收储托底`, `${prodId} 跌破保护线，收储 ${res.filled}kg`); } catch (e) {}
+                    }
+                }
+            } else if (spotPx > ceilPx && stu < 22 && curStock >= 5 && book.bestBid() != null) {
+                const qty = Math.min(40, Math.floor(curStock));
+                const res = book.submitOrder({
+                    ownerId: 'STATE_RESERVE', agentId: 'STATE_RESERVE',
+                    marketId: mId, productId: prodId, side: 'sell', type: 'LIMIT', tif: 'IOC',
+                    price: Math.max(book.limitDown || 0.05, round2(ceilPx * 0.96)), qty, ts: this.simTimeMs, realTs: Date.now()
+                });
+                if (res && res.filled > 0) {
+                    mon.stateReserveSells += 1;
+                    try { this.game.addNews?.(`🏛 国储局抛储平抑`, `${prodId} 高位紧缺，抛储陈粮 ${res.filled}kg`); } catch (e) {}
+                }
+            }
+        }
+
+        _updateSteppedMarginBrake(prodId, settle, prevClose) {
+            const st = this.futuresState[prodId];
+            if (!st || !(prevClose > 0)) return;
+            const steps = [0.10, 0.20, 0.30];
+            const ret = (settle - prevClose) / prevClose;
+            if (ret >= 0.07) {
+                st.consecutiveBigUpDays = (st.consecutiveBigUpDays || 0) + 1;
+                st.consecutiveBigDownDays = 0;
+                st.calmDays = 0;
+            } else if (ret <= -0.07) {
+                st.consecutiveBigDownDays = (st.consecutiveBigDownDays || 0) + 1;
+                st.consecutiveBigUpDays = 0;
+                st.calmDays = 0;
+            } else {
+                st.consecutiveBigUpDays = 0;
+                st.consecutiveBigDownDays = 0;
+                st.calmDays = (st.calmDays || 0) + 1;
+            }
+            if ((st.consecutiveBigUpDays >= 2 || st.consecutiveBigDownDays >= 2) && (st.marginStepIndex || 0) < steps.length - 1) {
+                st.marginStepIndex = (st.marginStepIndex || 0) + 1;
+                st.dynamicMarginRate = steps[st.marginStepIndex];
+                st.consecutiveBigUpDays = 0;
+                st.consecutiveBigDownDays = 0;
+                if (this.macroMonetary) this.macroMonetary.marginBrakeTriggers += 1;
+                try { this.game.addNews?.(`⚠️ 阶梯提保刹车`, `${prodId} 连续异动，最低保证金提至 ${Math.round(st.dynamicMarginRate * 100)}%`); } catch (e) {}
+            } else if ((st.marginStepIndex || 0) > 0 && st.calmDays >= 3) {
+                st.marginStepIndex -= 1;
+                st.dynamicMarginRate = steps[st.marginStepIndex];
+                st.calmDays = 0;
+            }
+        }
+
+        _extractWhaleProfits() {
+            const getSpot = (pid, m) => this._getSpotRefPrice(pid, m);
+            const getMark = pid => this._getMarkPrice(pid);
+            let extracted = 0;
+            for (let i = 0; i < this.agents.length; i++) {
+                const ag = this.agents[i];
+                if (ag.status !== 'ACTIVE' || (ag.type !== 'fund' && ag.type !== 'retail')) continue;
+                const eq = ag.computeEquity(getSpot, getMark);
+                if (eq > ag.initialCapital * 2.0) {
+                    const target = (eq - ag.initialCapital) * 0.25;
+                    const paid = this._collectToTreasury(ag, target, 'whale');
+                    if (paid > 0) {
+                        ag.lastAction = `盈利大户强制提现 ¥${Math.round(paid)}`;
+                        extracted += 1;
+                    }
+                }
+            }
+            return extracted;
+        }
+
+        _spawnEvolutionarySpeculators() {
+            const mon = this.macroMonetary;
+            if (!mon) return 0;
+            const bankruptCnt = this.agents.filter(a => a.status === 'BANKRUPT').length;
+            const liveSpecs = this.agents.filter(a => a.status === 'ACTIVE' && (a.type === 'fund' || a.type === 'retail'));
+            if (bankruptCnt === 0 && liveSpecs.length >= 52) return 0;
+            const spawnCount = Math.min(3, Math.max(bankruptCnt > 0 ? 1 : 0, Math.floor(bankruptCnt * 0.35)));
+            if (spawnCount <= 0) return 0;
+
+            const getSpot = (pid, m) => this._getSpotRefPrice(pid, m);
+            const getMark = pid => this._getMarkPrice(pid);
+            const ranked = liveSpecs.map(ag => ({
+                ag,
+                score: (ag.computeSharpe ? ag.computeSharpe() : 0) * 0.6 + ((ag.computeEquity(getSpot, getMark) - ag.initialCapital) / Math.max(1, ag.initialCapital)) * 0.4
+            })).sort((a, b) => b.score - a.score);
+            const elites = ranked.slice(0, Math.max(1, Math.ceil(ranked.length * 0.20))).map(x => x.ag);
+            const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [{ id: 'local' }];
+            const subtypes = ['fundamental', 'trend', 'mean_reversion', 'noise'];
+            const rng = this._macroPrng;
+
+            let spawned = 0;
+            for (let n = 0; n < spawnCount; n++) {
+                const capWant = 45000;
+                if (mon.treasuryCash < capWant * 2) break;
+                const m = markets[Math.floor(rng.next() * markets.length)] || { id: 'local' };
+                const seq = this._entrantSeq++;
+                const isClone = elites.length > 0 && rng.next() < 0.50;
+                const parent = isClone ? elites[Math.floor(rng.next() * elites.length)] : null;
+                const sub = parent ? parent.specSubtype : subtypes[Math.floor(rng.next() * subtypes.length)];
+                const cap = Math.min(capWant, mon.treasuryCash * 0.1);
+                mon.treasuryCash -= cap;
+                const ag = new MarketParticipant(
+                    `evo_spec_${seq}`,
+                    rng.next() < 0.4 ? 'fund' : 'retail',
+                    isClone ? `进化交易者#${seq}` : `新锐投机者#${seq}`,
+                    cap,
+                    m.id,
+                    {
+                        style: sub,
+                        specSubtype: sub,
+                        newsDelayTicks: parent ? Math.max(200, Math.round(parent.newsDelayTicks + rng.nextGaussian(0, 600))) : Math.round(400 + rng.next() * 3500),
+                        estimationNoiseStd: parent ? clamp(parent.estimationNoiseStd + rng.nextGaussian(0, 0.015), 0.01, 0.14) : (0.02 + rng.next() * 0.07),
+                        specParams: parent && parent.specParams
+                            ? {
+                                fomoThreshold: clamp(parent.specParams.fomoThreshold + rng.nextGaussian(0, 0.005), 0.015, 0.06),
+                                herdSusceptibility: clamp(parent.specParams.herdSusceptibility + rng.nextGaussian(0, 0.06), 0.05, 0.70),
+                                riskScale: clamp(parent.specParams.riskScale + rng.nextGaussian(0, 0.06), 0.5, 1.5)
+                            }
+                            : { fomoThreshold: 0.02 + rng.next() * 0.03, herdSusceptibility: 0.15 + rng.next() * 0.45, riskScale: 0.8 + rng.next() * 0.4 }
+                    }
+                );
+                this._registerAgent(ag, false);
+                mon.specSpawns += 1;
+                spawned += 1;
+            }
+            if (spawned > 0) this._rebuildIndexes();
+            return spawned;
+        }
+
+        // ====== 每日日终结算：气候演化 + 到期交割 + 农场采收/信贷 + 加工消耗 + 抽水/进化 + 提保刹车 + 国储/进出口 ======
         onDailyReset() {
+            const today = this._getToday();
             const weatherBoost = this.game.state?.weather?.growthMod || this.game.state?.weather?.growthBonus || 1;
             const season = (typeof SEASONS !== 'undefined' && this.game.state?.time) ? SEASONS[this.game.state.time.seasonIndex] : '春';
+            const getSpot = (pid, m) => this._getSpotRefPrice(pid, m);
+            const getMark = pid => this._getMarkPrice(pid);
 
-            // 1. 先执行所有虚拟交易者到期期货合约交割！
+            // 0. 演化天气、干旱/病虫害、单产倍率与国际参考价
+            this._updateMacroEnvironmentOnDailyReset();
+            const yieldMult = this.macroEnv?.trueYieldMultiplier || 1;
+
+            // 1. 先执行所有虚拟交易者到期期货合约交割与风控强平
             this.processAgentFuturesDelivery();
             this._checkAgentLiquidationsAndBankruptcy();
 
-            // 2. 活跃虚拟农场主每日从自己耕地中真实收获农产品
+            // 2. 活跃虚拟农场主每日采收（受天气单产倍率驱动），扣除仓储/农资并计提农业信贷利息
+            const activeProd = this.game.currentFutureProductId || 'wheat';
             this.activeFarmers.forEach(ag => {
                 if (ag.status !== 'ACTIVE') return;
+                if (ag.loanBalance > 0) {
+                    const interest = ag.loanBalance * 0.00025;
+                    const paid = this._collectToTreasury(ag, interest, 'interest');
+                    if (paid < interest) ag.loanBalance += (interest - paid);
+                }
                 ag.specialtyCrops.forEach(cropId => {
                     const cfg = typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG[cropId] : null;
                     const suit = cfg && cfg.suitableSeasons ? (cfg.suitableSeasons.includes(season) ? 1.2 : 0.7) : 1;
-                    const harvest = Math.max(4, Math.round((ag.farmPlots * 0.75) * suit * weatherBoost));
+                    const harvest = Math.max(4, Math.round((ag.farmPlots * 0.75) * suit * weatherBoost * yieldMult));
                     const oldQ = ag.inventory[cropId] || 0;
                     const oldAvg = ag.avgCost[cropId] || (cfg?.basePrice || 10);
                     const growCostUnit = Math.max(1, (cfg?.basePrice || 10) * 0.35);
                     ag.inventory[cropId] = oldQ + harvest;
                     ag.avgCost[cropId] = (oldQ * oldAvg + harvest * growCostUnit) / Math.max(1, ag.inventory[cropId]);
+                    const plantFee = Math.round(harvest * growCostUnit * 0.08);
+                    const paid = this._collectToTreasury(ag, plantFee, 'storage');
+                    if (paid < plantFee && ag.loanBalance < ag.initialCapital * 0.8 && this.macroMonetary) {
+                        const loan = Math.min(plantFee - paid, this.macroMonetary.treasuryCash * 0.02);
+                        if (loan > 0) {
+                            this._disburseFromTreasury(ag, loan);
+                            ag.loanBalance += loan;
+                        }
+                    }
                 });
-                ag.lastAction = `农场每日采收 (${ag.farmPlots}亩)`;
+                // 盈余归还贷款
+                if (ag.loanBalance > 0 && ag.cash > ag.initialCapital * 0.5) {
+                    const repay = Math.min(ag.loanBalance, ag.cash - ag.initialCapital * 0.4);
+                    const paid = this._collectToTreasury(ag, repay, 'interest');
+                    ag.loanBalance = Math.max(0, ag.loanBalance - paid);
+                }
+                ag.lastAction = `农场采收 (${ag.farmPlots}亩·单产${(yieldMult * 100).toFixed(0)}%)`;
             });
 
-            // 3. 若生态破产率超过 30%，次日最多补入 3 位新参与者（原破产者永久淘汰）
-            const bankruptCnt = this.agents.filter(a => a.status === 'BANKRUPT').length;
-            if (bankruptCnt / Math.max(1, this.agents.length) > 0.30) {
-                const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
-                const cropIds = typeof CROPS_CONFIG !== 'undefined' ? Object.keys(CROPS_CONFIG) : ['wheat'];
-                for (let n = 0; n < 3; n++) {
-                    const m = markets[Math.floor(Math.random() * markets.length)] || { id: 'local' };
-                    const roll = Math.random();
-                    const role = roll < 0.40 ? 'farmer' : (roll < 0.72 ? 'arbitrageur' : 'fund');
-                    const isFarmer = role === 'farmer';
-                    const seq = this._entrantSeq++;
-                    const ag = new MarketParticipant(
-                        `entrant_${seq}`,
-                        role,
-                        role === 'farmer' ? `新晋农场主#${seq}` : (role === 'arbitrageur' ? `新锐套利者#${seq}` : `新锐农投#${seq}`),
-                        role === 'farmer' ? 38000 : (role === 'arbitrageur' ? 180000 : 180000),
-                        m.id,
-                        { farmPlots: isFarmer ? 24 : 0, specialtyCrops: isFarmer ? [cropIds[seq % cropIds.length]] : [], style: role === 'arbitrageur' ? 'max_spread_arb' : role }
-                    );
-                    if (isFarmer) {
-                        const cid = cropIds[seq % cropIds.length];
-                        ag.inventory[cid] = 45;
-                        ag.avgCost[cid] = this._getSpotRefPrice(cid, m.id);
-                    }
-                    this._registerAgent(ag, false);
+            // 2b. 区域粮商/加工厂每日弹性终端消费消耗、腐烂损耗、利润税回流国库
+            let consumedToday = 0;
+            this.activeMerchants.forEach(ag => {
+                if (ag.status !== 'ACTIVE') return;
+                const spotPx = this._getSpotRefPrice(activeProd, ag.homeMarket);
+                const baseCost = this._getProdBaseCost(activeProd);
+                const demandMult = this.computeElasticDemandMultiplier(spotPx, baseCost);
+                const inv = ag.availInventory(activeProd);
+                const want = Math.max(1, Math.round(4 * demandMult));
+                const take = Math.min(inv, want);
+                if (take > 0) {
+                    ag.inventory[activeProd] = Math.max(0, (ag.inventory[activeProd] || 0) - take);
+                    const outputPx = baseCost * 1.48 + Math.max(0, (spotPx - baseCost) * 0.42);
+                    const rev = take * outputPx;
+                    this._disburseFromTreasury(ag, rev);
+                    const procCost = take * baseCost * 0.16;
+                    this._collectToTreasury(ag, procCost, 'fee');
+                    const profit = rev - procCost - take * spotPx;
+                    if (profit > 0) this._collectToTreasury(ag, profit * 0.10, 'tax');
+                    consumedToday += take;
                 }
-                this._rebuildIndexes();
+            });
+            if (this.macroEnv && consumedToday > 0) {
+                this.macroEnv.dailyConsumption = this.macroEnv.dailyConsumption * 0.8 + consumedToday * 0.2;
             }
+            this._updateStockToUseDays(activeProd);
 
-            // 4. 更新全部现货订单簿新一日 ±10% 涨跌停板；期货保持无单日涨跌幅限制（仅更新昨结价）
+            // 2c. 记录全员日收益率用于夏普进化评分 + 每 10 天盈利大户抽水 + 热度驱动进化孵化
+            this.agents.forEach(ag => {
+                if (ag.status === 'ACTIVE') {
+                    const eq = ag.computeEquity(getSpot, getMark);
+                    const prev = ag.lastEquity || ag.initialCapital || eq;
+                    if (!ag.roiHistory) ag.roiHistory = [];
+                    ag.roiHistory.push(clamp((eq - prev) / Math.max(1, prev), -0.9, 3.0));
+                    if (ag.roiHistory.length > 40) ag.roiHistory.shift();
+                    ag.lastEquity = eq;
+                }
+            });
+            if (today % 10 === 0) this._extractWhaleProfits();
+            this._spawnEvolutionarySpeculators();
+
+            // 3. 更新全部现货订单簿新一日 ±10% 涨跌停板；期货保持无单日涨跌幅限制（仅更新昨结价与阶梯提保刹车）
             Object.values(this.spotBooks).forEach(book => {
                 const close = book.lastTradePrice || book.prevClose || 15;
                 book.setPriceLimits(close, PRICE_LIMIT_BAND);
@@ -2819,6 +3351,8 @@
             });
             Object.entries(this.futBooks).forEach(([pid, book]) => {
                 const settle = book.markPrice || book.lastTradePrice || book.prevClose || 15;
+                const prev = this.futuresState[pid]?.previousPrice || settle;
+                this._updateSteppedMarginBrake(pid, settle, prev);
                 book.setPriceLimits(settle, null);
                 book.dayVolume = 0;
                 book.dayTurnover = 0;
@@ -2826,7 +3360,10 @@
                 book.dayLow = settle;
                 if (this.futuresState[pid]) this.futuresState[pid].previousPrice = settle;
             });
-            this.ensureFutBookDepth(this.game.currentFutureProductId || 'wheat');
+
+            // 4. 进出口平价阀门 & 国储局收储/抛储
+            this._runTradeParityAndStateReserve(activeProd);
+            this.ensureFutBookDepth(activeProd);
             this._syncAllPricesToGame();
         }
 
@@ -2936,6 +3473,8 @@
                     existing.volume = st.volume || book.dayVolume || existing.volume || 0;
                     existing.openInterest = st.oi;
                     existing.basis = st.basis || 0;
+                    existing.dynamicMarginRate = st.dynamicMarginRate || 0.10;
+                    existing.marginStepIndex = st.marginStepIndex || 0;
                 }
             });
             g.state.futures.available = Object.values(g.state.futures.quotes);
@@ -3019,7 +3558,44 @@
                 oi: st.oi || 0,
                 isLimitUpLocked: book.isLimitUpLocked(), isLimitDownLocked: book.isLimitDownLocked(),
                 trades: book.trades.slice(-14).reverse(),
-                basis: st.basis || 0
+                basis: st.basis || 0,
+                dynamicMarginRate: st.dynamicMarginRate || 0.10,
+                marginStepIndex: st.marginStepIndex || 0
+            };
+        }
+        getMacroSnapshot(prodId = 'wheat') {
+            const env = this.macroEnv || {};
+            const mon = this.macroMonetary || {};
+            const st = this.futuresState[prodId] || {};
+            const spotPx = this._multiMarketSpotAnchor(prodId) || this.game?.getRawMarketPrice?.(prodId) || 15;
+            const baseCost = this._getProdBaseCost(prodId);
+            const reserveStock = Math.round((env.stateReserveStock && env.stateReserveStock[prodId]) || 0);
+            return {
+                seasonPhase: this._getSeasonPhase(),
+                yieldMult: +(env.trueYieldMultiplier ?? 1).toFixed(3),
+                rainfallIndex: +(env.rainfallIndex ?? 0.52).toFixed(2),
+                droughtIndex: +(env.droughtIndex ?? 0.10).toFixed(2),
+                pestIndex: +(env.pestIndex ?? 0.05).toFixed(2),
+                elasticDemandMult: +(this.computeElasticDemandMultiplier(spotPx, baseCost)).toFixed(3),
+                stockToUseDays: +(env.stockToUseDays ?? 60).toFixed(1),
+                intlRefPrice: round2((env.intlRefPrices && env.intlRefPrices[prodId]) || spotPx * 1.15),
+                treasuryCash: Math.round(mon.treasuryCash || 0),
+                reserveCash: Math.round(mon.reserveCash || 0),
+                reserveStock,
+                totalFeesCollected: Math.round(mon.totalFeesCollected || 0),
+                totalStorageFees: Math.round(mon.totalStorageFees || 0),
+                totalInterestCollected: Math.round(mon.totalInterestCollected || 0),
+                totalTaxesCollected: Math.round(mon.totalTaxesCollected || 0),
+                whaleExtractions: mon.whaleExtractions || 0,
+                totalWhaleExtractedCash: Math.round(mon.totalWhaleExtractedCash || 0),
+                marginBrakeTriggers: mon.marginBrakeTriggers || 0,
+                stateReserveBuys: mon.stateReserveBuys || 0,
+                stateReserveSells: mon.stateReserveSells || 0,
+                specSpawns: mon.specSpawns || 0,
+                totalImports: Math.round(env.totalImports || 0),
+                totalExports: Math.round(env.totalExports || 0),
+                dynamicMarginRate: st.dynamicMarginRate || 0.10,
+                marginStepIndex: st.marginStepIndex || 0
             };
         }
         getRegionEvent(marketId) {

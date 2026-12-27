@@ -686,6 +686,45 @@ input, textarea, select {
   border-color: rgba(240, 101, 104, 0.35);
   color: #ffc2c4;
 }
+.macro-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.macro-pill {
+  background: rgba(14, 34, 26, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11px;
+  color: #c8dfd4;
+  white-space: nowrap;
+}
+.macro-pill b { color: #ffe7a8; font-weight: 700; }
+.brake-badge {
+  background: rgba(240, 101, 104, 0.22);
+  border: 1px solid rgba(240, 101, 104, 0.65);
+  color: #ffc2c4;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.macro-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 7px;
+  margin-top: 8px;
+}
+.macro-cell {
+  background: rgba(10, 26, 20, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+.macro-cell small { display: block; color: var(--muted); font-size: 10px; margin-bottom: 2px; }
+.macro-cell strong { font-size: 13px; }
 .book-scroll { max-height: 210px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 11px; }
 .book-row {
   display: grid;

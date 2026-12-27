@@ -3,3 +3,6 @@ dist-worker/
 .env
 .env.*
 *.log
+sim-engine/dist/
+sim-engine/output/
+sim-engine/output-seed*/

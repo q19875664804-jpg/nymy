@@ -16,7 +16,7 @@ import {
   isSeedItem,
   isToolItem
 } from '../shared/config.js';
-import type { OrderBookSnapshot, PlotState, WarehouseItem } from '../shared/protocol.js';
+import type { MacroTelemetry, OrderBookSnapshot, PlotState, WarehouseItem } from '../shared/protocol.js';
 import { soundEngine } from './audio.js';
 import { KlineChartRenderer, type KlineViewportState } from './kline-chart.js';
 import { ModelInspectorModal, modelLoader } from './model-loader.js';
@@ -65,7 +65,7 @@ export class TerminalUI {
   public futKlines: any[] = [];
   public spotArb: Record<string, { bid: number | null; ask: number | null; last: number | null }> = {};
   public regionEvent: any = null;
-  public ecoSummary = { active: 160, bankrupt: 0, liquidations: 0, deliveries: 0, totalCash: 0 };
+  public ecoSummary: { active: number; bankrupt: number; liquidations: number; deliveries: number; totalCash: number; macro?: MacroTelemetry } = { active: 160, bankrupt: 0, liquidations: 0, deliveries: 0, totalCash: 0 };
 
   private spotChart: KlineChartRenderer | null = null;
   private futChart: KlineChartRenderer | null = null;
@@ -265,6 +265,8 @@ export class TerminalUI {
       }
       const arb = document.getElementById('spot-arb-grid');
       if (arb) arb.innerHTML = this._renderArbCardsHtml(this.spotProductId);
+      const mStrip = document.getElementById('spot-macro-strip');
+      if (mStrip) mStrip.innerHTML = this._renderMacroStripHtml();
       const canvas = document.getElementById('spot-kline-canvas') as HTMLCanvasElement | null;
       if (canvas) {
         if (this.spotChartCanvas !== canvas) {
@@ -429,6 +431,43 @@ export class TerminalUI {
     `;
   }
 
+  private _renderMacroStripHtml(): string {
+    const m = this.ecoSummary?.macro;
+    if (!m) return '';
+    const seasonMap: Record<string, string> = { PLANTING: '播种期', GROWING: '生长期', HARVEST: '收获期', OFF_SEASON: '淡季' };
+    const phaseLabel = seasonMap[m.seasonPhase] || m.seasonPhase;
+    return `
+      <span class="macro-pill">🌾 ${esc(phaseLabel)} · 单产 <b>${(m.yieldMult * 100).toFixed(0)}%</b></span>
+      <span class="macro-pill">📉 弹性需求 <b>${m.elasticDemandMult.toFixed(2)}x</b></span>
+      <span class="macro-pill">📦 库存消费比 <b>${m.stockToUseDays.toFixed(0)}d</b></span>
+      <span class="macro-pill">🌍 国际参考 <b>¥${m.intlRefPrice.toFixed(2)}</b></span>
+      <span class="macro-pill">🏛 国储 <b>${m.reserveStock}kg</b></span>
+    `;
+  }
+
+  private _renderMacroFinancePanel(): string {
+    const m = this.ecoSummary?.macro;
+    if (!m) return '';
+    return `
+      <div class="panel" id="finance-macro-panel">
+        <div class="row-between">
+          <strong>🏛 宏观闭环生态 & M2 资金池</strong>
+          <span class="muted" style="font-size:11px">四层 ABM 驱动 · 零印钞 · 复式回流</span>
+        </div>
+        <div class="macro-grid">
+          <div class="macro-cell"><small>宏观国库 (Treasury)</small><strong class="gold mono">${fmtMoney(m.treasuryCash)}</strong></div>
+          <div class="macro-cell"><small>国储专款 / 库存</small><strong class="mono">${fmtMoney(m.reserveCash)} · ${m.reserveStock}kg</strong></div>
+          <div class="macro-cell"><small>大户抽水 (累计)</small><strong class="mono">${m.whaleExtractions}次 · ${fmtMoney(m.totalWhaleExtractedCash)}</strong></div>
+          <div class="macro-cell"><small>阶梯提保刹车</small><strong class="${m.marginStepIndex > 0 ? 'red' : 'green'} mono">${m.marginBrakeTriggers}次 · 当前 ${Math.round(m.dynamicMarginRate * 100)}%</strong></div>
+          <div class="macro-cell"><small>国储收储 / 抛储</small><strong class="mono">${m.stateReserveBuys} / ${m.stateReserveSells} 次</strong></div>
+          <div class="macro-cell"><small>投机进化新孵化</small><strong class="green mono">+${m.specSpawns} 人</strong></div>
+          <div class="macro-cell"><small>进出口流量 (进口/出口)</small><strong class="mono">${m.totalImports} / ${m.totalExports} kg</strong></div>
+          <div class="macro-cell"><small>手续/仓储/税费回流</small><strong class="mono">${fmtMoney(m.totalFeesCollected + m.totalStorageFees + m.totalTaxesCollected + m.totalInterestCollected)}</strong></div>
+        </div>
+      </div>
+    `;
+  }
+
   private _renderMarketTab(st: Record<string, any>): void {
     const prods = this._getSpotProdList();
     if (!prods.includes(this.spotProductId)) this.spotProductId = prods[0];
@@ -449,6 +488,7 @@ export class TerminalUI {
           <span class="badge">档位: <select id="spot-lv-sel">${[10, 20, 30, 50].map(l => `<option value="${l}" ${l === this.spotLevels ? 'selected' : ''}>${l}档</option>`).join('')}</select></span>
         </div>
       </div>
+      <div id="spot-macro-strip" class="macro-strip">${this._renderMacroStripHtml()}</div>
     `;
 
     const chartPanelHtml = `
@@ -690,6 +730,10 @@ export class TerminalUI {
       .reduce((s: number, x: WarehouseItem) => s + Math.max(0, x.quantity - (x.reservedForContract || 0)), 0);
     const maxShortLots = Math.floor(availStock / 100);
 
+    const dynMarginRate = Number(this.futBook?.dynamicMarginRate ?? st.futures?.quotes?.[this.futProductId]?.dynamicMarginRate ?? 0.10);
+    const marginStep = Number(this.futBook?.marginStepIndex ?? st.futures?.quotes?.[this.futProductId]?.marginStepIndex ?? 0);
+    const brakeHtml = marginStep > 0 ? `<span class="brake-badge">⚠️ 阶梯提保 ${Math.round(dynMarginRate * 100)}%</span>` : '';
+
     const headerHtml = `
       <div class="row-between" style="margin-bottom:${mobile ? 6 : 8}px">
         <div class="row">
@@ -699,8 +743,9 @@ export class TerminalUI {
             <button class="btn sm ${!isCross ? 'active' : ''}" data-fut-mm="isolated">逐仓</button>
             <button class="btn sm ${isCross ? 'cross-active' : ''}" data-fut-mm="cross">全仓</button>
           </div>
+          ${brakeHtml}
         </div>
-        ${mobile ? '' : '<span class="muted">强平费 0.50% · 违约费 <b class="red">5.00%</b> · 卖空需持现货 · 套利锚定现货指数</span>'}
+        ${mobile ? '' : '<span class="muted">强平费 0.50% · 违约费 <b class="red">5.00%</b> · 卖空需持现货 · Cost-of-Carry 套利锚定</span>'}
       </div>
       ${this._renderCrossBanner(st)}
     `;
@@ -1028,6 +1073,7 @@ export class TerminalUI {
         <div class="kpi-card"><small>净利润</small><strong class="gold">${fmtMoney(fin.totalRevenue - fin.totalExpense)}</strong></div>
         <div class="kpi-card"><small>昨日仓储费</small><strong>${fmtMoney(fin.yesterdayStorageCost)}</strong></div>
       </div>
+      ${this._renderMacroFinancePanel()}
       <div class="panel">
         <div class="row-between">
           <div><strong>☁️ 云端存档 (Cloudflare Durable Object SQLite)</strong><div class="card-sub">当前 Farm ID: <code class="gold">${esc(this.net.farmId)}</code> · 流量节省估算 ~92%+</div></div>

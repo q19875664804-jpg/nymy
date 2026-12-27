@@ -1696,7 +1696,9 @@ export class AuthoritativeGameCore {
     const tif = type === 'MARKET' ? 'IOC' : String(payload.tif || 'GTC').toUpperCase();
     const action: 'open' | 'close' = payload.positionAction === 'close' ? 'close' : 'open';
     const qty = Math.floor(Number(payload.qty) || 0); // kg (lots * 100)
-    const marginRate = clamp(Number(payload.marginRate) || 0.1, 0.03, 0.5);
+    const reqMarginRate = clamp(Number(payload.marginRate) || 0.1, 0.03, 0.5);
+    const dynFloor = Number(this.state.futures.quotes?.[prodId]?.dynamicMarginRate || this.multiAgentMarket.futuresState?.[prodId]?.dynamicMarginRate || 0);
+    const marginRate = action === 'open' && dynFloor > reqMarginRate ? dynFloor : reqMarginRate;
     const maintRate = Math.max(0.03, +(marginRate * 0.65).toFixed(4));
     const deliveryDays = [7, 14, 30].includes(Number(payload.deliveryDays)) ? Number(payload.deliveryDays) : 14;
     if (qty <= 0) return { ok: false, error: '数量必须大于 0' };
@@ -2049,7 +2051,8 @@ export class AuthoritativeGameCore {
       bankrupt: snap.bankruptCount ?? bankrupt,
       liquidations: snap.totalLiquidations ?? liquidations,
       deliveries: snap.totalDeliveries ?? deliveries,
-      totalCash: round2(snap.totalCash ?? totalCash)
+      totalCash: round2(snap.totalCash ?? totalCash),
+      macro: this.multiAgentMarket.getMacroSnapshot?.(this.currentFutureProductId || 'wheat')
     };
   }
 

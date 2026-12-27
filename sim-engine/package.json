@@ -1,0 +1,14 @@
+{
+  "name": "agri-abm-sim-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless deterministic agricultural commodity spot & futures ABM simulation engine",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "run:sim": "node dist/cli.js",
+    "test": "node dist/test.js"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

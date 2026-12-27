@@ -1035,4 +1035,90 @@ test('28. Futures tracks spot tightly without wild spikes, crashes, or empty boo
     assert.ok(minAskLevels >= 20, `Futures ask book got too thin: minAskLevels=${minAskLevels}`);
 });
 
+// 29. 4-layer ABM macro mechanics: double-logistic elastic demand, Cost-of-Carry, stepped margin brake & state reserve
+test('29. Double-logistic demand, Cost-of-Carry, stepped margin brake, and state reserve bureau work end-to-end', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    // Elastic double-logistic demand around cost=10
+    const dLow = mkt.computeElasticDemandMultiplier(7.0, 10);
+    const dMid = mkt.computeElasticDemandMultiplier(12.0, 10);
+    const dHigh = mkt.computeElasticDemandMultiplier(24.0, 10);
+    assert.ok(dLow > 1.25, `Expected demand boost below cost, got ${dLow}`);
+    assert.ok(dMid >= 0.90 && dMid <= 1.10, `Expected steady demand at 1.2x cost, got ${dMid}`);
+    assert.ok(dHigh < 0.45, `Expected cliff demand destruction at 2.4x cost, got ${dHigh}`);
+
+    // Cost-of-Carry fair futures > spot for T > 0
+    const fair0 = mkt.computeCostOfCarryFairPrice('wheat', 10.0, 0);
+    const fair30 = mkt.computeCostOfCarryFairPrice('wheat', 10.0, 30);
+    assert.strictEqual(fair0, 10.0);
+    assert.ok(fair30 > 10.0, `Expected positive carry for T=30, got ${fair30}`);
+
+    // Stepped margin brake: 2 consecutive >= +7% days raise 10% -> 20%; 3 calm days relax back to 10%
+    assert.strictEqual(mkt.futuresState.wheat.dynamicMarginRate, 0.10);
+    mkt._updateSteppedMarginBrake('wheat', 10.8, 10.0);
+    mkt._updateSteppedMarginBrake('wheat', 11.7, 10.8);
+    assert.strictEqual(mkt.futuresState.wheat.dynamicMarginRate, 0.20);
+    assert.strictEqual(mkt.macroMonetary.marginBrakeTriggers, 1);
+    mkt._updateSteppedMarginBrake('wheat', 11.75, 11.7);
+    mkt._updateSteppedMarginBrake('wheat', 11.80, 11.75);
+    mkt._updateSteppedMarginBrake('wheat', 11.82, 11.80);
+    assert.strictEqual(mkt.futuresState.wheat.dynamicMarginRate, 0.10);
+
+    // State Reserve buys spot when port/local price drops below 0.85 * baseCost
+    const portBook = mkt.spotBooks['port|wheat'];
+    portBook.lastTradePrice = 7.50;
+    const maker = mkt.activeFarmers[0];
+    maker.inventory.wheat = 200;
+    maker.frozenInventory.wheat = 0;
+    portBook.bids = [];
+    portBook.asks = [];
+    portBook.setPriceLimits(7.50, 0.10);
+    mkt._submitAgentSpotOrder(maker, 'port', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 7.55, qty: 30 });
+    const resBefore = mkt.macroMonetary.stateReserveBuys;
+    const stockBefore = mkt.macroEnv.stateReserveStock.wheat;
+    mkt._runTradeParityAndStateReserve('wheat');
+    assert.ok(mkt.macroMonetary.stateReserveBuys > resBefore, 'State Reserve must intervene below 0.85x cost');
+    assert.ok(mkt.macroEnv.stateReserveStock.wheat > stockBefore, 'State Reserve stock must increase on buy');
+});
+
+// 30. Closed-loop treasury, heterogeneous speculator subtypes, whale extraction & evolutionary spawning
+test('30. Closed-loop treasury flows, 4 speculator subtypes, whale extraction, and evolutionary spawning', () => {
+    const game = createFourMarketGame();
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    // All 4 heterogeneous speculator subtypes must exist across fund + retail
+    const specs = mkt.agents.filter(a => a.type === 'fund' || a.type === 'retail');
+    const subtypeSet = new Set(specs.map(a => a.specSubtype));
+    assert.ok(subtypeSet.has('fundamental'), 'Missing fundamental subtype');
+    assert.ok(subtypeSet.has('trend'), 'Missing trend subtype');
+    assert.ok(subtypeSet.has('mean_reversion'), 'Missing mean_reversion subtype');
+    assert.ok(subtypeSet.has('noise'), 'Missing noise subtype');
+
+    // Whale forced profit extraction returns 25% excess equity to treasuryCash
+    const whale = specs[0];
+    whale.cash = whale.initialCapital * 3.0;
+    const t0 = mkt.macroMonetary.treasuryCash;
+    const wCount = mkt._extractWhaleProfits();
+    assert.ok(wCount >= 1, 'Expected whale extraction to trigger');
+    assert.ok(mkt.macroMonetary.treasuryCash > t0, 'Extracted profit must flow back to treasuryCash');
+
+    // Evolutionary spawning draws capital strictly from treasuryCash when bankrupt speculator exists
+    specs[1].status = 'BANKRUPT';
+    const beforeAgents = mkt.agents.length;
+    const t1 = mkt.macroMonetary.treasuryCash;
+    const spawned = mkt._spawnEvolutionarySpeculators();
+    assert.ok(spawned >= 1, 'Expected evolutionary spawning after bankruptcy');
+    assert.strictEqual(mkt.agents.length, beforeAgents + spawned);
+    assert.ok(mkt.macroMonetary.treasuryCash < t1, 'Spawn capital must come from treasuryCash');
+
+    // Macro snapshot exposes clean finite telemetry
+    const snap = mkt.getMacroSnapshot('wheat');
+    assert.ok(Number.isFinite(snap.treasuryCash) && snap.treasuryCash > 0);
+    assert.ok(Number.isFinite(snap.elasticDemandMult) && snap.elasticDemandMult > 0);
+    assert.ok(Number.isFinite(snap.yieldMult) && snap.yieldMult >= 0.70 && snap.yieldMult <= 1.25);
+});
+
 console.log(`\nALL ${passed} TESTS PASSED!`);

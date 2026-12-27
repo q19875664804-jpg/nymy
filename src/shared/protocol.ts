@@ -75,6 +75,8 @@ export interface OrderBookSnapshot {
   indexPrice?: number | null;
   oi?: number;
   basis?: number;
+  dynamicMarginRate?: number;
+  marginStepIndex?: number;
   trades: Array<{
     tradeId: string;
     price: number;
@@ -85,6 +87,34 @@ export interface OrderBookSnapshot {
     takerName?: string;
     positionActionTag?: string;
   }>;
+}
+
+export interface MacroTelemetry {
+  seasonPhase: string;
+  yieldMult: number;
+  rainfallIndex: number;
+  droughtIndex: number;
+  pestIndex: number;
+  elasticDemandMult: number;
+  stockToUseDays: number;
+  intlRefPrice: number;
+  treasuryCash: number;
+  reserveCash: number;
+  reserveStock: number;
+  totalFeesCollected: number;
+  totalStorageFees: number;
+  totalInterestCollected: number;
+  totalTaxesCollected: number;
+  whaleExtractions: number;
+  totalWhaleExtractedCash: number;
+  marginBrakeTriggers: number;
+  stateReserveBuys: number;
+  stateReserveSells: number;
+  specSpawns: number;
+  totalImports: number;
+  totalExports: number;
+  dynamicMarginRate: number;
+  marginStepIndex: number;
 }
 
 export interface SubscriptionState {
@@ -133,7 +163,7 @@ export type ServerMessage =
       rev: number;
       state: Record<string, any>;
       workers: WorkerRuntimeState[];
-      ecoSummary: { active: number; bankrupt: number; liquidations: number; deliveries: number; totalCash: number };
+      ecoSummary: { active: number; bankrupt: number; liquidations: number; deliveries: number; totalCash: number; macro?: MacroTelemetry };
       subscribed?: {
         spotBook?: OrderBookSnapshot;
         spotKlines?: any[];
@@ -162,7 +192,7 @@ export type ServerMessage =
         spotArb?: Record<string, { bid: number | null; ask: number | null; last: number | null }>;
       };
       notices?: ToastNotice[];
-      ecoSummary?: { active: number; bankrupt: number; liquidations: number; deliveries: number; totalCash: number };
+      ecoSummary?: { active: number; bankrupt: number; liquidations: number; deliveries: number; totalCash: number; macro?: MacroTelemetry };
       telemetry: SyncTelemetry;
     }
   | {
