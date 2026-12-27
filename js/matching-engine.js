@@ -33,6 +33,12 @@
     const MAX_BOOK_LEVELS = 500;   // 现货与期货均支持最高 500 档真实挂单深度
     const FUTURES_DELIVERY_CYCLE_DAYS = 30; // 全服统一固定 30 天实物交割周期
     const INITIAL_AGENT_CAPITAL = 500;      // 全服模拟玩家/做市商统一初始资金 ¥500
+    const ALL_SEED_PRODUCT_IDS = [
+        'seed_wheat', 'seed_corn', 'seed_tomato', 'seed_strawberry', 'seed_potato',
+        'seed_rice', 'seed_soybean', 'seed_carrot', 'seed_cucumber', 'seed_onion',
+        'seed_cabbage', 'seed_pumpkin', 'seed_apple', 'seed_grape', 'seed_cotton',
+        'seed_chili', 'seed_tea'
+    ];
     const DEFAULT_SIM_CONFIG = {
         seedDropProb0: 0.35,
         seedDropProb1: 0.45,
@@ -40,7 +46,8 @@
         cropDeathBaseProb: 0.03,
         cropDeathStressBonus: 0.06,
         cropDeathMaxProb: 0.35,
-        futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS
+        futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS,
+        closedProducts: [...ALL_SEED_PRODUCT_IDS]
     };
     const TICK_SCALE = 100;        // 最小变动价位 0.01 元
 
@@ -1941,6 +1948,7 @@
             markets.forEach(m => this.ensureBookDepth(m.id, activeSpot, 50));
             this.ensureFutBookDepth(activeFut, 50);
 
+            this.enforceClosedProducts();
             this._updateAllMarkPrices();
             this._syncAllPricesToGame();
         }
@@ -1979,6 +1987,9 @@
 
         _getSimConfig() {
             const raw = this.game?.state?.simConfig || {};
+            const closedProducts = Array.isArray(raw.closedProducts)
+                ? Array.from(new Set(raw.closedProducts.map(x => String(x || '')).filter(Boolean)))
+                : [...DEFAULT_SIM_CONFIG.closedProducts];
             return {
                 seedDropProb0: raw.seedDropProb0 != null ? clamp(Number(raw.seedDropProb0), 0, 1) : DEFAULT_SIM_CONFIG.seedDropProb0,
                 seedDropProb1: raw.seedDropProb1 != null ? clamp(Number(raw.seedDropProb1), 0, 1) : DEFAULT_SIM_CONFIG.seedDropProb1,
@@ -1986,8 +1997,61 @@
                 cropDeathBaseProb: raw.cropDeathBaseProb != null ? clamp(Number(raw.cropDeathBaseProb), 0, 1) : DEFAULT_SIM_CONFIG.cropDeathBaseProb,
                 cropDeathStressBonus: raw.cropDeathStressBonus != null ? clamp(Number(raw.cropDeathStressBonus), 0, 1) : DEFAULT_SIM_CONFIG.cropDeathStressBonus,
                 cropDeathMaxProb: raw.cropDeathMaxProb != null ? clamp(Number(raw.cropDeathMaxProb), 0, 1) : DEFAULT_SIM_CONFIG.cropDeathMaxProb,
-                futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS
+                futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS,
+                closedProducts
             };
+        }
+
+        isProductMarketClosed(prodId) {
+            if (!prodId) return false;
+            return this._getSimConfig().closedProducts.includes(String(prodId));
+        }
+
+        enforceClosedProducts() {
+            const closedList = this._getSimConfig().closedProducts;
+            const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+            closedList.forEach(prodId => {
+                markets.forEach(m => {
+                    const book = this.spotBooks[this._bookKey(m.id, prodId)];
+                    if (!book) return;
+                    [...book.bids, ...book.asks, ...book.pendingMarketOrders].forEach(o => {
+                        book.cancelOrder(o.orderId, 'MARKET_CLOSED');
+                    });
+                    [...book.stopOrders].forEach(st => {
+                        book.cancelStopOrder(st.orderId, 'MARKET_CLOSED');
+                    });
+                });
+                const fBook = this.futBooks[prodId];
+                if (fBook) {
+                    [...fBook.bids, ...fBook.asks, ...fBook.pendingMarketOrders].forEach(o => {
+                        fBook.cancelOrder(o.orderId, 'MARKET_CLOSED');
+                    });
+                    [...fBook.stopOrders].forEach(st => {
+                        fBook.cancelStopOrder(st.orderId, 'MARKET_CLOSED');
+                    });
+                }
+            });
+            this.playerOrders = this.playerOrders.filter(o => o.remaining > 0);
+            this.playerFutOrders = this.playerFutOrders.filter(o => o.remaining > 0);
+        }
+
+        reopenProductMarkets(productIds = []) {
+            if (!Array.isArray(productIds) || !productIds.length) return;
+            const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+            const activeSpot = this._getActiveSpotProd();
+            const activeFut = this.game.currentFutureProductId || 'wheat';
+            productIds.forEach(rawId => {
+                const prodId = String(rawId || '');
+                if (!prodId || this.isProductMarketClosed(prodId)) return;
+                markets.forEach(m => {
+                    if (this.spotBooks[this._bookKey(m.id, prodId)]) {
+                        this._seedRealBookLiquidity(m.id, prodId, prodId === activeSpot, prodId === activeSpot ? 50 : 4);
+                    }
+                });
+                if (this.futBooks[prodId]) {
+                    this._seedRealFutLiquidity(prodId, prodId === activeFut, prodId === activeFut ? 50 : 5);
+                }
+            });
         }
 
         _rollHarvestSeedDrop() {
@@ -2020,6 +2084,7 @@
         // ====== 严格资产负债表约束下单（零虚空交易） ======
         _submitAgentSpotOrder(agent, marketId, prodId, rawOrder) {
             if (!agent || agent.status !== 'ACTIVE') return null;
+            if (this.isProductMarketClosed(prodId)) return null;
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return null;
 
@@ -2110,6 +2175,7 @@
 
         _submitAgentFutOrder(agent, prodId, rawOrder) {
             if (!agent || agent.status !== 'ACTIVE') return null;
+            if (this.isProductMarketClosed(prodId)) return null;
             const book = this.futBooks[prodId];
             if (!book) return null;
 
@@ -2195,6 +2261,7 @@
 
         // ====== 初始与增量真实流动性铺设（只跟随当前真实成交价与真实余量；活跃品种最高铺设 500 档真实深度） ======
         ensureBookDepth(marketId, prodId, targetLevels = null) {
+            if (this.isProductMarketClosed(prodId)) return;
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return;
             const reqLevels = clamp(Number(targetLevels) || this.activeSpotLevels || 50, 1, MAX_BOOK_LEVELS);
@@ -2210,6 +2277,7 @@
         }
 
         ensureFutBookDepth(prodId, targetLevels = null) {
+            if (this.isProductMarketClosed(prodId)) return;
             const book = this.futBooks[prodId];
             if (!book) return;
             const reqLevels = clamp(Number(targetLevels) || this.activeFutLevels || 50, 1, MAX_BOOK_LEVELS);
@@ -2273,6 +2341,7 @@
         _farmerBuySeeds(ag, cropId, neededCount) {
             if (!ag || ag.status !== 'ACTIVE' || neededCount <= 0) return 0;
             const seedId = 'seed_' + cropId;
+            if (this.isProductMarketClosed(seedId)) return 0;
             const cfg = typeof CROPS_CONFIG !== 'undefined' ? CROPS_CONFIG[cropId] : null;
             const baseSeedPx = Math.max(1, Number(cfg?.seedCost) || 15);
             const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
@@ -2493,6 +2562,7 @@
         }
 
         _seedRealBookLiquidity(marketId, prodId, isActive = false, targetLevels = null) {
+            if (this.isProductMarketClosed(prodId)) return;
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return;
             const reqLevels = isActive ? clamp(Number(targetLevels) || this.activeSpotLevels || 50, 1, MAX_BOOK_LEVELS) : 4;
@@ -2602,6 +2672,7 @@
         }
 
         _seedRealFutLiquidity(prodId, isActive = false, targetLevels = null) {
+            if (this.isProductMarketClosed(prodId)) return;
             const book = this.futBooks[prodId];
             if (!book) return;
             const reqLevels = isActive ? clamp(Number(targetLevels) || this.activeFutLevels || 50, 1, MAX_BOOK_LEVELS) : 5;
@@ -2902,6 +2973,7 @@
         }
 
         _runAgentSpotRound(marketId, prodId, forceActive = false) {
+            if (this.isProductMarketClosed(prodId)) return;
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             const pool = this.agentsByMarket[marketId];
             if (!book || !pool || !pool.length) return;
@@ -2966,6 +3038,7 @@
         }
 
         _runAgentFutRound(prodId, forceActive = false) {
+            if (this.isProductMarketClosed(prodId)) return;
             const book = this.futBooks[prodId];
             const pool = this.activeFutTraders;
             if (!book || !pool.length) return;
@@ -3136,8 +3209,35 @@
         // ====== 真实期现套利引擎（40 位专职市场套利者）：现货<期货时优先挑选最高额度差价市场双边挂单买现货+空期货 ======
         _runArbitrageur(spotProdId, futProdId) {
             const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+            if (!markets.length) return;
+            const futClosed = this.isProductMarketClosed(futProdId);
+            const spotClosed = this.isProductMarketClosed(spotProdId);
+            if (futClosed) {
+                if (!spotClosed && spotProdId !== futProdId) {
+                    let sBuyM = null, sSellM = null, sMin = Infinity, sMax = -Infinity;
+                    markets.forEach(m => {
+                        const b = this.spotBooks[this._bookKey(m.id, spotProdId)];
+                        if (!b) return;
+                        const a1 = b.bestAsk();
+                        const b1 = b.bestBid();
+                        const t = m.transportCostRate || 0;
+                        if (a1 != null && a1 * (1 + t) < sMin) { sMin = a1 * (1 + t); sBuyM = m; }
+                        if (b1 != null && b1 * (1 - t) > sMax) { sMax = b1 * (1 - t); sSellM = m; }
+                    });
+                    if (sBuyM && sSellM && sBuyM.id !== sSellM.id && sMax - sMin > sMin * 0.025) {
+                        const pool = this.activeArbitrageurs.concat(this.activeFunds).filter(a => a.availInventory(spotProdId) >= 10);
+                        if (pool.length) {
+                            const f = pool[Math.floor(Math.random() * pool.length)];
+                            const q = Math.min(f.availInventory(spotProdId), 35);
+                            this._submitAgentSpotOrder(f, sSellM.id, spotProdId, { side: 'sell', type: 'MARKET', tif: 'IOC', qty: q, isArb: true });
+                            this._submitAgentSpotOrder(f, sBuyM.id, spotProdId, { side: 'buy', type: 'MARKET', tif: 'IOC', qty: q, isArb: true });
+                        }
+                    }
+                }
+                return;
+            }
             const fBook = this.futBooks[futProdId];
-            if (!fBook || !markets.length) return;
+            if (!fBook) return;
 
             const fBid = fBook.bestBid();
             const fAsk = fBook.bestAsk();
@@ -3442,6 +3542,7 @@
 
         // ====== 临近交割日（<=2 天）强制收敛机制：无货空头/无钱多头主动买现货备货或平仓避罚 ======
         _runPreDeliveryConvergence(prodId) {
+            if (this.isProductMarketClosed(prodId)) return;
             const today = this._getToday();
             const fBook = this.futBooks[prodId];
             if (!fBook) return;
@@ -4144,6 +4245,9 @@
             return this.simulateSpotOrder(marketId, prodId, side, qty, { type: 'MARKET' });
         }
         submitPlayerSpotOrder(marketId, prodId, params) {
+            if (this.isProductMarketClosed(prodId)) {
+                return { ok: false, status: 'REJECTED_MARKET_CLOSED', reason: '该商品市场交易已暂时关闭', filled: 0, remaining: params?.qty || 0, fills: [] };
+            }
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             if (!book) return { ok: false, reason: '无对应现货订单簿' };
             const res = book.submitOrder({ ...params, ownerId: 'PLAYER', agentId: 'PLAYER', marketId, productId: prodId, isPlayer: true, ts: this.simTimeMs, realTs: Date.now() });
@@ -4157,6 +4261,9 @@
             return res;
         }
         submitPlayerSpotStopOrder(marketId, prodId, params) {
+            if (this.isProductMarketClosed(prodId)) {
+                return { ok: false, status: 'REJECTED_MARKET_CLOSED', reason: '该商品市场交易已暂时关闭', filled: 0, remaining: params?.qty || 0, fills: [] };
+            }
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             return book ? book.placeStopOrder({ ...params, ownerId: 'PLAYER', marketId, productId: prodId, isPlayer: true, ts: this.simTimeMs }) : { ok: false, reason: '无对应现货订单簿' };
         }
@@ -4178,6 +4285,9 @@
             return book ? book.simulateOrder(side, qtyKg, { ...opts, ownerId: 'PLAYER' }) : null;
         }
         submitPlayerFuturesOrder(prodId, params) {
+            if (this.isProductMarketClosed(prodId)) {
+                return { ok: false, status: 'REJECTED_MARKET_CLOSED', reason: '该商品市场交易已暂时关闭', filled: 0, remaining: params?.qty || 0, fills: [] };
+            }
             const book = this.futBooks[prodId];
             if (!book) return { ok: false, reason: '无对应期货订单簿' };
             const res = book.submitOrder({ ...params, ownerId: 'PLAYER', agentId: 'PLAYER', productId: prodId, isPlayer: true, ts: this.simTimeMs, realTs: Date.now() });
@@ -4191,6 +4301,9 @@
             return res;
         }
         submitPlayerFuturesStopOrder(prodId, params) {
+            if (this.isProductMarketClosed(prodId)) {
+                return { ok: false, status: 'REJECTED_MARKET_CLOSED', reason: '该商品市场交易已暂时关闭', filled: 0, remaining: params?.qty || 0, fills: [] };
+            }
             const book = this.futBooks[prodId];
             return book ? book.placeStopOrder({ ...params, ownerId: 'PLAYER', productId: prodId, isPlayer: true, ts: this.simTimeMs }) : { ok: false, reason: '无对应期货订单簿' };
         }
@@ -4373,6 +4486,7 @@
         }
 
         _runTradeParityAndStateReserve(prodId) {
+            if (this.isProductMarketClosed(prodId)) return;
             const env = this.macroEnv;
             const mon = this.macroMonetary;
             if (!env || !mon) return;
@@ -4927,7 +5041,8 @@
         getOrderBookSnapshot(marketId, prodId, levels = 50) {
             const book = this.spotBooks[this._bookKey(marketId, prodId)];
             const lv = Math.max(1, Math.min(MAX_BOOK_LEVELS, Number(levels) || 50));
-            if (!book) return { bids: [], asks: [], maxLevels: MAX_BOOK_LEVELS, bidLevels: 0, askLevels: 0, last: null, bidQty: 0, askQty: 0, trades: [], imbalance: 0.5, limitUp: null, limitDown: null, isLimitUpLocked: false, isLimitDownLocked: false, spread: null };
+            const marketClosed = this.isProductMarketClosed(prodId);
+            if (!book) return { bids: [], asks: [], maxLevels: MAX_BOOK_LEVELS, bidLevels: 0, askLevels: 0, last: null, bidQty: 0, askQty: 0, trades: [], imbalance: 0.5, limitUp: null, limitDown: null, isLimitUpLocked: false, isLimitDownLocked: false, marketClosed, spread: null };
             const bids = book.depth('buy', lv, 'PLAYER');
             const asks = book.depth('sell', lv, 'PLAYER');
             return {
@@ -4942,6 +5057,7 @@
                 imbalance: book.imbalance(5),
                 limitUp: book.limitUp, limitDown: book.limitDown, prevClose: book.prevClose,
                 isLimitUpLocked: book.isLimitUpLocked(), isLimitDownLocked: book.isLimitDownLocked(),
+                marketClosed,
                 trades: book.trades.slice(-14).reverse()
             };
         }
@@ -4949,7 +5065,8 @@
             const book = this.futBooks[prodId];
             const st = this.futuresState[prodId] || {};
             const lv = Math.max(1, Math.min(MAX_BOOK_LEVELS, Number(levels) || 50));
-            if (!book) return { bids: [], asks: [], maxLevels: MAX_BOOK_LEVELS, bidLevels: 0, askLevels: 0, last: null, bidQty: 0, askQty: 0, trades: [], basis: 0, markPrice: null, indexPrice: null, imbalance: 0.5, limitUp: null, limitDown: null, isLimitUpLocked: false, isLimitDownLocked: false, oi: 0 };
+            const marketClosed = this.isProductMarketClosed(prodId);
+            if (!book) return { bids: [], asks: [], maxLevels: MAX_BOOK_LEVELS, bidLevels: 0, askLevels: 0, last: null, bidQty: 0, askQty: 0, trades: [], basis: 0, markPrice: null, indexPrice: null, imbalance: 0.5, limitUp: null, limitDown: null, isLimitUpLocked: false, isLimitDownLocked: false, marketClosed, oi: 0 };
             const bids = book.depth('buy', lv, 'PLAYER');
             const asks = book.depth('sell', lv, 'PLAYER');
             return {
@@ -4966,6 +5083,7 @@
                 limitUp: book.limitUp, limitDown: book.limitDown, prevClose: book.prevClose,
                 oi: st.oi || 0,
                 isLimitUpLocked: book.isLimitUpLocked(), isLimitDownLocked: book.isLimitDownLocked(),
+                marketClosed,
                 trades: book.trades.slice(-14).reverse(),
                 basis: st.basis || 0,
                 dynamicMarginRate: st.dynamicMarginRate || 0.10,
@@ -5093,6 +5211,11 @@
                 Object.values(this.futBooks).forEach(b => b.cancelByOwner(ag.agentId, null, null, 'ADMIN'));
                 ag.futPositions = {};
             }
+            if (patch.clearInventory) {
+                Object.values(this.spotBooks).forEach(b => b.cancelByOwner(ag.agentId, 'sell', null, 'ADMIN'));
+                ag.inventory = {};
+                ag.frozenInventory = {};
+            }
             if (patch.inventorySet && typeof patch.inventorySet === 'object') {
                 Object.entries(patch.inventorySet).forEach(([pid, rawQ]) => {
                     const q = Math.floor(Number(rawQ));
@@ -5214,6 +5337,7 @@
         MAX_BOOK_LEVELS,
         FUTURES_DELIVERY_CYCLE_DAYS,
         INITIAL_AGENT_CAPITAL,
+        ALL_SEED_PRODUCT_IDS,
         DEFAULT_SIM_CONFIG,
         getNextUnifiedDeliveryDay,
         TYPE_LABELS,

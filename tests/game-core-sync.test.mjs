@@ -38,6 +38,8 @@ test('1. Initial state has exact 17 crops, 32/1000 unlocked plots, ¥500 cash, 2
   assert.strictEqual(core.state.cash, 500);
   assert.strictEqual(core.state.playerCanPlant, true);
   assert.strictEqual(core.state.simConfig.futuresDeliveryCycleDays, 30);
+  assert.strictEqual(core.state.simConfig.closedProducts.length, 17);
+  assert.ok(core.state.simConfig.closedProducts.includes('seed_wheat'));
   assert.strictEqual(core.state.plots.length, 1000);
   assert.strictEqual(core.state.plots.filter(p => p.unlocked).length, 32);
   assert.strictEqual(core.multiAgentMarket.agents.length, 240);
@@ -524,6 +526,62 @@ test('15. Fixed 30-day delivery cycle ignores custom days; T-3/T-2/T-1 reduces e
   core.processFuturesDailyCheck();
   assert.strictEqual(whWheat(), whBefore + 10, 'T-0 must physically deliver deliverable portion (10kg)');
   assert.strictEqual(core.state.futures.positions.length, 0, 'T-0 must force-liquidate remaining non-deliverable excess (16kg)');
+});
+
+test('16. Seed markets default closed; admin update_closed_products cancels orders, refunds assets, blocks trading, reopens, and migrateState defaults seeds closed', () => {
+  const core = new AuthoritativeGameCore();
+  core.adminAction('715202', 'cash');
+  const cash0 = core.state.cash;
+
+  // Fresh seed market is closed by default
+  assert.strictEqual(core.isProductMarketClosed('seed_wheat'), true);
+  const seedTry = core.submitSpotOrder({ marketId: 'local', productId: 'seed_wheat', side: 'buy', type: 'MARKET', qty: 5 });
+  assert.strictEqual(seedTry.ok, false);
+  assert.strictEqual(core.state.cash, cash0, 'Closed seed order must not deduct cash');
+  const seedBook = core.executeQuery('book_snapshot', { isFutures: false, marketId: 'local', productId: 'seed_wheat', levels: 50 });
+  assert.strictEqual(seedBook.data.marketClosed, true);
+  assert.strictEqual(seedBook.data.bids.length, 0);
+  assert.strictEqual(seedBook.data.asks.length, 0);
+
+  // Place resting Spot buy & Futures buy orders on open wheat market
+  const sRest = core.submitSpotOrder({ marketId: 'local', productId: 'wheat', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 1.00, qty: 10 });
+  const fRest = core.submitFuturesOrder({ productId: 'wheat', side: 'buy', type: 'LIMIT', tif: 'GTC', price: 1.00, qty: 100, marginRate: 0.20 });
+  assert.strictEqual(sRest.ok, true);
+  assert.strictEqual(fRest.ok, true);
+  assert.ok(core.state.spotLimitOrders.length >= 1);
+  assert.ok(core.state.futures.openOrders.length >= 1);
+  const cashBeforeClose = core.state.cash;
+
+  // Admin closes wheat market -> cancels resting orders, refunds frozen cash, clears books, blocks player & agents
+  const closeRes = core.adminAction('715202', 'update_closed_products', { productId: 'wheat', closed: true });
+  assert.strictEqual(closeRes.ok, true);
+  assert.strictEqual(core.isProductMarketClosed('wheat'), true);
+  assert.strictEqual(core.state.spotLimitOrders.filter(o => o.productId === 'wheat').length, 0);
+  assert.strictEqual(core.state.futures.openOrders.filter(o => o.productId === 'wheat').length, 0);
+  assert.ok(core.state.cash > cashBeforeClose, 'Closing market must refund frozen cash from canceled resting orders');
+
+  const wSpotBlock = core.submitSpotOrder({ marketId: 'local', productId: 'wheat', side: 'buy', type: 'MARKET', qty: 1 });
+  const wFutBlock = core.submitFuturesOrder({ productId: 'wheat', side: 'buy', type: 'MARKET', qty: 100, marginRate: 0.20 });
+  assert.strictEqual(wSpotBlock.ok, false);
+  assert.strictEqual(wFutBlock.ok, false);
+  const agentTry = core.multiAgentMarket._submitAgentSpotOrder(core.multiAgentMarket.activeFunds[0], 'local', 'wheat', { side: 'buy', type: 'MARKET', qty: 1 });
+  assert.strictEqual(agentTry, null);
+
+  // Admin reopens wheat & opens all seeds -> restores book depth & allows trading
+  assert.strictEqual(core.adminAction('715202', 'update_closed_products', { productId: 'wheat', closed: false }).ok, true);
+  assert.strictEqual(core.isProductMarketClosed('wheat'), false);
+  const wBookReopen = core.executeQuery('book_snapshot', { isFutures: false, marketId: 'local', productId: 'wheat', levels: 50 });
+  assert.strictEqual(wBookReopen.data.marketClosed, false);
+  assert.ok(wBookReopen.data.bids.length > 0 || wBookReopen.data.asks.length > 0);
+
+  assert.strictEqual(core.adminAction('715202', 'update_closed_products', { preset: 'open_all_seeds' }).ok, true);
+  assert.strictEqual(core.isProductMarketClosed('seed_wheat'), false);
+  assert.strictEqual(core.state.simConfig.closedProducts.length, 0);
+
+  // migrateState on legacy save without simConfig.closedProducts defaults all 17 seeds closed
+  const migrated = core.migrateState({ cash: 500, simConfig: { cropDeathBaseProb: 0.05 } });
+  assert.strictEqual(migrated.simConfig.closedProducts.length, 17);
+  assert.ok(migrated.simConfig.closedProducts.includes('seed_wheat'));
 });
 
 console.log(`\nALL ${passed} CLOUD CORE & DELTA-SYNC TESTS PASSED!`);

@@ -1334,6 +1334,50 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; }
   max-height: 90vh;
   overflow-y: auto;
 }
+.market-closed-banner {
+  background: rgba(217, 54, 62, 0.16);
+  border: 1px solid rgba(255, 107, 107, 0.52);
+  color: #ffb4b4;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+}
+.admin-market-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.admin-market-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: #0a1b14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+.admin-market-card.closed {
+  background: rgba(74, 18, 22, 0.45);
+  border-color: rgba(255, 107, 107, 0.42);
+}
+.admin-market-card .adm-mc-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.admin-market-card .adm-mc-meta b {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 [data-device="mobile"][data-orientation="landscape"] #auth-overlay {
   padding: 6px 12px;
 }

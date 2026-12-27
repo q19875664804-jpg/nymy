@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { CLOBOrderBook, EXCHANGE_FEES, toTicks, fromTicks, round2, getNextUnifiedDeliveryDay } = require('../js/matching-engine.js');
+const { CLOBOrderBook, EXCHANGE_FEES, toTicks, fromTicks, round2, getNextUnifiedDeliveryDay, ALL_SEED_PRODUCT_IDS } = require('../js/matching-engine.js');
 
 let passed = 0;
 function test(name, fn) {
@@ -589,6 +589,7 @@ test('16. Real NPC bankruptcy cancels resting orders and blocks future orders', 
 // 17. Virtual Farmer Organic Daily Harvest (zero mid-tick printing)
 test('17. Virtual farmer grows & harvests real physical crops only on daily reset', () => {
     const game = createMockGame();
+    game.state.simConfig = { closedProducts: [] };
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
     const farmer = mkt.agents.find(a => a.type === 'farmer');
@@ -1386,7 +1387,7 @@ test('33. Persistent forced liquidation eats partial/arriving book depth until 1
 // 34. Farmer zero-conjuring: must purchase seeds and grow crops through real plots before harvesting
 test('34. Farmers start with zero free crops, buy paid seeds, grow plots across days, and broke farmers conjure nothing', () => {
     const game = createFourMarketGame();
-    game.state.simConfig = { cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0, seedDropProb0: 0, seedDropProb1: 1, seedDropProb2: 0 };
+    game.state.simConfig = { cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0, seedDropProb0: 0, seedDropProb1: 1, seedDropProb2: 0, closedProducts: [] };
     // Ensure fresh farmers have zero pre-granted crop inventory and real plots backed by paid seeds
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
@@ -1530,7 +1531,8 @@ test('36. All 240 agents start at ¥500, harvest drops 0-2 seeds, crop death wor
     const game = createFourMarketGame();
     game.state.simConfig = {
         seedDropProb0: 0, seedDropProb1: 0, seedDropProb2: 1,
-        cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0
+        cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0,
+        closedProducts: []
     };
     const mkt = new MultiAgentMarket(game);
     mkt.bootstrap();
@@ -1562,7 +1564,8 @@ test('36. All 240 agents start at ¥500, harvest drops 0-2 seeds, crop death wor
     // Crop death probability 1.0 kills planted crop on daily reset (0 seeds/cash so farmer cannot replant same day)
     game.state.simConfig = {
         seedDropProb0: 1, seedDropProb1: 0, seedDropProb2: 0,
-        cropDeathBaseProb: 1, cropDeathStressBonus: 0, cropDeathMaxProb: 1
+        cropDeathBaseProb: 1, cropDeathStressBonus: 0, cropDeathMaxProb: 1,
+        closedProducts: []
     };
     farmer.inventory = {};
     farmer.frozenInventory = {};
@@ -1581,7 +1584,8 @@ test('36. All 240 agents start at ¥500, harvest drops 0-2 seeds, crop death wor
     // Admin updateAgentAdmin enables planting on a market_maker; disabling blocks planting
     game.state.simConfig = {
         seedDropProb0: 0, seedDropProb1: 1, seedDropProb2: 0,
-        cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0
+        cropDeathBaseProb: 0, cropDeathStressBonus: 0, cropDeathMaxProb: 0,
+        closedProducts: []
     };
     const mm = mkt.activeMarketMakers[0];
     const upd = mkt.updateAgentAdmin(mm.agentId, {
@@ -1719,6 +1723,100 @@ test('37. Unified 30-day delivery locks custom days, reduces excess at T-3/T-2/T
     assert.strictEqual(testLong.futPositions.wheat, undefined);
     // 5% fee on 16kg @ ¥10.00 = ¥8 each -> ¥16 total into insuranceFund
     assert.strictEqual(game.state.futures.insuranceFund, ins0 + 16);
+});
+
+// 38. Closed product markets: all 17 seeds default closed, zero-leak blocking incl. seed station & reserve, custom close/reopen, clearInventory
+test('38. All 17 seed markets default closed, block player/agent/seed-station/parity, custom close refunds & reopen restores, clearInventory works', () => {
+    assert.strictEqual(ALL_SEED_PRODUCT_IDS.length, 17);
+    const game = createFourMarketGame();
+    game.getAllMarketProductIds = () => ['wheat', 'corn', 'rice', 'seed_wheat'];
+    ['local', 'city', 'port', 'factory'].forEach(m => {
+        game.state.markets[m].currentPrices.seed_wheat = 15;
+        game.state.markets[m].yesterdayPrices.seed_wheat = 15;
+    });
+    const mkt = new MultiAgentMarket(game);
+    mkt.bootstrap();
+
+    // Default closure of seed_wheat
+    assert.strictEqual(mkt.isProductMarketClosed('seed_wheat'), true);
+    const sSeedSnap = mkt.getOrderBookSnapshot('local', 'seed_wheat', 50);
+    assert.strictEqual(sSeedSnap.marketClosed, true);
+    assert.strictEqual(sSeedSnap.bids.length, 0);
+    assert.strictEqual(sSeedSnap.asks.length, 0);
+
+    const pSeedTry = mkt.submitPlayerSpotOrder('local', 'seed_wheat', { side: 'buy', type: 'MARKET', qty: 5 });
+    assert.strictEqual(pSeedTry.ok, false);
+    assert.strictEqual(pSeedTry.status, 'REJECTED_MARKET_CLOSED');
+
+    const buyer = mkt.activeFunds[0];
+    const seller = mkt.activeMerchants[0];
+    const farmer = mkt.activeFarmers[0];
+    farmer.cash = 5000;
+    assert.strictEqual(mkt._submitAgentSpotOrder(buyer, 'local', 'seed_wheat', { side: 'buy', type: 'MARKET', qty: 5 }), null);
+    assert.strictEqual(mkt._farmerBuySeeds(farmer, 'wheat', 5), 0, 'Closed seed market must also block seed-station fallback');
+
+    // Place resting Spot buy (buyer), Spot sell (seller), and Futures buy (buyer) on open wheat market
+    buyer.cash = 5000;
+    seller.inventory.wheat = 50;
+    seller.frozenInventory.wheat = 0;
+    mkt.spotBooks['local|wheat'].bids = [];
+    mkt.spotBooks['local|wheat'].asks = [];
+    mkt.futBooks.wheat.bids = [];
+    mkt.futBooks.wheat.asks = [];
+    buyer.frozenCash = 0;
+    const bCashBefore = buyer.cash;
+    assert.ok(mkt._submitAgentSpotOrder(buyer, 'local', 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 2.00, qty: 10 })?.ok);
+    assert.ok(mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.90, qty: 10 })?.ok);
+    assert.ok(mkt._submitAgentFutOrder(buyer, 'wheat', { side: 'buy', type: 'LIMIT', tif: 'GTC', price: 2.00, qty: 20, positionAction: 'open', marginRate: 0.20, isFullBudget: true })?.ok);
+    assert.ok(buyer.frozenCash > 0);
+    assert.strictEqual(seller.frozenInventory.wheat, 10);
+
+    // Custom close wheat -> cancels resting orders, refunds frozenCash & frozenInventory, blocks player/agent/parity
+    game.state.simConfig = { closedProducts: [...ALL_SEED_PRODUCT_IDS, 'wheat'] };
+    mkt.enforceClosedProducts();
+
+    const wSpotClosed = mkt.getOrderBookSnapshot('local', 'wheat', 50);
+    const wFutClosed = mkt.getFuturesBookSnapshot('wheat', 50);
+    assert.strictEqual(wSpotClosed.marketClosed, true);
+    assert.strictEqual(wSpotClosed.bids.length, 0);
+    assert.strictEqual(wSpotClosed.asks.length, 0);
+    assert.strictEqual(wFutClosed.marketClosed, true);
+    assert.strictEqual(wFutClosed.bids.length, 0);
+    assert.strictEqual(wFutClosed.asks.length, 0);
+    assert.strictEqual(buyer.frozenCash, 0, 'Closing market must refund buyer frozenCash');
+    assert.strictEqual(buyer.cash, bCashBefore, 'Buyer cash must be fully refunded after close');
+    assert.strictEqual(seller.frozenInventory.wheat, 0, 'Closing market must unfreeze seller inventory');
+
+    assert.strictEqual(mkt.submitPlayerSpotOrder('local', 'wheat', { side: 'buy', type: 'MARKET', qty: 1 }).status, 'REJECTED_MARKET_CLOSED');
+    assert.strictEqual(mkt.submitPlayerFuturesOrder('wheat', { side: 'buy', type: 'MARKET', qty: 10 }).status, 'REJECTED_MARKET_CLOSED');
+    assert.strictEqual(mkt._submitAgentSpotOrder(buyer, 'local', 'wheat', { side: 'buy', type: 'MARKET', qty: 1 }), null);
+    assert.strictEqual(mkt._submitAgentFutOrder(buyer, 'wheat', { side: 'buy', type: 'MARKET', qty: 10 }), null);
+
+    const imp0 = mkt.macroEnv.totalImports || 0;
+    const res0 = mkt.macroMonetary.stateReserveBuys || 0;
+    mkt.spotBooks['port|wheat'].lastTradePrice = 100;
+    mkt._runTradeParityAndStateReserve('wheat');
+    assert.strictEqual(mkt.macroEnv.totalImports || 0, imp0, 'Closed market must block external imports');
+    assert.strictEqual(mkt.macroMonetary.stateReserveBuys || 0, res0, 'Closed market must block state reserve');
+
+    // Reopen wheat -> restores depth & allows trading
+    game.state.simConfig = { closedProducts: [...ALL_SEED_PRODUCT_IDS] };
+    mkt.reopenProductMarkets(['wheat']);
+    const wSpotOpen = mkt.getOrderBookSnapshot('local', 'wheat', 50);
+    const wFutOpen = mkt.getFuturesBookSnapshot('wheat', 50);
+    assert.strictEqual(wSpotOpen.marketClosed, false);
+    assert.strictEqual(wFutOpen.marketClosed, false);
+    assert.ok(wSpotOpen.bids.length > 0 || wSpotOpen.asks.length > 0, 'Reopened spot book must restore depth');
+    assert.ok(wFutOpen.bids.length > 0 || wFutOpen.asks.length > 0, 'Reopened futures book must restore depth');
+
+    // clearInventory cancels sell orders and wipes inventory/frozenInventory cleanly
+    seller.inventory.wheat = 25;
+    seller.frozenInventory.wheat = 0;
+    mkt._submitAgentSpotOrder(seller, 'local', 'wheat', { side: 'sell', type: 'LIMIT', tif: 'GTC', price: 10.90, qty: 10 });
+    const clr = mkt.updateAgentAdmin(seller.agentId, { clearInventory: true });
+    assert.strictEqual(clr.ok, true);
+    assert.strictEqual(Object.keys(seller.inventory).length, 0);
+    assert.strictEqual(Object.keys(seller.frozenInventory).length, 0);
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

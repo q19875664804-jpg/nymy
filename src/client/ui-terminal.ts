@@ -90,7 +90,9 @@ export class TerminalUI {
 
   private adminUnlocked = false;
   private adminPass = '';
-  private adminSubTab: 'player' | 'probs' | 'agents' = 'player';
+  private adminSubTab: 'player' | 'probs' | 'markets' | 'agents' = 'player';
+  private adminMarketCat: 'all' | 'seed' | 'crop' | 'processed' | 'tool' = 'all';
+  private adminMarketSearch = '';
   private adminRoleFilter = 'all';
   private adminSearch = '';
   private adminPage = 0;
@@ -649,6 +651,14 @@ export class TerminalUI {
 
   private _renderBookHtml(book: OrderBookSnapshot | null, kind: 'spot' | 'fut'): string {
     if (!book) return '<div class="muted" style="padding:12px;text-align:center">正在加载最高500档深度...</div>';
+    if (book.marketClosed) {
+      return `
+        <div class="market-closed-banner" style="margin:12px 0;padding:14px 10px">
+          <b>⛔ 市场已暂停交易（挂单已清空）</b><br/>
+          <small>管理员已关闭该商品交易，玩家与模拟交易者均无法买卖或获取。</small>
+        </div>
+      `;
+    }
     const asks = [...book.asks].reverse();
     const imb = Math.round((book.imbalance ?? 0.5) * 100);
     const band = book.limitUp != null && book.limitDown == null
@@ -719,6 +729,8 @@ export class TerminalUI {
   private _renderMarketTab(st: Record<string, any>): void {
     const prods = this._getSpotProdList();
     if (!prods.includes(this.spotProductId)) this.spotProductId = prods[0];
+    const closedList: string[] = Array.isArray(st.simConfig?.closedProducts) ? st.simConfig.closedProducts : [];
+    const isClosed = closedList.includes(this.spotProductId);
     const stock = (st.warehouse.items || []).filter((x: WarehouseItem) => x.cropId === this.spotProductId).reduce((s: number, x: WarehouseItem) => s + Math.max(0, x.quantity - (x.reservedForContract || 0)), 0);
     const unit = getMarketUnit(this.spotProductId);
     const myPrice = this.spotBook?.last ?? st.marketPrices?.[this.spotMarketId]?.[this.spotProductId] ?? 10;
@@ -728,7 +740,7 @@ export class TerminalUI {
       <div class="row-between" style="margin-bottom:${mobile ? 5 : 8}px">
         <div class="row">
           ${(['agri', 'processed', 'seeds', 'tools'] as const).map(c => `<button class="btn sm ${this.spotCategory === c ? 'active' : ''}" data-spot-cat="${c}">${{ agri: '原粮', processed: '加工品', seeds: '良种', tools: '农资' }[c]}</button>`).join('')}
-          <select id="spot-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.spotProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)}</option>`).join('')}</select>
+          <select id="spot-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.spotProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)}${closedList.includes(id) ? ' [已停市]' : ''}</option>`).join('')}</select>
           <button class="btn sm" id="btn-spot-preview-3d">🔍 3D模型</button>
         </div>
         <div class="row">
@@ -773,6 +785,7 @@ export class TerminalUI {
           ${(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] as const).map(t => `<button class="btn sm ${this.spotOrderType === t ? 'active' : ''}" data-spot-ot="${t}">${{ MARKET: '市价', LIMIT: '限价', STOP_MARKET: '条件市', STOP_LIMIT: '条件限' }[t]}</button>`).join('')}
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
+          ${isClosed ? '<div class="market-closed-banner">⛔ 该商品市场交易已暂时关闭，玩家与模拟交易者均无法买卖或获取</div>' : ''}
           ${this.spotOrderType === 'LIMIT' ? `<label class="row-between"><span>限价</span><input id="spot-price" type="number" step="0.01" value="${esc(spotPxVal)}"/></label>
           <label class="row-between"><span>TIF</span><select id="spot-tif">${(['GTC', 'IOC', 'FOK', 'POST_ONLY'] as const).map(tf => `<option value="${tf}" ${tf === spotTifVal ? 'selected' : ''}>${tf}</option>`).join('')}</select></label>` : ''}
           ${this.spotOrderType.startsWith('STOP') ? `<label class="row-between"><span>触发价</span><input id="spot-trigger" type="number" step="0.01" value="${esc(spotTrigVal)}"/></label>
@@ -785,8 +798,8 @@ export class TerminalUI {
             <button class="btn sm" data-sq="half">半仓买</button><button class="btn sm" data-sq="full">满仓买</button><button class="btn sm" data-sq="all">全仓卖</button>
           </div>
           <div class="row" style="margin-top:2px">
-            <button class="btn up" style="flex:1" id="btn-spot-buy">买入 ${getProductName(this.spotProductId)}</button>
-            <button class="btn down" style="flex:1" id="btn-spot-sell">卖出</button>
+            <button class="btn up" style="flex:1" id="btn-spot-buy" ${isClosed ? 'disabled' : ''}>买入 ${getProductName(this.spotProductId)}</button>
+            <button class="btn down" style="flex:1" id="btn-spot-sell" ${isClosed ? 'disabled' : ''}>卖出</button>
           </div>
           <div class="muted" style="font-size:10px">Maker 0.05% · Taker 0.10% + 区域运费 · 现货仅设 +10% 涨停（已取消跌停）· 市价单与强平单均以对手价1挂限价单持续追价直至全部成交 · 最高 500 档</div>
         </div>
@@ -1043,6 +1056,8 @@ export class TerminalUI {
 
   private _renderFuturesTab(st: Record<string, any>): void {
     const prods = getAllFuturesProductIds();
+    const closedList: string[] = Array.isArray(st.simConfig?.closedProducts) ? st.simConfig.closedProducts : [];
+    const isClosed = closedList.includes(this.futProductId);
     const myPrice = this.futBook?.last ?? st.futures?.quotes?.[this.futProductId]?.price ?? 15;
     const mobile = this.isMobile();
     const isCross = st.futures?.marginMode === 'cross';
@@ -1057,7 +1072,7 @@ export class TerminalUI {
     const headerHtml = `
       <div class="row-between" style="margin-bottom:${mobile ? 6 : 8}px">
         <div class="row">
-          <select id="fut-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.futProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)} 期货 (100kg/手)</option>`).join('')}</select>
+          <select id="fut-prod-sel">${prods.map(id => `<option value="${id}" ${id === this.futProductId ? 'selected' : ''}>${getProductIcon(id)} ${getProductName(id)} 期货 (100kg/手)${closedList.includes(id) ? ' [已停市]' : ''}</option>`).join('')}</select>
           <span class="badge">档位: <select id="fut-lv-sel">${[10, 20, 50, 100, 200, 500].map(l => `<option value="${l}" ${l === this.futLevels ? 'selected' : ''}>${l}档</option>`).join('')}</select></span>
           <div class="margin-mode-toggle" title="全仓模式使用账户全部资金共担浮盈亏，亏完才会强平">
             <button class="btn sm ${!isCross ? 'active' : ''}" data-fut-mm="isolated">逐仓</button>
@@ -1104,6 +1119,7 @@ export class TerminalUI {
           ${(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] as const).map(t => `<button class="btn sm ${this.futOrderType === t ? 'active' : ''}" data-fut-ot="${t}">${{ MARKET: '市价', LIMIT: '限价', STOP_MARKET: '条件市', STOP_LIMIT: '条件限' }[t]}</button>`).join('')}
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
+          ${isClosed ? '<div class="market-closed-banner">⛔ 该商品市场交易已暂时关闭，玩家与模拟交易者均无法买卖或获取</div>' : ''}
           <div class="short-stock-hint">🔓 双向自由交易：开空无需预先持有现货，但到期必须实物交割（当前仓库 <b id="fut-stock-val">${availStock}kg</b>）</div>
           <label class="row-between"><span>杠杆保证金</span><select id="fut-margin"><option value="0.5" ${futMarginVal === '0.5' ? 'selected' : ''}>50% (2x)</option><option value="0.2" ${futMarginVal === '0.2' ? 'selected' : ''}>20% (5x)</option><option value="0.1" ${futMarginVal === '0.1' ? 'selected' : ''}>10% (10x)</option><option value="0.05" ${futMarginVal === '0.05' ? 'selected' : ''}>5% (20x)</option><option value="0.03" ${futMarginVal === '0.03' ? 'selected' : ''}>3% (33x)</option></select></label>
           <div class="row-between"><span>统一交割日</span><span class="fixed-delivery-pill mono">固定 30 天 · 下次 D${nextDelivDay} (剩 ${delivLeft} 天)</span></div>
@@ -1116,8 +1132,8 @@ export class TerminalUI {
             <button class="btn sm" data-fl="1">1手</button><button class="btn sm" data-fl="5">5手</button><button class="btn sm" data-fl="10">10手</button><button class="btn sm" data-fl="50">50手</button>
           </div>
           <div class="row">
-            <button class="btn up" style="flex:1" id="btn-fut-long">买入开多</button>
-            <button class="btn down" style="flex:1" id="btn-fut-short">卖出开空</button>
+            <button class="btn up" style="flex:1" id="btn-fut-long" ${isClosed ? 'disabled' : ''}>买入开多</button>
+            <button class="btn down" style="flex:1" id="btn-fut-short" ${isClosed ? 'disabled' : ''}>卖出开空</button>
           </div>
         </div>
       </div>
@@ -1531,8 +1547,11 @@ export class TerminalUI {
   private _renderAdminBackendPanel(st: Record<string, any>): string {
     const sc = st.simConfig || {
       seedDropProb0: 0.35, seedDropProb1: 0.45, seedDropProb2: 0.20,
-      cropDeathBaseProb: 0.03, cropDeathStressBonus: 0.06, cropDeathMaxProb: 0.35
+      cropDeathBaseProb: 0.03, cropDeathStressBonus: 0.06, cropDeathMaxProb: 0.35,
+      closedProducts: []
     };
+    const closedList: string[] = Array.isArray(sc.closedProducts) ? sc.closedProducts : [];
+    const closedSet = new Set(closedList);
     const allProds = getAllMarketProductIds();
     const unlockedCount = (st.plots || []).filter((p: PlotState) => p.unlocked).length || 32;
     const canPlant = st.playerCanPlant !== false;
@@ -1548,6 +1567,7 @@ export class TerminalUI {
       <div class="admin-tabs">
         <button class="btn sm ${this.adminSubTab === 'player' ? 'active' : ''}" data-adm-tab="player" type="button">玩家与全服</button>
         <button class="btn sm ${this.adminSubTab === 'probs' ? 'active' : ''}" data-adm-tab="probs" type="button">种植概率配置</button>
+        <button class="btn sm ${this.adminSubTab === 'markets' ? 'active' : ''}" data-adm-tab="markets" type="button">市场交易开关 (已关 ${closedList.length})</button>
         <button class="btn sm ${this.adminSubTab === 'agents' ? 'active' : ''}" data-adm-tab="agents" type="button">模拟账户与做市商</button>
       </div>
     `;
@@ -1610,6 +1630,59 @@ export class TerminalUI {
       `;
     }
 
+    if (this.adminSubTab === 'markets') {
+      const catOf = (pid: string): 'seed' | 'crop' | 'processed' | 'tool' => {
+        if (isSeedItem(pid)) return 'seed';
+        if (isToolItem(pid)) return 'tool';
+        if (CROPS_CONFIG[pid]) return 'crop';
+        if (PROCESSED_GOODS_CONFIG[pid]) return 'processed';
+        return 'crop';
+      };
+      const kw = this.adminMarketSearch.trim().toLowerCase();
+      const filtered = allProds.filter(pid => {
+        if (this.adminMarketCat !== 'all' && catOf(pid) !== this.adminMarketCat) return false;
+        if (kw) {
+          const name = getProductName(pid).toLowerCase();
+          if (!name.includes(kw) && !pid.toLowerCase().includes(kw)) return false;
+        }
+        return true;
+      });
+      const catLabels: Array<['all' | 'seed' | 'crop' | 'processed' | 'tool', string]> = [
+        ['all', '全部'], ['seed', '良种 (17)'], ['crop', '原粮'], ['processed', '加工品'], ['tool', '农资']
+      ];
+      return `
+        ${tabsHtml}
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px">
+          关闭某个商品交易后，会立即撤销该商品现货与期货盘口所有挂单（退回冻结资金/库存），玩家与所有模拟交易者（含种子站兜底、进出口平价与国储）均无法参与交易或获取。当前已停市 <b>${closedList.length}/${allProds.length}</b> 种商品。
+        </div>
+        <div class="admin-batch-bar">
+          <button class="btn sm danger" data-adm-mpreset="close_all_seeds" type="button">关闭全部种子市场</button>
+          <button class="btn sm primary" data-adm-mpreset="open_all_seeds" type="button">开启全部种子市场</button>
+          <button class="btn sm" data-adm-mpreset="open_all" type="button">全部开启</button>
+          <button class="btn sm danger" data-adm-mpreset="close_all" type="button">全部关闭</button>
+        </div>
+        <div class="row" style="margin:6px 0">
+          ${catLabels.map(([c, lbl]) => `<button class="btn sm ${this.adminMarketCat === c ? 'active' : ''}" data-adm-mcat="${c}" type="button">${lbl}</button>`).join('')}
+          <input id="inp-adm-msearch" type="text" value="${esc(this.adminMarketSearch)}" placeholder="搜索商品名称 / ID" style="flex:1;min-width:120px"/>
+          <button class="btn sm primary" id="btn-adm-mfilter" type="button">筛选</button>
+        </div>
+        <div class="admin-market-grid">
+          ${filtered.map(pid => {
+            const isC = closedSet.has(pid);
+            return `
+              <div class="admin-market-card ${isC ? 'closed' : ''}">
+                <div class="adm-mc-meta">
+                  <b>${getProductIcon(pid)} ${esc(getProductName(pid))}</b>
+                  <small class="muted">${esc(pid)} · ${isC ? '<span class="red">🔴 已停市</span>' : '<span class="green">🟢 交易中</span>'}</small>
+                </div>
+                <button class="btn sm ${isC ? 'primary' : 'danger'}" data-adm-mtoggle="${esc(pid)}" data-adm-mclosed="${isC ? '0' : '1'}" type="button">${isC ? '恢复' : '关闭'}</button>
+              </div>
+            `;
+          }).join('') || '<div class="muted">无匹配商品</div>'}
+        </div>
+      `;
+    }
+
     const totalPages = Math.max(1, Math.ceil((this.adminAgentsData.total || 0) / 15));
     const items = this.adminAgentsData.items || [];
     return `
@@ -1625,6 +1698,8 @@ export class TerminalUI {
         <button class="btn sm accent" id="btn-adm-batch-cash" type="button">设资金</button>
         <button class="btn sm" id="btn-adm-batch-plant-on" type="button">全开种植</button>
         <button class="btn sm danger" id="btn-adm-batch-plant-off" type="button">全关种植</button>
+        <button class="btn sm danger" id="btn-adm-batch-clear-plots" type="button">清在田作物</button>
+        <button class="btn sm danger" id="btn-adm-batch-clear-inv" type="button">清现货库存</button>
         <button class="btn sm primary" id="btn-adm-batch-revive" type="button">全复活</button>
       </div>
       ${this.adminAgentsLoading
@@ -1723,6 +1798,37 @@ export class TerminalUI {
       }).catch(() => {});
     });
 
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm-mpreset]').forEach(b => b.onclick = async () => {
+      const preset = b.dataset.admMpreset;
+      if (preset === 'close_all' && !confirm('确认关闭全部商品市场交易？所有现货与期货挂单将被撤销！')) return;
+      try {
+        await this.net.action('admin', { password: this.adminPass, op: 'update_closed_products', preset });
+        this.render();
+      } catch {}
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm-mcat]').forEach(b => b.onclick = () => {
+      this.adminMarketCat = b.dataset.admMcat as any;
+      this.render();
+    });
+    document.getElementById('btn-adm-mfilter')?.addEventListener('click', () => {
+      this.adminMarketSearch = (document.getElementById('inp-adm-msearch') as HTMLInputElement)?.value || '';
+      this.render();
+    });
+    document.getElementById('inp-adm-msearch')?.addEventListener('keydown', e => {
+      if ((e as KeyboardEvent).key === 'Enter') {
+        this.adminMarketSearch = (document.getElementById('inp-adm-msearch') as HTMLInputElement)?.value || '';
+        this.render();
+      }
+    });
+    this.bodyEl.querySelectorAll<HTMLElement>('[data-adm-mtoggle]').forEach(b => b.onclick = async () => {
+      const productId = b.dataset.admMtoggle;
+      const closed = b.dataset.admMclosed === '1';
+      try {
+        await this.net.action('admin', { password: this.adminPass, op: 'update_closed_products', productId, closed });
+        this.render();
+      } catch {}
+    });
+
     document.getElementById('sel-adm-role')?.addEventListener('change', e => {
       this.adminRoleFilter = (e.target as HTMLSelectElement).value;
       this.adminPage = 0;
@@ -1766,6 +1872,12 @@ export class TerminalUI {
     });
     document.getElementById('btn-adm-batch-plant-on')?.addEventListener('click', () => batchApply({ canPlant: true }));
     document.getElementById('btn-adm-batch-plant-off')?.addEventListener('click', () => batchApply({ canPlant: false }));
+    document.getElementById('btn-adm-batch-clear-plots')?.addEventListener('click', () => {
+      if (confirm('确认清空当前筛选角色的所有在田作物？')) batchApply({ clearPlots: true });
+    });
+    document.getElementById('btn-adm-batch-clear-inv')?.addEventListener('click', () => {
+      if (confirm('确认清空当前筛选角色的所有现货库存并撤回卖单？')) batchApply({ clearInventory: true });
+    });
     document.getElementById('btn-adm-batch-revive')?.addEventListener('click', () => batchApply({ status: 'ACTIVE' }));
 
     this.bodyEl.querySelectorAll<HTMLElement>('[data-adm-edit]').forEach(b => b.onclick = async () => {

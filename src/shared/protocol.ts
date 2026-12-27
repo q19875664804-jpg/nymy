@@ -71,6 +71,7 @@ export interface OrderBookSnapshot {
   prevClose: number | null;
   isLimitUpLocked: boolean;
   isLimitDownLocked: boolean;
+  marketClosed?: boolean;
   markPrice?: number | null;
   indexPrice?: number | null;
   oi?: number;

@@ -56,6 +56,9 @@ g.SEASONS = SEASONS;
 const MultiAgentMarketCtor = g.MultiAgentMarket;
 const EXCHANGE_FEES = g.EXCHANGE_FEES;
 const FUTURES_DELIVERY_CYCLE_DAYS: number = Number(g.FUTURES_DELIVERY_CYCLE_DAYS) || 30;
+const ALL_SEED_PRODUCT_IDS: string[] = Array.isArray(g.ALL_SEED_PRODUCT_IDS)
+  ? [...g.ALL_SEED_PRODUCT_IDS]
+  : SUPPLIES_CONFIG.seeds.map(s => s.id);
 const DEFAULT_SIM_CONFIG = g.DEFAULT_SIM_CONFIG || {
   seedDropProb0: 0.35,
   seedDropProb1: 0.45,
@@ -63,7 +66,8 @@ const DEFAULT_SIM_CONFIG = g.DEFAULT_SIM_CONFIG || {
   cropDeathBaseProb: 0.03,
   cropDeathStressBonus: 0.06,
   cropDeathMaxProb: 0.35,
-  futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS
+  futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS,
+  closedProducts: [...ALL_SEED_PRODUCT_IDS]
 };
 const getNextUnifiedDeliveryDayFn: (today: number) => number =
   typeof g.getNextUnifiedDeliveryDay === 'function'
@@ -135,10 +139,20 @@ export class AuthoritativeGameCore {
       if (Array.isArray(agentsState) && agentsState.length > 0) {
         this.multiAgentMarket.importAgentsState?.(agentsState);
       }
+      this.multiAgentMarket.enforceClosedProducts?.();
+      this._syncSpotOrdersState();
+      this._syncFuturesOrdersState();
       this.addLog(`云端多智能体撮合引擎已启动：240 位真实金融交易者（12类角色）· ${getAllMarketProductIds().length} 种商品 · 4 大区域市场 · 最高500档深度。`);
     } catch (e) {
       console.error('MultiAgentMarket init failed:', e);
     }
+  }
+
+  isProductMarketClosed(prodId: string): boolean {
+    if (!prodId) return false;
+    const list = this.state?.simConfig?.closedProducts;
+    if (!Array.isArray(list)) return ALL_SEED_PRODUCT_IDS.includes(prodId);
+    return list.includes(prodId);
   }
 
   getNextUnifiedDeliveryDay(today?: number): number {
@@ -554,7 +568,7 @@ export class AuthoritativeGameCore {
       time: { year: 1, seasonIndex: 0, day: 1, hour: 8, minute: 0, totalDaysPassed: 1, lastRealTimestamp: Date.now() },
       cash: 500,
       playerCanPlant: true,
-      simConfig: { ...DEFAULT_SIM_CONFIG, futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS },
+      simConfig: { ...DEFAULT_SIM_CONFIG, futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS, closedProducts: [...ALL_SEED_PRODUCT_IDS] },
       weather: { ...WEATHERS[0] },
       weatherForecast: [{ ...WEATHERS[0] }, { ...WEATHERS[1] }, { ...WEATHERS[2] }],
       plots: this.createInitialPlots(TOTAL_PLOTS, INITIAL_UNLOCKED_PLOTS),
@@ -696,7 +710,11 @@ export class AuthoritativeGameCore {
     s.finance = { ...base.finance, ...(raw.finance || {}) };
     s.progression = { ...base.progression, ...(raw.progression || {}) };
     s.workerUpgrades = { ...base.workerUpgrades, ...(raw.workerUpgrades || {}) };
-    s.simConfig = { ...base.simConfig, ...(raw.simConfig || {}), futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS };
+    const rawClosed = raw.simConfig?.closedProducts;
+    const closedProducts = Array.isArray(rawClosed)
+      ? Array.from(new Set(rawClosed.map((x: any) => String(x || '')).filter(Boolean)))
+      : [...ALL_SEED_PRODUCT_IDS];
+    s.simConfig = { ...base.simConfig, ...(raw.simConfig || {}), futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS, closedProducts };
     s.playerCanPlant = raw.playerCanPlant !== false;
     if (!Array.isArray(s.plots) || s.plots.length < TOTAL_PLOTS) {
       const plots = Array.isArray(s.plots) ? [...s.plots] : [];
@@ -1682,6 +1700,11 @@ export class AuthoritativeGameCore {
     if (!this.multiAgentMarket) return { ok: false, error: '撮合引擎尚未就绪' };
     const marketId = payload.marketId || this.currentSpotMarketId;
     const prodId = payload.productId || this.currentSpotProductId;
+    if (this.isProductMarketClosed(prodId)) {
+      const msg = `${getProductName(prodId)} 市场交易已暂时关闭`;
+      this.notify(msg, 'error', 'error');
+      return { ok: false, error: msg };
+    }
     const side: 'buy' | 'sell' = payload.side === 'sell' ? 'sell' : 'buy';
     const type = String(payload.type || 'MARKET').toUpperCase();
     const tif = type === 'MARKET'
@@ -1896,6 +1919,11 @@ export class AuthoritativeGameCore {
   submitFuturesOrder(payload: Record<string, any>): { ok: boolean; data?: any; error?: string } {
     if (!this.multiAgentMarket) return { ok: false, error: '期货引擎未就绪' };
     const prodId = payload.productId || this.currentFutureProductId;
+    if (this.isProductMarketClosed(prodId)) {
+      const msg = `${getProductName(prodId)} 市场交易已暂时关闭`;
+      this.notify(msg, 'error', 'error');
+      return { ok: false, error: msg };
+    }
     const side: 'buy' | 'sell' = payload.side === 'sell' ? 'sell' : 'buy';
     const type = String(payload.type || 'MARKET').toUpperCase();
     const tif = type === 'MARKET'
@@ -2272,6 +2300,11 @@ export class AuthoritativeGameCore {
       const src = payload?.config || payload || {};
       const cur = { ...DEFAULT_SIM_CONFIG, ...(this.state.simConfig || {}) };
       const numOr = (v: any, fallback: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? clamp(Number(v), 0, 1) : fallback);
+      const validIds = new Set(getAllMarketProductIds());
+      const prevClosed: string[] = Array.isArray(cur.closedProducts) ? cur.closedProducts.map((x: any) => String(x)) : [...ALL_SEED_PRODUCT_IDS];
+      const nextClosed: string[] = Array.isArray(src.closedProducts)
+        ? Array.from(new Set(src.closedProducts.map((x: any) => String(x || '')).filter((id: string) => validIds.has(id))))
+        : prevClosed;
       this.state.simConfig = {
         seedDropProb0: numOr(src.seedDropProb0, cur.seedDropProb0),
         seedDropProb1: numOr(src.seedDropProb1, cur.seedDropProb1),
@@ -2279,12 +2312,69 @@ export class AuthoritativeGameCore {
         cropDeathBaseProb: numOr(src.cropDeathBaseProb, cur.cropDeathBaseProb),
         cropDeathStressBonus: numOr(src.cropDeathStressBonus, cur.cropDeathStressBonus),
         cropDeathMaxProb: numOr(src.cropDeathMaxProb, cur.cropDeathMaxProb),
-        futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS
+        futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS,
+        closedProducts: nextClosed
       };
+      if (Array.isArray(src.closedProducts)) {
+        const nextSet = new Set(nextClosed);
+        const reopened = prevClosed.filter(id => !nextSet.has(id));
+        this.multiAgentMarket?.enforceClosedProducts?.();
+        if (reopened.length > 0) this.multiAgentMarket?.reopenProductMarkets?.(reopened);
+        this._syncSpotOrdersState();
+        this._syncFuturesOrdersState();
+        this.markDirty('markets', 'futures', 'spotOrders', 'cash', 'warehouse');
+      }
       this.markDirty('simConfig');
-      this.addLog(`管理员更新种植概率配置：返种0/1/2=[${Math.round(this.state.simConfig.seedDropProb0 * 100)}%/${Math.round(this.state.simConfig.seedDropProb1 * 100)}%/${Math.round(this.state.simConfig.seedDropProb2 * 100)}%]，基础死亡率=${(this.state.simConfig.cropDeathBaseProb * 100).toFixed(1)}%`);
+      this.addLog(`管理员更新种植概率配置：返种0/1/2=[${Math.round(this.state.simConfig.seedDropProb0 * 100)}%/${Math.round(this.state.simConfig.seedDropProb1 * 100)}%/${Math.round(this.state.simConfig.seedDropProb2 * 100)}%]，基础死亡率=${(this.state.simConfig.cropDeathBaseProb * 100).toFixed(1)}%，停市商品=${nextClosed.length}种`);
       this.notify('已保存种植与种子掉落概率配置', 'success', 'click');
       return { ok: true, data: { simConfig: this.state.simConfig } };
+    }
+    if (op === 'update_closed_products') {
+      const allIds = getAllMarketProductIds();
+      const validIds = new Set(allIds);
+      const cur = { ...DEFAULT_SIM_CONFIG, ...(this.state.simConfig || {}) };
+      const prevClosed: string[] = Array.isArray(cur.closedProducts) ? cur.closedProducts.map((x: any) => String(x)) : [...ALL_SEED_PRODUCT_IDS];
+      let nextSet = new Set(prevClosed.filter(id => validIds.has(id)));
+      const preset = String(payload?.preset || '');
+      if (preset === 'close_all_seeds') {
+        ALL_SEED_PRODUCT_IDS.forEach(id => { if (validIds.has(id)) nextSet.add(id); });
+      } else if (preset === 'open_all_seeds') {
+        ALL_SEED_PRODUCT_IDS.forEach(id => nextSet.delete(id));
+      } else if (preset === 'close_all') {
+        allIds.forEach(id => nextSet.add(id));
+      } else if (preset === 'open_all') {
+        nextSet = new Set();
+      } else if (Array.isArray(payload?.closedProducts)) {
+        nextSet = new Set(payload.closedProducts.map((x: any) => String(x || '')).filter((id: string) => validIds.has(id)));
+      } else if (payload?.productId !== undefined) {
+        const pid = String(payload.productId || '');
+        if (!validIds.has(pid)) return { ok: false, error: `未知商品ID: ${pid}` };
+        if (payload.closed) nextSet.add(pid);
+        else nextSet.delete(pid);
+      } else {
+        return { ok: false, error: '请提供 closedProducts、productId+closed 或 preset 参数' };
+      }
+      const nextClosed = Array.from(nextSet);
+      const reopened = prevClosed.filter(id => !nextSet.has(id));
+      const newlyClosed = nextClosed.filter(id => !prevClosed.includes(id));
+      this.state.simConfig = {
+        ...cur,
+        futuresDeliveryCycleDays: FUTURES_DELIVERY_CYCLE_DAYS,
+        closedProducts: nextClosed
+      };
+      this.multiAgentMarket?.enforceClosedProducts?.();
+      if (reopened.length > 0) this.multiAgentMarket?.reopenProductMarkets?.(reopened);
+      this._syncSpotOrdersState();
+      this._syncFuturesOrdersState();
+      this.markDirty('simConfig', 'markets', 'futures', 'spotOrders', 'cash', 'warehouse');
+      const desc = preset
+        ? `预设 ${preset}`
+        : payload?.productId
+          ? `${getProductName(String(payload.productId))} ${payload.closed ? '已停市' : '已恢复交易'}`
+          : `停市 ${newlyClosed.length} / 恢复 ${reopened.length}`;
+      this.addLog(`管理员更新市场交易开关（${desc}），当前停市 ${nextClosed.length}/${allIds.length} 种商品`);
+      this.notify(`已更新市场交易开关（当前停市 ${nextClosed.length} 种）`, 'success', 'click');
+      return { ok: true, data: { closedProducts: nextClosed, newlyClosed, reopened } };
     }
     if (op === 'update_player') {
       const patch = payload?.patch || payload || {};
@@ -2303,6 +2393,17 @@ export class AuthoritativeGameCore {
             this.dirtyPlots.add(i);
           }
         }
+      }
+      if (patch.clearPlots) {
+        for (let i = 0; i < this.state.plots.length; i++) {
+          if (this.state.plots[i].crop) {
+            this.state.plots[i].crop = null;
+            this.dirtyPlots.add(i);
+          }
+        }
+      }
+      if (patch.clearInventory) {
+        this.state.warehouse.items = [];
       }
       if (patch.inventorySet && typeof patch.inventorySet === 'object') {
         for (const [pid, rawQ] of Object.entries(patch.inventorySet)) {
