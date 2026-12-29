@@ -1,12 +1,13 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # nymy Termux + Cloudflare Tunnel 一键部署
 # 服务器跑在本机 Termux，cloudflared 把 nymy.fuyongjian.ccwu.cc 转到本地 8787。
-# 玩家不在时农场/市场继续运行（NYMY_OFFLINE_TICK=1），空闲时零网络流量。
+# 2D 共享世界版：直接运行 Cloudflare 部署的 Worker 构建产物（scripts/termux-2d-server.mjs 垫片），
+# 存档为 $DATA_DIR 下 SQLite 文件；玩家不在时 alarm 离线 tick 继续推进世界。
 set -e
 
 HOSTNAME_FQDN="${NYMY_HOSTNAME:-nymy.fuyongjian.ccwu.cc}"
 TUNNEL_NAME="${NYMY_TUNNEL_NAME:-nymy-termux}"
-BRANCH="${NYMY_BRANCH:-muse-termux-tunnel-20261229}"
+BRANCH="${NYMY_BRANCH:-muse-termux-2d-20261230}"
 REPO_URL="https://github.com/q19875664804-jpg/nymy.git"
 APP_DIR="$HOME/nymy-server"
 DATA_DIR="$HOME/nymy-data"
@@ -26,10 +27,10 @@ else
   cd "$APP_DIR"
 fi
 
-echo "==> [3/6] 安装 npm 依赖并构建前端"
-npm install --include=dev
-npm run build
+echo "==> [3/6] 准备数据目录（2D 版零 npm 依赖，前端已预构建，无需 npm install/build）"
 mkdir -p "$DATA_DIR"
+# 管理员密码：环境变量 ADMIN_PASSWORD 优先；未设置时服务器首次启动自动生成
+# 并保存到 $DATA_DIR/admin-password.txt（权限 600），之后重启复用。
 
 echo "==> [4/6] Cloudflare Tunnel 授权与创建"
 # Termux 默认 DNS 是 8.8.8.8/8.8.4.4，大陆网络下 SRV 查询会被干扰，
@@ -80,7 +81,7 @@ termux-wake-lock 2>/dev/null || true
 [ -f "$DATA_DIR/tunnel.pid" ] && kill "\$(cat "$DATA_DIR/tunnel.pid")" 2>/dev/null || true
 sleep 1
 PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 \\
-  nohup node scripts/local-server.mjs > "$DATA_DIR/server.log" 2>&1 &
+  nohup node scripts/termux-2d-server.mjs > "$DATA_DIR/server.log" 2>&1 &
 echo \$! > "$DATA_DIR/server.pid"
 # http2 (TCP) survives mainland networks better than QUIC (UDP 7844)
 # --edge pins known anycast edge IPs: SRV discovery (_v2-origintunneld)
@@ -110,7 +111,7 @@ cat > "$APP_DIR/status-nymy.sh" <<EOS
 #!/data/data/com.termux/files/usr/bin/bash
 echo "本地健康检查:"; curl -s "http://127.0.0.1:$PORT/api/health" || echo "  服务器没响应"
 echo; echo "公网健康检查:"; curl -s "https://$HOSTNAME_FQDN/api/health" || echo "  公网没响应（隧道或 DNS 未生效）"
-echo; echo "存档文件:"; ls -lh "$DATA_DIR"/*.json 2>/dev/null || echo "  还没有存档"
+echo; echo "存档文件:"; ls -lh "$DATA_DIR"/*.sqlite "$DATA_DIR"/*.json 2>/dev/null || echo "  还没有存档"
 EOS
 
 cat > "$APP_DIR/update-nymy.sh" <<EOS
@@ -121,8 +122,6 @@ cd "$APP_DIR"
 mkdir -p "$HOME/nymy-backups"
 tar --warning=no-file-changed -czf "$HOME/nymy-backups/backup-\$(date +%Y%m%d-%H%M%S).tar.gz" -C "$HOME" nymy-data || true
 git pull --ff-only origin "$BRANCH"
-npm install --include=dev
-npm run build
 bash "$APP_DIR/start-nymy.sh"
 EOS
 chmod +x "$APP_DIR/start-nymy.sh" "$APP_DIR/stop-nymy.sh" "$APP_DIR/status-nymy.sh" "$APP_DIR/update-nymy.sh"
