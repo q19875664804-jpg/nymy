@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: nymy-test
+    runtime: node
+    plan: free
+    region: singapore
+    branch: muse-render-test-20261229
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: node scripts/local-server.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NYMY_DATA_DIR
+        value: /tmp/nymy-data

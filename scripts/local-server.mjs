@@ -36,7 +36,9 @@ const {
 
 const DIST = path.resolve('dist');
 const PORT = Number(process.env.PORT || 8787);
-const LOCAL_AUTH_FILE = process.env.NYMY_AUTH_FILE || '/tmp/nymy-local-auth.json';
+const DATA_DIR = process.env.NYMY_DATA_DIR || '/tmp/nymy-data';
+const LOCAL_AUTH_FILE = process.env.NYMY_AUTH_FILE || path.join(DATA_DIR, 'auth.json');
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 
 function loadAuthStore() {
   try {
@@ -85,11 +87,35 @@ const MIME = {
 };
 
 const farms = new Map();
+function farmFile(id) { return path.join(DATA_DIR, `farm-${id}.json`); }
+function saveFarm(id, core) {
+  try {
+    const agentsState = core.multiAgentMarket?.exportAgentsState?.() || null;
+    const tmp = farmFile(id) + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ state: core.state, agentsState }));
+    fs.renameSync(tmp, farmFile(id));
+    core.storageDirty = false;
+    core.heavyDirty = false;
+  } catch (e) { console.error('farm save failed', id, String(e)); }
+}
 function getFarm(id) {
   const safe = /^[a-zA-Z0-9_-]{3,48}$/.test(id || '') ? id : 'default-farm';
-  if (!farms.has(safe)) farms.set(safe, new AuthoritativeGameCore());
+  if (!farms.has(safe)) {
+    let core = null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(farmFile(safe), 'utf8'));
+      core = new AuthoritativeGameCore(raw.state || null, { agentsState: raw.agentsState || null });
+      core.checkOfflineProgress(Date.now());
+    } catch { core = new AuthoritativeGameCore(); }
+    farms.set(safe, core);
+  }
   return farms.get(safe);
 }
+// Periodic checkpoint: Render free tier disk is ephemeral, this only
+// survives process restarts within the same instance lifetime.
+setInterval(() => {
+  for (const [id, core] of farms) if (core.storageDirty) saveFarm(id, core);
+}, 30_000);
 
 const DEFAULT_SUB = {
   terminalOpen: false,
@@ -290,6 +316,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const body = JSON.parse(raw || '{}');
         const out = m[2] === 'action' ? core.executeAction(body.action, body.payload) : core.executeQuery(body.query, body.params);
+        if (m[2] === 'action' && out.ok) saveFarm(m[1], core);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(out));
       } catch (e) {
@@ -370,6 +397,7 @@ server.on('upgrade', (req, socket) => {
           wsSendText(socket, JSON.stringify({ type: 'rpc_result', reqId: msg.reqId, ok: out.ok, data: out.data, error: out.error }));
         } else if (msg.type === 'action') {
           const out = core.executeAction(msg.action, msg.payload || {});
+          if (out.ok && out.data?.fullReset) saveFarm(url.searchParams.get('farmId') || 'default-farm', core);
           wsSendText(socket, JSON.stringify({ type: 'rpc_result', reqId: msg.reqId, ok: out.ok, data: out.data, error: out.error }));
           if (out.data?.fullReset) sendSnap();
           else {
@@ -399,6 +427,6 @@ setInterval(() => {
   }
 }, 1000);
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`NYMY 3D Cloud Local Preview running at http://127.0.0.1:${PORT}`);
+server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+  console.log(`NYMY server running on port ${PORT} (data dir: ${DATA_DIR})`);
 });

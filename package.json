@@ -12,7 +12,8 @@
     "build:all": "npm run build && npm run build:worker",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
     "test": "node tests/matching-engine.test.js && node tests/game-core-sync.test.mjs && node tests/device-detection.test.mjs && node tests/auth-utils.test.mjs && node tests/kline-flush.test.mjs && node tests/terminal-input-stability.test.mjs && node tests/persist-policy.test.mjs",
-    "validate:glbs": "node scripts/validate-glbs.mjs"
+    "validate:glbs": "node scripts/validate-glbs.mjs",
+    "start": "node scripts/local-server.mjs"
   },
   "dependencies": {
     "three": "^0.188.0"
