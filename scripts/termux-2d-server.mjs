@@ -433,7 +433,7 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.1.0"', 1, 'version-7.1.0'],
+    ['version: "7.0.0"', 'version: "7.1.1"', 1, 'version-7.1.1'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
@@ -474,18 +474,176 @@ try {
 } catch (e) { console.error('world warm-up failed', String(e)); }
 
 // ---------- HTTP + WebSocket bridge ----------
-function wsSendText(socket, str) {
-  if (socket.destroyed) return;
-  const payload = Buffer.from(str, 'utf8');
+// Traffic saver (v7.1.1): same push frequency, far fewer bytes.
+//  - permessage-deflate with context takeover when the browser offers it
+//    (transparent: browser inflates, frontend unchanged). If the tunnel
+//    strips the offer we simply send plain frames; payload slimming below
+//    still applies.
+//  - Klines: frontend merges bars by ts/day, so after the first full send
+//    per subscription we only ship new/changed bars (a mature 500-bar
+//    window was re-sent whole at 5Hz = the hundreds of KB/s).
+//  - Order book levels drop cumQty/orderCount (frontend never reads them)
+//    and ownerQty when 0; trades keep only fields the UI renders.
+//  - ecoSummary / unchanged patch slices / unchanged futures quotes are
+//    not re-sent (frontend keeps prior state for absent fields).
+//  - Long floats rounded to 6dp (display needs 2dp); telemetry trimmed.
+const wsTraffic = { connections: 0, messages: 0, rawBytes: 0, wireBytes: 0, compressed: 0 };
+globalThis.__nymyWsTraffic = wsTraffic;
+
+function roundFloats(v) {
+  if (typeof v === 'number') return Number.isInteger(v) ? v : Math.round(v * 1e6) / 1e6;
+  if (Array.isArray(v)) return v.map(roundFloats);
+  if (v && typeof v === 'object') { const o = {}; for (const [k, x] of Object.entries(v)) o[k] = roundFloats(x); return o; }
+  return v;
+}
+function slimBook(book) {
+  if (!book || typeof book !== 'object') return book;
+  // Array-encoded levels/trades; the frontend expands b/a/t back to
+  // bids/asks/trades in _handleMessage (dist bundle patched in v7.1.1).
+  const lvl = (l) => l.ownerQty ? [l.price, l.qty, l.ownerQty] : [l.price, l.qty];
+  if (Array.isArray(book.bids)) { book.b = book.bids.map(lvl); delete book.bids; }
+  if (Array.isArray(book.asks)) { book.a = book.asks.map(lvl); delete book.asks; }
+  if (Array.isArray(book.trades)) {
+    book.t = book.trades.map(t => [t.side === 'sell' ? 1 : 0, t.price, t.qty, t.makerName, t.takerName, t.makerRole, t.takerRole]);
+    delete book.trades;
+  }
+  delete book.bidQty; delete book.askQty;
+  return book;
+}
+class TrafficSaver {
+  constructor() {
+    this.lastEco = null;
+    this.lastPatch = new Map();
+    this.lastQuotes = new Map();
+    this.klines = { spot: null, fut: null }; // Map key->json, null = need full
+    this.subKey = null;
+  }
+  onSubscribe(sub) {
+    const key = JSON.stringify([sub?.activeTab, sub?.spotMarketId, sub?.spotProductId, sub?.spotKlineInterval, sub?.futProductId, sub?.futKlineInterval]);
+    if (key !== this.subKey) { this.subKey = key; this.klines = { spot: null, fut: null }; }
+  }
+  diffKlines(kind, bars) {
+    if (!Array.isArray(bars)) return bars;
+    const keyOf = (b) => b?.ts != null ? 'T' + b.ts : 'D' + b?.day;
+    if (!this.klines[kind]) {
+      this.klines[kind] = new Map(bars.map(b => [keyOf(b), JSON.stringify(b)]));
+      return bars; // first send for this subscription: full window
+    }
+    const prev = this.klines[kind];
+    const changed = [];
+    for (const b of bars) {
+      const j = JSON.stringify(b);
+      if (prev.get(keyOf(b)) !== j) { changed.push(b); prev.set(keyOf(b), j); }
+    }
+    if (prev.size > 1200) { // prune bars that fell out of the window
+      const keep = new Set(bars.map(keyOf));
+      for (const k of prev.keys()) if (!keep.has(k)) prev.delete(k);
+    }
+    return changed;
+  }
+  transform(str) {
+    let msg;
+    try { msg = JSON.parse(str); } catch { return str; }
+    if (msg.type !== 'delta' && msg.type !== 'snapshot') return str;
+    const sub = msg.subscribed;
+    if (sub) {
+      if (sub.spotBook) slimBook(sub.spotBook);
+      if (sub.futBook) slimBook(sub.futBook);
+      if (sub.spotKlines) { sub.spotKlines = this.diffKlines('spot', sub.spotKlines); sub.spotKlinesFull = false; }
+      if (sub.futKlines) { sub.futKlines = this.diffKlines('fut', sub.futKlines); sub.futKlinesFull = false; }
+    }
+    if (msg.type === 'delta') {
+      if (msg.ecoSummary) {
+        const j = JSON.stringify(msg.ecoSummary);
+        if (j === this.lastEco) delete msg.ecoSummary; else this.lastEco = j;
+      }
+      if (msg.ticker) {
+        // spotBest duplicates spotArb; futMark/Index/Basis/Oi unused by UI
+        delete msg.ticker.spotBest; delete msg.ticker.futMark;
+        delete msg.ticker.futIndex; delete msg.ticker.futBasis; delete msg.ticker.futOi;
+      }
+      if (msg.patches) {
+        for (const [k, v] of Object.entries(msg.patches)) {
+          if (k === 'futures' && v && typeof v === 'object') {
+            if (v.quotes) {
+              const changed = {};
+              for (const [pid, q] of Object.entries(v.quotes)) {
+                const j = JSON.stringify(q);
+                if (this.lastQuotes.get(pid) !== j) { changed[pid] = q; this.lastQuotes.set(pid, j); }
+              }
+              v.quotes = changed;
+            }
+            continue;
+          }
+          const j = JSON.stringify(v);
+          if (this.lastPatch.get(k) === j) delete msg.patches[k];
+          else this.lastPatch.set(k, j);
+        }
+        if (msg.patches.time) delete msg.patches.time.lastRealTimestamp;
+      }
+      if (msg.telemetry) msg.telemetry = { onlinePlayers: msg.telemetry.onlinePlayers, totalPlayers: msg.telemetry.totalPlayers };
+    }
+    return JSON.stringify(roundFloats(msg));
+  }
+}
+
+function wsFrame(payload, rsv1) {
   let header;
-  if (payload.length < 126) header = Buffer.from([0x81, payload.length]);
-  else if (payload.length < 65536) { header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126; header.writeUInt16BE(payload.length, 2); }
-  else { header = Buffer.alloc(10); header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(payload.length), 2); }
-  socket.write(Buffer.concat([header, payload]));
+  const b0 = rsv1 ? 0xc1 : 0x81;
+  if (payload.length < 126) header = Buffer.from([b0, payload.length]);
+  else if (payload.length < 65536) { header = Buffer.alloc(4); header[0] = b0; header[1] = 126; header.writeUInt16BE(payload.length, 2); }
+  else { header = Buffer.alloc(10); header[0] = b0; header[1] = 127; header.writeBigUInt64BE(BigInt(payload.length), 2); }
+  return Buffer.concat([header, payload]);
+}
+// One persistent raw-deflate stream per connection (context takeover):
+// repetitive JSON keys/values across 5Hz deltas compress far better.
+class WsCompressor {
+  constructor() {
+    this.deflate = zlib.createDeflateRaw({ level: 6 });
+    this.chunks = [];
+    this.deflate.on('data', c => this.chunks.push(c));
+    this.queue = Promise.resolve();
+  }
+  compress(buf) {
+    const run = () => new Promise((resolve) => {
+      this.chunks = [];
+      this.deflate.write(buf, () => {
+        this.deflate.flush(zlib.constants.Z_SYNC_FLUSH, () => {
+          let out = Buffer.concat(this.chunks);
+          if (out.length >= 4 && out.subarray(out.length - 4).equals(Buffer.from([0, 0, 0xff, 0xff]))) out = out.subarray(0, out.length - 4);
+          resolve(out);
+        });
+      });
+    });
+    this.queue = this.queue.then(run, run);
+    return this.queue;
+  }
+  close() { try { this.deflate.destroy(); } catch {} }
+}
+class WsInflator {
+  constructor() {
+    this.inflate = zlib.createInflateRaw();
+    this.chunks = [];
+    this.inflate.on('data', c => this.chunks.push(c));
+    this.queue = Promise.resolve();
+  }
+  inflateMsg(buf) {
+    const run = () => new Promise((resolve) => {
+      this.chunks = [];
+      const data = Buffer.concat([buf, Buffer.from([0, 0, 0xff, 0xff])]);
+      this.inflate.write(data, () => {
+        this.inflate.flush(zlib.constants.Z_SYNC_FLUSH, () => resolve(Buffer.concat(this.chunks)));
+      });
+    });
+    this.queue = this.queue.then(run, run);
+    return this.queue;
+  }
+  close() { try { this.inflate.destroy(); } catch {} }
 }
 function parseWsFrames(buf, onMsg) {
   let off = 0;
   while (off + 2 <= buf.length) {
+    const rsv1 = (buf[off] & 0x40) !== 0;
     const opcode = buf[off] & 0x0f;
     const masked = (buf[off + 1] & 0x80) !== 0;
     let len = buf[off + 1] & 0x7f, head = 2;
@@ -495,9 +653,9 @@ function parseWsFrames(buf, onMsg) {
     if (off + head + maskLen + len > buf.length) break;
     const payload = Buffer.from(buf.subarray(off + head + maskLen, off + head + maskLen + len));
     if (masked) { const mask = buf.subarray(off + head, off + head + 4); for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4]; }
-    if (opcode === 0x01) onMsg(payload.toString('utf8'));
-    else if (opcode === 0x09) onMsg('ping'); // protocol ping -> worker auto-response path
-    else if (opcode === 0x08) onMsg(null);
+    if (opcode === 0x01 || opcode === 0x02) onMsg(payload, rsv1);
+    else if (opcode === 0x09) onMsg(Buffer.from('ping'), false); // protocol ping -> worker auto-response path
+    else if (opcode === 0x08) onMsg(null, false);
     off += head + maskLen + len;
   }
   return buf.subarray(off);
@@ -518,7 +676,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats, ws: wsTraffic }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });
@@ -556,13 +714,45 @@ server.on('upgrade', async (req, socket) => {
     if (response.status !== 101 || !clientWs) { socket.destroy(); return; }
     const accept = crypto.createHash('sha1')
       .update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    clientWs.onmessage = (data) => wsSendText(socket, typeof data === 'string' ? data : Buffer.from(data).toString('utf8'));
-    clientWs.onclose = () => { try { socket.end(); } catch {} };
+    const useDeflate = /permessage-deflate/.test(req.headers['sec-websocket-extensions'] || '');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${useDeflate ? 'Sec-WebSocket-Extensions: permessage-deflate\r\n' : ''}\r\n`);
+    wsTraffic.connections += 1;
+    const saver = new TrafficSaver();
+    const compressor = useDeflate ? new WsCompressor() : null;
+    const inflator = useDeflate ? new WsInflator() : null;
+    let sendQueue = Promise.resolve();
+    clientWs.onmessage = (data) => {
+      const raw = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
+      const slim = saver.transform(raw);
+      wsTraffic.messages += 1; wsTraffic.rawBytes += Buffer.byteLength(raw);
+      sendQueue = sendQueue.then(async () => {
+        if (socket.destroyed) return;
+        const payload = Buffer.from(slim, 'utf8');
+        if (compressor && payload.length > 256) {
+          const out = await compressor.compress(payload);
+          if (out.length < payload.length) {
+            const frame = wsFrame(out, true);
+            wsTraffic.wireBytes += frame.length; wsTraffic.compressed += 1;
+            socket.write(frame); return;
+          }
+        }
+        const frame = wsFrame(payload, false);
+        wsTraffic.wireBytes += frame.length;
+        socket.write(frame);
+      }).catch(() => {});
+    };
+    clientWs.onclose = () => { compressor?.close(); inflator?.close(); try { socket.end(); } catch {} };
     let leftover = Buffer.alloc(0);
     socket.on('data', chunk => {
-      leftover = parseWsFrames(Buffer.concat([leftover, chunk]), text => {
-        if (text === null) { clientWs.close(); socket.end(); return; }
+      leftover = parseWsFrames(Buffer.concat([leftover, chunk]), async (payload, rsv1) => {
+        if (payload === null) { clientWs.close(); socket.end(); return; }
+        let text;
+        if (rsv1 && inflator) text = (await inflator.inflateMsg(payload)).toString('utf8');
+        else text = payload.toString('utf8');
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.type === 'subscribe') saver.onSubscribe(parsed.sub);
+        } catch {}
         clientWs.send(text);
       });
     });
