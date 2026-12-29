@@ -234,7 +234,7 @@ YAML
 
 start_server() {
   kill_pidfile "$DATA_DIR/server.pid"
-  PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 \
+  PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 NYMY_TURBO="${NYMY_TURBO:-1}" \
     nohup node scripts/termux-2d-server.mjs > "$DATA_DIR/server.log" 2>&1 &
   echo $! > "$DATA_DIR/server.pid"
   local i

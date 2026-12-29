@@ -7,6 +7,7 @@
 // nodejs package is well past that.
 import http from 'node:http';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -207,6 +208,7 @@ const MIME = {
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon'
 };
+const assetCache = new Map();
 const env = {
   APP_ENV: 'production',
   ADMIN_PASSWORD,
@@ -221,7 +223,11 @@ const env = {
       }
       const ext = path.extname(file);
       const hashed = /-[a-zA-Z0-9_-]{8}\.(js|css)$/.test(p);
-      return new Response(fs.readFileSync(file), {
+      // Turbo: serve static assets from an in-memory cache (no disk IO
+      // per request); hashed assets are immutable, index stays no-cache.
+      let buf = assetCache.get(file);
+      if (!buf) { buf = fs.readFileSync(file); assetCache.set(file, buf); }
+      return new Response(buf, {
         status: 200,
         headers: {
           'Content-Type': MIME[ext] || 'application/octet-stream',
@@ -232,9 +238,224 @@ const env = {
   }
 };
 
+// ---------- Local turbo mode + basis-arbitrage sweep (bundle patches) ----------
+// Local Termux deployment does not care about Cloudflare free-tier quotas,
+// so by default (NYMY_TURBO=1) we patch the deployed bundle at load time:
+//  - DO loop 1000ms -> 200ms (tick dt scaled 1 -> 0.2 so game time rate is
+//    unchanged), market-engine gate 450ms -> 120ms, quote maintenance
+//    650ms -> 200ms, risk scan 350ms -> 200ms
+//  - ticker push 1100ms -> 200ms (5Hz), clock push 2000ms -> 500ms
+//  - persist checkpoint 12s/15s -> 3s (local SQLite), offline alarm 5s -> 1s
+//  - inject _runBasisArbSweep(): every market tick, scan ALL futures
+//    products, rank by |basis| vs cheapest/richest effective spot (incl.
+//    transport + fees), and let NPC arbitrageurs trade through the real
+//    order books. Participant count, cash fraction and qty cap all scale
+//    monotonically with the spread: futures premium -> buy cheapest spot +
+//    short futures; futures discount -> sell richest spot (holders) +
+//    long futures. Real cash/inventory/margin constraints and fees apply;
+//    a 0.4% deadband leaves a normal basis instead of flattening to zero.
+// Every patch asserts its exact match count; if the bundle changes shape
+// the server refuses to start rather than silently running unpatched.
+const TURBO = process.env.NYMY_TURBO !== '0';
+globalThis.__nymyArbStats = {
+  sweeps: 0, orders: 0, spotFilledQty: 0, futFilledQty: 0,
+  premiumTrades: 0, discountTrades: 0, crossSpotTrades: 0,
+  maxEdgeSeen: 0, lastSweepAt: 0, participantsByEdge: {}
+};
+
+const ARB_SWEEP_METHOD = `
+      _runBasisArbSweep(allFutProds) {
+        const stats = globalThis.__nymyArbStats;
+        if (!stats) return;
+        stats.sweeps += 1; stats.lastSweepAt = Date.now();
+        const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [];
+        if (!markets.length || !allFutProds || !allFutProds.length) return;
+        const DEADBAND = 0.004;
+        const opps = [];
+        for (const pid of allFutProds) {
+          if (this.isProductMarketClosed(pid)) continue;
+          try {
+            const info = this.getContractDeliveryInfo ? this.getContractDeliveryInfo(pid) : null;
+            if (info && info.isDeliveryDay) continue;
+          } catch {}
+          const fBook = this.futBooks[pid];
+          if (!fBook) continue;
+          const fBid = fBook.bestBid(), fAsk = fBook.bestAsk();
+          if (fBid == null && fAsk == null) continue;
+          let cheap = null, rich = null;
+          for (const m of markets) {
+            const b = this.spotBooks[this._bookKey(m.id, pid)];
+            if (!b) continue;
+            const tr = m.transportCostRate || 0;
+            const ask = b.bestAsk(), bid = b.bestBid();
+            if (ask != null) {
+              const eff = ask * (1 + tr + t.spot.taker);
+              if (!cheap || eff < cheap.eff) cheap = { market: m, ask, eff };
+            }
+            if (bid != null) {
+              const eff = bid * (1 - tr - t.spot.taker);
+              if (!rich || eff > rich.eff) rich = { market: m, bid, eff };
+            }
+          }
+          if (!cheap && !rich) continue;
+          let edge = 0, dir = null;
+          if (cheap && fBid != null) {
+            const e = fBid * (1 - t.futures.taker) / cheap.eff - 1;
+            if (e > edge) { edge = e; dir = 'premium'; }
+          }
+          if (rich && fAsk != null) {
+            const e = rich.eff / (fAsk * (1 + t.futures.taker)) - 1;
+            if (e > edge) { edge = e; dir = 'discount'; }
+          }
+          let crossEdge = 0;
+          if (cheap && rich && cheap.market.id !== rich.market.id) {
+            crossEdge = rich.eff / cheap.eff - 1;
+          }
+          if (edge > stats.maxEdgeSeen) stats.maxEdgeSeen = edge;
+          if ((dir && edge > DEADBAND) || crossEdge > 0.01) {
+            opps.push({ pid, fBook, fBid, fAsk, cheap, rich, edge, dir, crossEdge });
+          }
+        }
+        if (!opps.length) return;
+        opps.sort((a, b) => Math.max(b.edge, b.crossEdge) - Math.max(a.edge, a.crossEdge));
+        if (!this._arbSweepLast) this._arbSweepLast = {};
+        const nowMs = this.simTimeMs || Date.now();
+        const typeRank = { arbitrageur: 0, fund: 1, market_maker: 2, bank_desk: 3, hedge_fund: 4, merchant: 5, hft: 6, cta: 7 };
+        let orderBudget = 48;
+        for (const opp of opps.slice(0, 8)) {
+          if (orderBudget <= 0) break;
+          const cooldown = Math.max(opp.edge, opp.crossEdge) > 0.06 ? 300 : 900;
+          if (nowMs - (this._arbSweepLast[opp.pid] || 0) < cooldown) continue;
+          this._arbSweepLast[opp.pid] = nowMs;
+          const strength = Math.max(opp.edge, opp.crossEdge);
+          const intensity = Math.max(0, Math.min(1, (strength - DEADBAND) / 0.10));
+          const participants = 1 + Math.floor(intensity * 11);
+          const cashFrac = 0.06 + 0.19 * intensity;
+          const qtyCap = Math.round(40 + 210 * intensity);
+          const bucket = strength < 0.01 ? '<1%' : strength < 0.03 ? '1-3%' : strength < 0.06 ? '3-6%' : strength < 0.12 ? '6-12%' : '>12%';
+          stats.participantsByEdge[bucket] = Math.max(stats.participantsByEdge[bucket] || 0, participants);
+          const pool = this.agents
+            .filter(a => a && a.status === 'ACTIVE' && a.cash >= 30)
+            .sort((a, b) => ((typeRank[a.type] ?? 9) - (typeRank[b.type] ?? 9)) || (Math.random() - 0.5));
+          let acted = 0;
+          for (const ag of pool) {
+            if (acted >= participants || orderBudget <= 0) break;
+            const pos = ag.futPositions[opp.pid];
+            if (opp.dir === 'premium' && opp.cheap) {
+              if (pos && pos.side === 'long' && pos.qty > 0) continue;
+              const qty = Math.min(qtyCap, Math.floor(ag.cash * cashFrac / Math.max(1, opp.cheap.ask * 1.25)));
+              if (qty < 2) continue;
+              const buyCapPx = Math.max(opp.cheap.ask, Math.round(opp.fBid * (1 - t.futures.taker) / (1 + (opp.cheap.market.transportCostRate || 0) + t.spot.taker) * 0.998 * 100) / 100);
+              const sRes = this._submitAgentSpotOrder(ag, opp.cheap.market.id, opp.pid,
+                { side: 'buy', type: 'LIMIT', tif: 'IOC', price: buyCapPx, qty, isArb: true });
+              orderBudget -= 1; stats.orders += 1;
+              if (sRes && sRes.filled >= 2) {
+                stats.spotFilledQty += sRes.filled; stats.premiumTrades += 1; acted += 1;
+                const floorPx = Math.max(0.05, Math.round(Math.max(opp.cheap.eff * 1.002, (opp.fBid || opp.cheap.eff) * 0.95) * 100) / 100);
+                const fRes = this._submitAgentFutOrder(ag, opp.pid,
+                  { side: 'sell', type: 'LIMIT', tif: 'IOC', price: floorPx, qty: sRes.filled,
+                    positionAction: 'open', marginRate: 0.18, isArb: true });
+                orderBudget -= 1; stats.orders += 1;
+                if (fRes && fRes.filled > 0) stats.futFilledQty += fRes.filled;
+                ag.lastAction = '基差套利 空期货+买最便宜现货 ' + opp.pid;
+              }
+            } else if (opp.dir === 'discount' && opp.rich) {
+              if (pos && pos.side === 'short' && pos.qty > 0) continue;
+              const capPx = Math.max(0.05, Math.round(Math.min(opp.rich.eff * 0.998, (opp.fAsk || opp.rich.eff) * 1.05) * 100) / 100);
+              const inv = ag.availInventory ? ag.availInventory(opp.pid) : 0;
+              if (inv >= 2) {
+                const qty = Math.min(qtyCap, inv);
+                const sellFloorPx = Math.min(opp.rich.bid, Math.round(opp.fAsk * (1 + t.futures.taker) / Math.max(0.5, 1 - (opp.rich.market.transportCostRate || 0) - t.spot.taker) * 1.002 * 100) / 100);
+                const sRes = this._submitAgentSpotOrder(ag, opp.rich.market.id, opp.pid,
+                  { side: 'sell', type: 'LIMIT', tif: 'IOC', price: sellFloorPx, qty, isArb: true });
+                orderBudget -= 1; stats.orders += 1;
+                if (sRes && sRes.filled >= 2) {
+                  stats.spotFilledQty += sRes.filled; stats.discountTrades += 1; acted += 1;
+                  const fRes = this._submitAgentFutOrder(ag, opp.pid,
+                    { side: 'buy', type: 'LIMIT', tif: 'IOC', price: capPx, qty: sRes.filled,
+                      positionAction: 'open', marginRate: 0.18, isArb: true });
+                  orderBudget -= 1; stats.orders += 1;
+                  if (fRes && fRes.filled > 0) stats.futFilledQty += fRes.filled;
+                  ag.lastAction = '基差套利 多期货+卖最贵现货 ' + opp.pid;
+                }
+              } else if (strength > 0.02 && opp.fAsk != null) {
+                const qty = Math.min(qtyCap, Math.floor(ag.cash * cashFrac / Math.max(1, opp.fAsk * 0.25)));
+                if (qty < 2) continue;
+                const fRes = this._submitAgentFutOrder(ag, opp.pid,
+                  { side: 'buy', type: 'LIMIT', tif: 'IOC', price: capPx, qty,
+                    positionAction: 'open', marginRate: 0.18, isArb: true });
+                orderBudget -= 1; stats.orders += 1;
+                if (fRes && fRes.filled > 0) {
+                  stats.futFilledQty += fRes.filled; stats.discountTrades += 1; acted += 1;
+                  ag.lastAction = '基差套利 折价做多期货 ' + opp.pid;
+                }
+              }
+            }
+          }
+          // Pure cross-market spot convergence (richest bid vs cheapest ask).
+          if (opp.crossEdge > 0.01 && opp.cheap && opp.rich && orderBudget > 0) {
+            const holders = pool.filter(a => a.availInventory && a.availInventory(opp.pid) >= 10);
+            const n = Math.min(holders.length, 1 + Math.floor(intensity * 7));
+            for (let i = 0; i < n && orderBudget > 1; i++) {
+              const ag = holders[Math.floor(Math.random() * holders.length)];
+              const q = Math.min(qtyCap, ag.availInventory(opp.pid));
+              if (q < 2) continue;
+              const crossFloorPx = Math.min(opp.rich.bid, Math.round(opp.cheap.eff / Math.max(0.5, 1 - (opp.rich.market.transportCostRate || 0) - t.spot.taker) * 1.002 * 100) / 100);
+              const sRes = this._submitAgentSpotOrder(ag, opp.rich.market.id, opp.pid,
+                { side: 'sell', type: 'LIMIT', tif: 'IOC', price: crossFloorPx, qty: q, isArb: true });
+              orderBudget -= 1; stats.orders += 1;
+              if (sRes && sRes.filled >= 2) {
+                stats.spotFilledQty += sRes.filled; stats.crossSpotTrades += 1;
+                const crossCapPx = Math.max(opp.cheap.ask, Math.round(opp.rich.eff / (1 + (opp.cheap.market.transportCostRate || 0) + t.spot.taker) * 0.998 * 100) / 100);
+                const bRes = this._submitAgentSpotOrder(ag, opp.cheap.market.id, opp.pid,
+                  { side: 'buy', type: 'LIMIT', tif: 'IOC', price: crossCapPx, qty: sRes.filled, isArb: true });
+                orderBudget -= 1; stats.orders += 1;
+                if (bRes && bRes.filled > 0) stats.spotFilledQty += bRes.filled;
+                ag.lastAction = '跨市现货套利 ' + opp.pid;
+              }
+            }
+          }
+        }
+      }
+`;
+
+function applyBundlePatches(src) {
+  if (!TURBO) return src;
+  const patches = [
+    // [from, to, expectedCount, label]
+    ['}, 1e3));', '}, 200));', 1, 'do-loop-200ms'],
+    ['t.tick(1, n)', 't.tick(0.2, n)', 1, 'tick-dt-scale'],
+    ['_lastMarketTickAt >= 450', '_lastMarketTickAt >= 120', 1, 'market-gate-120ms'],
+    ['_lastMerchantMs >= 650', '_lastMerchantMs >= 200', 1, 'quote-maintain-200ms'],
+    ['_lastRiskMs >= 350', '_lastRiskMs >= 200', 1, 'risk-scan-200ms'],
+    ['lastTickerAt >= 1100', 'lastTickerAt >= 200', 1, 'ticker-push-200ms'],
+    ['lastTimePushAt >= 2e3', 'lastTimePushAt >= 500', 1, 'clock-push-500ms'],
+    ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
+    ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
+    ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
+    ['version: "7.0.0"', 'version: "7.1.0"', 1, 'version-7.1.0'],
+    ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
+     'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
+     1, 'arb-sweep-call'],
+    ['      _runPreDeliveryConvergence(e) {',
+     ARB_SWEEP_METHOD + '      _runPreDeliveryConvergence(e) {', 1, 'arb-sweep-method'],
+  ];
+  let out = src;
+  for (const [from, to, count, label] of patches) {
+    const found = out.split(from).length - 1;
+    if (found !== count) {
+      console.error(`turbo patch ${label}: expected ${count} match(es), found ${found}; refusing to start`);
+      process.exit(1);
+    }
+    out = out.split(from).join(to);
+  }
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arbitrage sweep enabled');
+  return out;
+}
+
 // ---------- Load the deployed Worker bundle with shims injected ----------
 const workerSrc = fs.readFileSync(path.join(ROOT, 'dist-worker', 'worker.js'), 'utf8');
-const patched = workerSrc
+const patched = applyBundlePatches(workerSrc)
   .replace(/import\s*\{\s*DurableObject\s+as\s+(\w+)\s*\}\s*from\s*"cloudflare:workers";/,
     'const $1 = globalThis.__ShimDurableObject;')
   .replaceAll('"__REPLACE_WITH_ADMIN_PASSWORD__"', JSON.stringify(ADMIN_PASSWORD));
@@ -295,6 +516,11 @@ const server = http.createServer(async (req, res) => {
       body = Buffer.concat(chunks);
       if (!body.length) body = undefined;
     }
+    if (req.url === '/api/turbo/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats }));
+      return;
+    }
     const request = new Request(url, { method: req.method, headers, body });
     const response = await workerModule.default.fetch(request, env, { waitUntil(p) { Promise.resolve(p).catch(() => {}); } });
     const outHeaders = {};
@@ -302,9 +528,16 @@ const server = http.createServer(async (req, res) => {
     // getSetCookie preserves multiple Set-Cookie headers
     const cookies = response.headers.getSetCookie?.() || [];
     if (cookies.length) outHeaders['set-cookie'] = cookies;
+    let payload = response.body ? Buffer.from(await response.arrayBuffer()) : null;
+    const ctype = outHeaders['content-type'] || '';
+    if (payload && payload.length > 1024 && /text|javascript|json|svg/.test(ctype)
+        && /gzip/.test(req.headers['accept-encoding'] || '')) {
+      payload = zlib.gzipSync(payload, { level: 6 });
+      outHeaders['content-encoding'] = 'gzip';
+      delete outHeaders['content-length'];
+    }
     res.writeHead(response.status, outHeaders);
-    if (response.body) res.end(Buffer.from(await response.arrayBuffer()));
-    else res.end();
+    res.end(payload || undefined);
   } catch (e) {
     console.error('request error', req.url, String(e));
     if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
