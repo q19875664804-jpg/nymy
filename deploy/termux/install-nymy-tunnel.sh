@@ -32,6 +32,9 @@ npm run build
 mkdir -p "$DATA_DIR"
 
 echo "==> [4/6] Cloudflare Tunnel 授权与创建"
+# Termux 默认 DNS 是 8.8.8.8/8.8.4.4，大陆网络下 SRV 查询会被干扰，
+# cloudflared 查不到边缘节点直接退出。换成国内公共 DNS。
+printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n' > "$PREFIX/etc/resolv.conf"
 mkdir -p "$HOME/.cloudflared"
 if [ ! -f "$HOME/.cloudflared/cert.pem" ]; then
   echo "    接下来会打印一个授权链接，复制到浏览器打开，登录 Cloudflare 并选择 fuyongjian.ccwu.cc 授权。"
@@ -72,7 +75,8 @@ sleep 1
 PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 \\
   nohup node scripts/local-server.mjs > "$DATA_DIR/server.log" 2>&1 &
 echo \$! > "$DATA_DIR/server.pid"
-nohup cloudflared tunnel run "$TUNNEL_NAME" > "$DATA_DIR/tunnel.log" 2>&1 &
+# http2 (TCP) survives mainland networks better than QUIC (UDP 7844)
+nohup cloudflared tunnel --protocol http2 run "$TUNNEL_NAME" > "$DATA_DIR/tunnel.log" 2>&1 &
 echo \$! > "$DATA_DIR/tunnel.pid"
 for i in \$(seq 1 30); do
   if curl -s "http://127.0.0.1:$PORT/api/health" | grep -q '"ok":true'; then
