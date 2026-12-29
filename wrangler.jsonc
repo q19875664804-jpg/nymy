@@ -3,7 +3,6 @@
   "name": "nymy-3d-cloud",
   "main": "./dist-worker/worker.js",
   "compatibility_date": "2026-12-25",
-  "account_id": "9370c329da7fb79f8b6ac850c8cf2fe7",
   "observability": {
     "enabled": true,
     "traces": {
