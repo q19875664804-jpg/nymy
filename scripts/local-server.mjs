@@ -111,11 +111,31 @@ function getFarm(id) {
   }
   return farms.get(safe);
 }
-// Periodic checkpoint: Render free tier disk is ephemeral, this only
-// survives process restarts within the same instance lifetime.
+// Periodic checkpoint (60s: gentle on phone flash storage).
 setInterval(() => {
   for (const [id, core] of farms) if (core.storageDirty) saveFarm(id, core);
-}, 30_000);
+}, 60_000);
+
+// Offline continuous simulation (Termux home-server mode): load every saved
+// farm at boot and tick them even with zero players connected, so markets
+// and crops keep advancing. No network traffic is generated while idle;
+// state is checkpointed to disk once a minute when dirty.
+const OFFLINE_TICK = process.env.NYMY_OFFLINE_TICK !== '0';
+if (OFFLINE_TICK) {
+  try {
+    for (const f of fs.readdirSync(DATA_DIR)) {
+      const m = f.match(/^farm-([a-zA-Z0-9_-]{3,48})\.json$/);
+      if (m) getFarm(m[1]);
+    }
+  } catch {}
+  setInterval(() => {
+    const now = Date.now();
+    const online = new Set([...clients].map(c => c.core));
+    for (const core of farms.values()) {
+      if (!online.has(core)) core.tick(1.0, now);
+    }
+  }, 1000);
+}
 
 const DEFAULT_SUB = {
   terminalOpen: false,
