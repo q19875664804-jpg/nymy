@@ -15,6 +15,12 @@ import {
 import { ADMIN_PASSWORD } from '../shared/config.js';
 import { AuthoritativeGameCore } from '../shared/game-core.js';
 import type { ClientMessage, ServerMessage, SubscriptionState } from '../shared/protocol.js';
+import {
+  SESSION_TOUCH_INTERVAL_MS,
+  diffEntries,
+  shouldCheckpoint,
+  shouldRunAuthCleanup
+} from './persist-policy.js';
 
 export const SERVER_RESET_EPOCH = 2;
 
@@ -47,6 +53,10 @@ export class FarmRoomDO extends DurableObject<Env> {
   private sessions = new Map<WebSocket, SessionAttachment>();
   private loopTimer: ReturnType<typeof setInterval> | null = null;
   private lastPersistAt = 0;
+  // Serialized farm_kv values as last written to / read from SQLite, used to
+  // skip rewriting keys whose content has not changed (free-tier quota).
+  private lastPersistedValues = new Map<string, string>();
+  private lastAuthCleanupAt = 0;
   private lastTickerAt = 0;
   private lastTimePushAt = 0;
   private farmId = 'default';
@@ -77,6 +87,11 @@ export class FarmRoomDO extends DurableObject<Env> {
           last_seen_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL
         );
+        -- Lets the hourly expired-session cleanup seek instead of scanning
+        -- the whole table (rows-read quota). One-time build cost is one
+        -- index row per existing session; session inserts stay rare.
+        CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx
+          ON auth_sessions (expires_at);
       `);
       // Restore hibernated WebSockets seamlessly
       for (const ws of this.ctx.getWebSockets()) {
@@ -105,12 +120,18 @@ export class FarmRoomDO extends DurableObject<Env> {
       .toArray();
     if (!rows.length) return null;
     const map = new Map(rows.map(r => [r.k, r.v]));
+    // What is in SQLite right now counts as already persisted: the first
+    // checkpoint after load only rewrites keys that changed since load,
+    // and the periodic interval counts from load time.
+    this.lastPersistedValues = new Map(map);
+    this.lastPersistAt = Date.now();
     const metaRaw = map.get('meta');
     if (!metaRaw) return null;
     try {
       const state = JSON.parse(metaRaw);
       if (Number(state.resetEpoch || 1) < SERVER_RESET_EPOCH) {
         this.ctx.storage.sql.exec('DELETE FROM farm_kv');
+        this.lastPersistedValues.clear();
         return null;
       }
       const plotsRaw = map.get('plots');
@@ -140,7 +161,10 @@ export class FarmRoomDO extends DurableObject<Env> {
   private _persistState(force = false): void {
     if (!this.core) return;
     const now = Date.now();
-    if (!force && !this.core.storageDirty && now - this.lastPersistAt < 12_000) return;
+    // Periodic checkpoints are throttled to PERSIST_INTERVAL_MS; forced
+    // checkpoints (disconnect / alarm / full reset) always run but still
+    // skip unchanged keys below.
+    if (!shouldCheckpoint(now, this.lastPersistAt, this.core.storageDirty, force)) return;
     const s = this.core.state;
     const meta = {
       resetEpoch: SERVER_RESET_EPOCH,
@@ -162,20 +186,51 @@ export class FarmRoomDO extends DurableObject<Env> {
       marketFactors: s.marketFactors,
       progression: s.progression
     };
-    // Synchronous SQLite writes stay atomic without await interleaving
-    const stmt = 'INSERT OR REPLACE INTO farm_kv (k, v, updated_at) VALUES (?, ?, ?)';
-    this.ctx.storage.sql.exec(stmt, 'meta', JSON.stringify(meta), now);
-    this.ctx.storage.sql.exec(stmt, 'plots', JSON.stringify(s.plots), now);
-    this.ctx.storage.sql.exec(stmt, 'markets', JSON.stringify(s.markets), now);
-    this.ctx.storage.sql.exec(stmt, 'futures', JSON.stringify(s.futures), now);
-    this.ctx.storage.sql.exec(stmt, 'logs', JSON.stringify({ logs: s.logs, news: s.news }), now);
+    const entries: Array<readonly [string, string]> = [
+      ['meta', JSON.stringify(meta)],
+      ['plots', JSON.stringify(s.plots)],
+      ['markets', JSON.stringify(s.markets)],
+      ['futures', JSON.stringify(s.futures)],
+      ['logs', JSON.stringify({ logs: s.logs, news: s.news })]
+    ];
     const agentsState = this.core.multiAgentMarket?.exportAgentsState?.();
     if (Array.isArray(agentsState) && agentsState.length > 0) {
-      this.ctx.storage.sql.exec(stmt, 'agents', JSON.stringify(agentsState), now);
+      entries.push(['agents', JSON.stringify(agentsState)]);
+    }
+    // Only write keys whose serialized content actually changed since the
+    // last write/load. Unchanged keys are already correct in SQLite, so
+    // skipping them loses nothing and saves rows-written quota.
+    const changed = diffEntries(entries, this.lastPersistedValues);
+    if (changed.length > 0) {
+      // One synchronous multi-row statement: atomic, no await interleaving.
+      const placeholders = changed.map(() => '(?, ?, ?)').join(', ');
+      const params: Array<string | number> = [];
+      for (const [key, value] of changed) params.push(key, value, now);
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO farm_kv (k, v, updated_at) VALUES ${placeholders}`,
+        ...params
+      );
+      for (const [key, value] of changed) this.lastPersistedValues.set(key, value);
     }
     this.core.storageDirty = false;
     this.core.heavyDirty = false;
     this.lastPersistAt = now;
+  }
+
+  /**
+   * After a player action: do NOT force a full checkpoint per action
+   * (that was 6 rows written per click). Mark dirty and let the periodic
+   * checkpoint coalesce bursts; disconnect/alarm still force a write.
+   * Exception: full reset / save import must land immediately, otherwise
+   * a crash would resurrect the pre-reset save.
+   */
+  private _checkpointAfterAction(res: { ok: boolean; data?: any }): void {
+    if (res.data?.fullReset) {
+      this._persistState(true);
+      return;
+    }
+    if (res.ok && this.core) this.core.storageDirty = true;
+    this._persistState(false);
   }
 
   private _ensureLoop(): void {
@@ -216,6 +271,11 @@ export class FarmRoomDO extends DurableObject<Env> {
 
     core.tick(1.0, now);
 
+    // Periodic SQLite checkpoint (throttled inside _persistState). Checked
+    // every tick, independent of whether a delta flush is due, so a dirty
+    // state is never held longer than PERSIST_INTERVAL_MS while online.
+    this._persistState(false);
+
     // Determine whether to flush deltas:
     // - If terminal open: push subscribed orderbook delta at ~1.2s cadence
     // - If walking in 3D farm: suppress high-frequency market ticks! Push only real plot/worker/notice changes or 2.5s clock sync!
@@ -243,10 +303,6 @@ export class FarmRoomDO extends DurableObject<Env> {
 
     // Broadcast personalized interest-filtered deltas to each connected session
     this._broadcastFilteredDeltas(now, marketTickerDue);
-    // Periodic SQLite checkpoint
-    if (core.storageDirty && now - this.lastPersistAt >= 12_000) {
-      this._persistState(false);
-    }
   }
 
   private _broadcastFilteredDeltas(now: number, forceTicker: boolean): void {
@@ -317,7 +373,14 @@ export class FarmRoomDO extends DurableObject<Env> {
   private async _handleAuthRequest(request: Request, url: URL): Promise<Response> {
     const now = Date.now();
     const isSecure = request.headers.get('x-forwarded-proto') === 'https' || url.protocol === 'https:';
-    this.ctx.storage.sql.exec('DELETE FROM auth_sessions WHERE expires_at <= ?', now);
+    // Expired-session cleanup is throttled: running this DELETE scan on
+    // every auth request burns rows-read quota. Expired sessions are still
+    // rejected at lookup time below, so delaying physical deletion by up
+    // to AUTH_CLEANUP_INTERVAL_MS changes no auth behavior.
+    if (shouldRunAuthCleanup(now, this.lastAuthCleanupAt)) {
+      this.lastAuthCleanupAt = now;
+      this.ctx.storage.sql.exec('DELETE FROM auth_sessions WHERE expires_at <= ?', now);
+    }
 
     if (url.pathname === '/api/auth/register' && request.method === 'POST') {
       let body: Record<string, unknown> = {};
@@ -457,7 +520,10 @@ export class FarmRoomDO extends DurableObject<Env> {
       const ttlMs = resolveSessionTtlMs(remember);
       let expiresAt = row.expires_at;
       const extraHeaders: Record<string, string> = {};
-      if (now - row.last_seen_at >= 60_000) {
+      // Sliding-session touch at most hourly: one row write per /me call
+      // per minute added up, and hourly extension is plenty for both the
+      // 30-day remember-me and 24-hour short session TTLs.
+      if (now - row.last_seen_at >= SESSION_TOUCH_INTERVAL_MS) {
         expiresAt = now + ttlMs;
         this.ctx.storage.sql.exec(
           'UPDATE auth_sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?',
@@ -541,6 +607,7 @@ export class FarmRoomDO extends DurableObject<Env> {
     if (url.pathname === '/__internal/reset-farm' && request.method === 'POST') {
       this.farmId = url.searchParams.get('farmId') || this.farmId;
       this.ctx.storage.sql.exec('DELETE FROM farm_kv');
+      this.lastPersistedValues.clear();
       this.core = new AuthoritativeGameCore(null);
       this._persistState(true);
       for (const [ws, att] of this.sessions.entries()) {
@@ -578,7 +645,7 @@ export class FarmRoomDO extends DurableObject<Env> {
     if (url.pathname.endsWith('/action') && request.method === 'POST') {
       const body = (await request.json()) as { action: string; payload?: Record<string, any> };
       const res = core.executeAction(body.action, body.payload || {});
-      this._persistState(true);
+      this._checkpointAfterAction(res);
       this._broadcastFilteredDeltas(Date.now(), false);
       return Response.json({ ...res, rev: core.rev, cash: core.state.cash, netWorth: core.calculateTotalNetWorth() });
     }
@@ -671,7 +738,7 @@ export class FarmRoomDO extends DurableObject<Env> {
 
     if (msg.type === 'action') {
       const res = core.executeAction(msg.action, msg.payload || {});
-      if (res.ok || core.storageDirty) this._persistState(true);
+      this._checkpointAfterAction(res);
       ws.send(JSON.stringify({ type: 'rpc_result', reqId: msg.reqId, ok: res.ok, data: res.data, error: res.error }));
       if (res.data?.fullReset) {
         this._sendSnapshot(ws, att.sub);
