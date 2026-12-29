@@ -76,7 +76,9 @@ PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 \\
   nohup node scripts/local-server.mjs > "$DATA_DIR/server.log" 2>&1 &
 echo \$! > "$DATA_DIR/server.pid"
 # http2 (TCP) survives mainland networks better than QUIC (UDP 7844)
-nohup cloudflared tunnel --protocol http2 run "$TUNNEL_NAME" > "$DATA_DIR/tunnel.log" 2>&1 &
+# --edge pins known anycast edge IPs: SRV discovery (_v2-origintunneld)
+# fails on mainland DNS (compressed SRV records Go rejects).
+nohup cloudflared tunnel --protocol http2 --edge 198.41.192.67:7844 --edge 198.41.200.233:7844 run "$TUNNEL_NAME" > "$DATA_DIR/tunnel.log" 2>&1 &
 echo \$! > "$DATA_DIR/tunnel.pid"
 for i in \$(seq 1 30); do
   if curl -s "http://127.0.0.1:$PORT/api/health" | grep -q '"ok":true'; then
