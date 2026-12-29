@@ -40,8 +40,15 @@ if [ ! -f "$HOME/.cloudflared/cert.pem" ]; then
   echo "    接下来会打印一个授权链接，复制到浏览器打开，登录 Cloudflare 并选择 fuyongjian.ccwu.cc 授权。"
   cloudflared tunnel login
 fi
-if cloudflared tunnel list 2>/dev/null | grep -qw "$TUNNEL_NAME"; then
-  echo "    隧道 $TUNNEL_NAME 已存在，复用"
+EXISTING_ID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n {print $1; exit}')"
+if [ -n "$EXISTING_ID" ] && [ -f "$HOME/.cloudflared/$EXISTING_ID.json" ]; then
+  echo "    隧道 $TUNNEL_NAME 已存在且本机有凭据，复用"
+elif [ -n "$EXISTING_ID" ]; then
+  # 换手机部署：隧道在账号里但凭据文件在旧手机上，无法复用。
+  # 新建一条带时间后缀的隧道，DNS 会覆盖指向新隧道。
+  TUNNEL_NAME="${TUNNEL_NAME}-$(date +%m%d%H%M)"
+  echo "    旧隧道凭据不在本机，新建隧道 $TUNNEL_NAME"
+  cloudflared tunnel create "$TUNNEL_NAME"
 else
   cloudflared tunnel create "$TUNNEL_NAME"
 fi
