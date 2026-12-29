@@ -105,7 +105,8 @@ cat > "$APP_DIR/update-nymy.sh" <<EOS
 set -e
 cd "$APP_DIR"
 # 更新前备份存档
-tar -czf "$DATA_DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz" -C "$HOME" nymy-data
+mkdir -p "$HOME/nymy-backups"
+tar --warning=no-file-changed -czf "$HOME/nymy-backups/backup-\$(date +%Y%m%d-%H%M%S).tar.gz" -C "$HOME" nymy-data || true
 git pull --ff-only origin "$BRANCH"
 npm install --include=dev
 npm run build
