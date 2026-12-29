@@ -1,8 +1,17 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
+
+// Data dir first: bundles must land somewhere writable. Termux has no
+// writable /tmp (permission denied), so never hardcode /tmp paths.
+const DATA_DIR = process.env.NYMY_DATA_DIR || path.join(os.tmpdir(), 'nymy-data');
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+const CORE_BUNDLE = path.join(DATA_DIR, '.nymy-local-core.mjs');
+const AUTH_BUNDLE = path.join(DATA_DIR, '.nymy-local-auth-utils.mjs');
 
 // Bundle AuthoritativeGameCore & auth helpers so local server runs the EXACT same cloud engine
 await esbuild.build({
@@ -10,16 +19,16 @@ await esbuild.build({
   bundle: true,
   format: 'esm',
   platform: 'node',
-  outfile: '/tmp/nymy-local-core.mjs'
+  outfile: CORE_BUNDLE
 });
 await esbuild.build({
   entryPoints: ['src/shared/auth-utils.ts'],
   bundle: true,
   format: 'esm',
   platform: 'node',
-  outfile: '/tmp/nymy-local-auth-utils.mjs'
+  outfile: AUTH_BUNDLE
 });
-const { AuthoritativeGameCore } = await import('/tmp/nymy-local-core.mjs');
+const { AuthoritativeGameCore } = await import(pathToFileURL(CORE_BUNDLE).href);
 const {
   PBKDF2_ITERATIONS,
   buildSessionCookie,
@@ -32,13 +41,11 @@ const {
   sha256Hex,
   validatePassword,
   verifyPassword
-} = await import('/tmp/nymy-local-auth-utils.mjs');
+} = await import(pathToFileURL(AUTH_BUNDLE).href);
 
 const DIST = path.resolve('dist');
 const PORT = Number(process.env.PORT || 8787);
-const DATA_DIR = process.env.NYMY_DATA_DIR || '/tmp/nymy-data';
 const LOCAL_AUTH_FILE = process.env.NYMY_AUTH_FILE || path.join(DATA_DIR, 'auth.json');
-try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 
 function loadAuthStore() {
   try {
