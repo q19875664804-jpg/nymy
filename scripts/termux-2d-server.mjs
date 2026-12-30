@@ -354,7 +354,7 @@ const ARB_SWEEP_METHOD = `
                 const floorPx = Math.max(0.05, Math.round(Math.max(opp.cheap.eff * 1.002, (opp.fBid || opp.cheap.eff) * 0.95) * 100) / 100);
                 const fRes = this._submitAgentFutOrder(ag, opp.pid,
                   { side: 'sell', type: 'LIMIT', tif: 'IOC', price: floorPx, qty: sRes.filled,
-                    positionAction: 'open', marginRate: 0.18, isArb: true });
+                    positionAction: 'open', marginRate: (ag.leverageX ? 1 / ag.leverageX : 0.18), isArb: true });
                 orderBudget -= 1; stats.orders += 1;
                 if (fRes && fRes.filled > 0) stats.futFilledQty += fRes.filled;
                 ag.lastAction = '基差套利 空期货+买最便宜现货 ' + opp.pid;
@@ -373,7 +373,7 @@ const ARB_SWEEP_METHOD = `
                   stats.spotFilledQty += sRes.filled; stats.discountTrades += 1; acted += 1;
                   const fRes = this._submitAgentFutOrder(ag, opp.pid,
                     { side: 'buy', type: 'LIMIT', tif: 'IOC', price: capPx, qty: sRes.filled,
-                      positionAction: 'open', marginRate: 0.18, isArb: true });
+                      positionAction: 'open', marginRate: (ag.leverageX ? 1 / ag.leverageX : 0.18), isArb: true });
                   orderBudget -= 1; stats.orders += 1;
                   if (fRes && fRes.filled > 0) stats.futFilledQty += fRes.filled;
                   ag.lastAction = '基差套利 多期货+卖最贵现货 ' + opp.pid;
@@ -383,7 +383,7 @@ const ARB_SWEEP_METHOD = `
                 if (qty < 2) continue;
                 const fRes = this._submitAgentFutOrder(ag, opp.pid,
                   { side: 'buy', type: 'LIMIT', tif: 'IOC', price: capPx, qty,
-                    positionAction: 'open', marginRate: 0.18, isArb: true });
+                    positionAction: 'open', marginRate: (ag.leverageX ? 1 / ag.leverageX : 0.18), isArb: true });
                 orderBudget -= 1; stats.orders += 1;
                 if (fRes && fRes.filled > 0) {
                   stats.futFilledQty += fRes.filled; stats.discountTrades += 1; acted += 1;
@@ -419,6 +419,242 @@ const ARB_SWEEP_METHOD = `
       }
 `;
 
+const V720_METHODS = `
+      _v720Stats() {
+        if (!globalThis.__nymy720Stats) globalThis.__nymy720Stats = { liqQueued: 0, liqExecuted: 0, liqSkippedRecovered: 0, liqBatches: 0, liqMaxBatchMs: 0, liqQueuePeak: 0, mmQuotes: 0, mmAgents: 0, levDist: {}, crossCount: 0, isolatedCount: 0 };
+        return globalThis.__nymy720Stats;
+      }
+      _assignLeverageProfiles() {
+        if (this._levProfilesDone) return;
+        this._levProfilesDone = true;
+        const stats = this._v720Stats();
+        const dist = {
+          farmer: [1, 1, 2, 3], merchant: [1, 2, 2, 3, 5], processor: [1, 1, 2, 3],
+          pension: [1, 1, 1, 2], bank_desk: [1, 2, 3, 5], market_maker: [1],
+          arbitrageur: [2, 3, 5, 10], fund: [2, 3, 5, 10, 20], hedge_fund: [2, 3, 5, 10],
+          cta: [3, 5, 10, 20], hft: [5, 10, 20], retail: [1, 2, 3, 5, 10, 20]
+        };
+        const crossP = { pension: 0.5, bank_desk: 0.5, fund: 0.5, hedge_fund: 0.5, arbitrageur: 0.4, merchant: 0.3, processor: 0.3, retail: 0.25, cta: 0.2, hft: 0.2, farmer: 0.15, market_maker: 0 };
+        const hash = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; };
+        for (const a of this.agents) {
+          if (!a) continue;
+          if (a.style === 'nolev_mm' || a.type === 'market_maker') {
+            a.leverageX = 1; a.marginMode = 'isolated'; a.leverageRange = [1, 1];
+          } else if (!a.leverageX) {
+            const opts = dist[a.type] || [1, 2, 3, 5];
+            const r = hash(a.agentId + '|' + a.type);
+            // risk appetite shifts the pick toward higher leverage
+            const idx = Math.min(opts.length - 1, Math.floor(Math.pow(r, 1.25 - Math.min(0.9, a.riskAppetite || 0.3)) * opts.length));
+            a.leverageX = opts[idx];
+            a.marginMode = hash(a.agentId + '|mode') < (crossP[a.type] ?? 0.25) ? 'cross' : 'isolated';
+            const base = 1 / a.leverageX;
+            a.leverageRange = a.leverageX <= 1 ? [1, 1] : [Math.max(0.01, base * 0.92), Math.min(1, base * 1.08)];
+          }
+          const k = a.leverageX + 'x';
+          stats.levDist[k] = (stats.levDist[k] || 0) + 1;
+          if (a.marginMode === 'cross') stats.crossCount += 1; else stats.isolatedCount += 1;
+        }
+      }
+      _ensureNoLevMarketMakers() {
+        this._assignLeverageProfiles();
+        const existing = this.agents.filter(a => a && a.style === 'nolev_mm');
+        const stats = this._v720Stats();
+        stats.mmAgents = existing.length;
+        if (existing.length >= 12) return existing;
+        const markets = typeof MARKETS_CONFIG !== 'undefined' ? MARKETS_CONFIG : [{ id: 'local' }];
+        const prods = Object.keys(this.futBooks);
+        const names = ['无杠杆做市一号', '现货做市柜台', '双边报价商', '稳健流动性台'];
+        for (const m of markets) {
+          for (let i = 0; i < 3; i++) {
+            const id = 'nolev_mm_' + m.id + '_' + (i + 1);
+            if (this.agentMap.has(id)) continue;
+            const ag = new he(id, 'market_maker', names[i % names.length] + '·' + m.id, 15000, m.id,
+              { style: 'nolev_mm', riskAppetite: 0.2, leverageRange: [1, 1], reactionMs: 200 });
+            ag.leverageX = 1; ag.marginMode = 'isolated'; ag.isMarketMaker = true;
+            for (const pid of prods) {
+              ag.inventory[pid] = 200;
+              ag.avgCost[pid] = this.futBooks[pid]?.lastTradePrice || 15;
+            }
+            this._registerAgent(ag, false);
+            existing.push(ag);
+          }
+        }
+        this._rebuildIndexes();
+        stats.mmAgents = existing.length;
+        return existing;
+      }
+      _runNoLevMarketMakers(allFutProds) {
+        const now = this.simTimeMs || 0;
+        if (now - (this._mmLastMs || 0) < 400) return;
+        this._mmLastMs = now;
+        const mms = this._ensureNoLevMarketMakers().filter(a => a.status === 'ACTIVE');
+        if (!mms.length || !allFutProds || !allFutProds.length) return;
+        const stats = this._v720Stats();
+        this._mmCursor = (this._mmCursor || 0) + 1;
+        for (let i = 0; i < mms.length; i++) {
+          const ag = mms[i];
+          const pid = allFutProds[(this._mmCursor + i * 3) % allFutProds.length];
+          if (this.isProductMarketClosed(pid) || this.isFuturesOpenFrozen(pid)) continue;
+          const book = this.futBooks[pid];
+          if (!book) continue;
+          const mid = book.lastTradePrice || this.futuresState[pid]?.price || 15;
+          if (!mid || mid <= 0) continue;
+          const pos = ag.futPositions[pid];
+          const net = (ag.availInventory ? ag.availInventory(pid) : 0)
+            + (pos && pos.side === 'long' ? pos.qty : 0) - (pos && pos.side === 'short' ? pos.qty : 0);
+          // inventory skew: long inventory -> quote lower to attract sells less / sells cheaper
+          const skew = Math.max(-0.02, Math.min(0.02, net / 20000));
+          const halfSpread = 0.004 + Math.min(0.006, Math.abs(net) / 100000);
+          const bid = Math.max(0.05, Math.round(mid * (1 - halfSpread - skew) * 100) / 100);
+          const ask = Math.max(bid + 0.01, Math.round(mid * (1 + halfSpread - skew) * 100) / 100);
+          book.cancelByOwner(ag.agentId, null, (o) => o.positionAction !== 'close', 'MM_REFRESH');
+          // 1x: marginRate=1, qty capped by actual cash / inventory
+          const buyQty = Math.min(120, Math.floor(ag.cash * 0.08 / Math.max(0.05, bid)));
+          if (buyQty >= 5 && !(pos && pos.side === 'short')) {
+            const r = this._submitAgentFutOrder(ag, pid, { side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: bid, qty: buyQty, positionAction: pos && pos.side === 'short' ? 'close' : 'open', marginRate: 1 });
+            if (r) stats.mmQuotes += 1;
+          }
+          const inv = ag.availInventory ? ag.availInventory(pid) : 0;
+          const sellQty = Math.min(120, Math.max(inv, Math.floor(ag.cash * 0.08 / Math.max(0.05, ask))));
+          if (sellQty >= 5 && !(pos && pos.side === 'long' && sellQty > pos.qty && inv < 5)) {
+            const isClose = !!(pos && pos.side === 'long');
+            const r = this._submitAgentFutOrder(ag, pid, { side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: ask, qty: isClose ? Math.min(sellQty, pos.qty) : sellQty, positionAction: isClose ? 'close' : 'open', marginRate: 1 });
+            if (r) stats.mmQuotes += 1;
+          }
+          // spot two-sided quote in home market, inventory/cash constrained
+          const sb = this.spotBooks[this._bookKey(ag.homeMarket, pid)];
+          if (sb && !this.isProductMarketClosed(pid)) {
+            const sMid = sb.lastTradePrice || mid;
+            const sBid = Math.max(0.05, Math.round(sMid * (1 - halfSpread - skew) * 100) / 100);
+            const sAsk = Math.max(sBid + 0.01, Math.round(sMid * (1 + halfSpread - skew) * 100) / 100);
+            sb.cancelByOwner(ag.agentId, null, null, 'MM_REFRESH');
+            const sq = Math.min(80, Math.floor(ag.cash * 0.05 / Math.max(0.05, sBid)));
+            if (sq >= 5) this._submitAgentSpotOrder(ag, ag.homeMarket, pid, { side: 'buy', type: 'LIMIT', tif: 'POST_ONLY', price: sBid, qty: sq });
+            const siq = Math.min(80, inv);
+            if (siq >= 5) this._submitAgentSpotOrder(ag, ag.homeMarket, pid, { side: 'sell', type: 'LIMIT', tif: 'POST_ONLY', price: sAsk, qty: siq });
+          }
+          ag.lastAction = '无杠杆做市 ' + pid + ' 买' + bid.toFixed(2) + '/卖' + ask.toFixed(2);
+        }
+      }
+      _checkAgentLiquidationsAndBankruptcy() {
+        // v7.2.0 batched liquidation: scan is cheap (only agents with
+        // positions, bankruptcy check rotates), execution is budgeted
+        // (<=12 liquidations and <=30ms per call) with a persistent queue,
+        // so a cascade cannot freeze the main loop in one synchronous pass.
+        // Queued entries are re-checked at execution: if price recovered,
+        // the liquidation is skipped (no stale/duplicate liquidation).
+        this._assignLeverageProfiles();
+        const stats = this._v720Stats();
+        if (!this._liqQueue) { this._liqQueue = []; this._liqQueuedKeys = new Set(); }
+        const queue = this._liqQueue, keys = this._liqQueuedKeys;
+        const enqueue = (ag, pid, sev) => {
+          const k = ag.agentId + '|' + pid;
+          if (keys.has(k)) return;
+          keys.add(k); queue.push({ agentId: ag.agentId, pid, sev });
+          stats.liqQueued += 1;
+          if (queue.length > stats.liqQueuePeak) stats.liqQueuePeak = queue.length;
+        };
+        const markOf = (pid, pos) => this.futBooks[pid]?.lastTradePrice || this.futuresState[pid]?.price || pos.entryPrice;
+        const posEquity = (pos, mark) => pos.margin + (mark - pos.entryPrice) * pos.qty * (pos.side === 'long' ? 1 : -1);
+        for (const ag of this.agents) {
+          if (!ag || ag.status === 'BANKRUPT') continue;
+          const pids = Object.keys(ag.futPositions || {});
+          if (!pids.length) continue;
+          if (ag.marginMode === 'cross') {
+            let maintTotal = 0; const rows = [];
+            for (const pid of pids) {
+              const pos = ag.futPositions[pid];
+              if (!pos || pos.qty <= 0 || pos.liquidating) continue;
+              const mark = markOf(pid, pos);
+              maintTotal += mark * pos.qty * pos.maintRate;
+              rows.push({ pid, pos, mark, eq: posEquity(pos, mark) });
+            }
+            if (!rows.length) continue;
+            const equity = ag.computeEquity((l, u) => this._getSpotRefPrice(l, u), (l) => this._getMarkPrice(l));
+            if (equity <= maintTotal) {
+              rows.sort((a, b) => a.eq - b.eq);
+              for (const r of rows) enqueue(ag, r.pid, 2);
+            }
+          } else {
+            for (const pid of pids) {
+              const pos = ag.futPositions[pid];
+              if (!pos || pos.qty <= 0 || pos.liquidating) continue;
+              const mark = markOf(pid, pos);
+              const eq = posEquity(pos, mark), maint = mark * pos.qty * pos.maintRate;
+              if (eq <= maint) enqueue(ag, pid, maint > 0 ? 1 - eq / maint : 1);
+            }
+          }
+        }
+        queue.sort((a, b) => b.sev - a.sev);
+        const t0 = Date.now();
+        let executed = 0, anyBankrupt = false;
+        while (queue.length && executed < 12 && Date.now() - t0 < 30) {
+          const item = queue.shift();
+          keys.delete(item.agentId + '|' + item.pid);
+          const ag = this.agentMap.get(item.agentId);
+          const pos = ag && ag.futPositions[item.pid];
+          if (!ag || ag.status === 'BANKRUPT' || !pos || pos.qty <= 0 || pos.liquidating) continue;
+          const book = this.futBooks[item.pid];
+          if (!book) continue;
+          const mark = markOf(item.pid, pos);
+          // re-check: cross accounts only liquidate while total equity
+          // is still at/below total maintenance; isolated per position.
+          if (ag.marginMode === 'cross') {
+            let maintTotal = 0;
+            for (const pid2 of Object.keys(ag.futPositions)) {
+              const p2 = ag.futPositions[pid2];
+              if (p2 && p2.qty > 0 && !p2.liquidating) maintTotal += markOf(pid2, p2) * p2.qty * p2.maintRate;
+            }
+            const equity = ag.computeEquity((l, u) => this._getSpotRefPrice(l, u), (l) => this._getMarkPrice(l));
+            if (equity > maintTotal) { stats.liqSkippedRecovered += 1; continue; }
+          } else if (posEquity(pos, mark) > mark * pos.qty * pos.maintRate) {
+            stats.liqSkippedRecovered += 1; continue;
+          }
+          book.cancelByOwner(ag.agentId, null, null, 'LIQ_CANCEL');
+          pos.lockedQty = 0; pos.liquidating = true;
+          const side = pos.side === 'long' ? 'sell' : 'buy';
+          const res = this._submitAgentFutOrder(ag, item.pid, { side, type: 'MARKET', tif: 'GTC', qty: pos.qty, positionAction: 'close', isLiquidation: true });
+          executed += 1; stats.liqExecuted += 1;
+          if (res) {
+            ag.liquidationCount += 1;
+            const v = { ts: Date.now(), agentId: ag.agentId, name: ag.name, agentName: ag.name, type: te[ag.type] || ag.type, prodId: item.pid, productId: item.pid, side: pos.side, qty: res.filled || pos.qty, remaining: res.remaining || 0, price: res.avgPrice || mark, markPrice: mark, remainingCash: Math.round(ag.cash), kind: 'LIQUIDATION', marginMode: ag.marginMode || 'isolated', leverageX: ag.leverageX || null };
+            this.liquidationFeed.unshift(v);
+            if (this.liquidationFeed.length > 80) this.liquidationFeed.length = 80;
+            this.game.onAgentLiquidation?.(v);
+          }
+        }
+        const batchMs = Date.now() - t0;
+        stats.liqBatches += 1;
+        if (batchMs > stats.liqMaxBatchMs) stats.liqMaxBatchMs = batchMs;
+        // Bankruptcy: rotate a slice per call instead of computing equity
+        // for every agent every risk tick.
+        const n = this.agents.length;
+        if (n) {
+          this._bankruptCursor = this._bankruptCursor || 0;
+          const slice = Math.min(n, 48);
+          for (let i = 0; i < slice; i++) {
+            const ag = this.agents[(this._bankruptCursor + i) % n];
+            if (!ag || ag.status === 'BANKRUPT') continue;
+            if (Object.keys(ag.futPositions || {}).length > 0) continue;
+            if (ag.cash + (ag.frozenCash || 0) >= 20) continue;
+            const equity = ag.computeEquity((l, u) => this._getSpotRefPrice(l, u), (l) => this._getMarkPrice(l));
+            if (equity < 20) {
+              Object.values(this.spotBooks).forEach((b) => b.cancelByOwner(ag.agentId, null, null, 'BANKRUPT'));
+              Object.values(this.futBooks).forEach((b) => b.cancelByOwner(ag.agentId, null, null, 'BANKRUPT'));
+              ag.status = 'BANKRUPT'; ag.bankruptAt = Date.now();
+              ag.lastAction = '资金枯竭 · 已破产退出'; anyBankrupt = true;
+              const v = { ts: Date.now(), agentId: ag.agentId, name: ag.name, agentName: ag.name, type: te[ag.type] || ag.type, equity: Math.round(equity), kind: 'BANKRUPT' };
+              this.liquidationFeed.unshift(v);
+              if (this.liquidationFeed.length > 80) this.liquidationFeed.length = 80;
+              this.game.onAgentBankrupt?.(v);
+            }
+          }
+          this._bankruptCursor = (this._bankruptCursor + slice) % n;
+        }
+        if (anyBankrupt) this._rebuildIndexes();
+      }
+`;
+
 function applyBundlePatches(src) {
   if (!TURBO) return src;
   const patches = [
@@ -433,12 +669,44 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.1.1"', 1, 'version-7.1.1'],
+    ['version: "7.0.0"', 'version: "7.2.0"', 1, 'version-7.2.0'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
     ['      _runPreDeliveryConvergence(e) {',
      ARB_SWEEP_METHOD + '      _runPreDeliveryConvergence(e) {', 1, 'arb-sweep-method'],
+    ['this._runBasisArbSweep(u), u.length)',
+     'this._runBasisArbSweep(u), this._runNoLevMarketMakers(u), u.length)',
+     1, 'nolev-mm-call'],
+    ['      _runPreDeliveryConvergence(e) {',
+     V720_METHODS + '      _runPreDeliveryConvergence(e) {', 1, 'v720-methods'],
+    // player leverage 1-100x: leverage field wins, marginRate floor 1%
+    ['let _ = ge(Number(t.marginRate) || 0.1, 0.03, 2);',
+     'let _ = t.leverage != null ? 1 / ge(Number(t.leverage) || 10, 1, 100) : ge(Number(t.marginRate) || 0.1, 0.01, 2);',
+     1, 'player-leverage-100x'],
+    // maintenance must stay below initial margin at high leverage
+    ['I = T >= 1 ? 0.03 : Math.max(0.03, +(T * 0.65).toFixed(4))',
+     'I = T >= 1 ? 0.03 : Math.max(0.003, +(T * 0.65).toFixed(4))', 1, 'player-maint-floor'],
+    ['ee = ge(Number(h.marginRate) || 0.1, 0.03, 2), se = ee >= 1 ? 0.03 : Math.max(0.03, +(ee * 0.65).toFixed(4))',
+     'ee = ge(Number(h.marginRate) || 0.1, 0.01, 2), se = ee >= 1 ? 0.03 : Math.max(0.003, +(ee * 0.65).toFixed(4))', 1, 'player-fill-maint-floor'],
+    ['return ne >= 1 ? 0.03 : Math.max(0.03, +(ne * 0.65).toFixed(4));',
+     'return ne >= 1 ? 0.03 : Math.max(0.003, +(ne * 0.65).toFixed(4));', 1, 'agent-maint-floor'],
+    // persist leverage profile fields on agents
+    ['riskAppetite: e.riskAppetite, leverageRange: [...e.leverageRange || [0.1, 0.2]], reactionMs: e.reactionMs, specSubtype: e.specSubtype, sentiment: e.sentiment || 0, lastAction: e.lastAction || ""',
+     'riskAppetite: e.riskAppetite, leverageRange: [...e.leverageRange || [0.1, 0.2]], leverageX: e.leverageX || null, marginMode: e.marginMode || "isolated", reactionMs: e.reactionMs, specSubtype: e.specSubtype, sentiment: e.sentiment || 0, lastAction: e.lastAction || ""',
+     1, 'agent-export-lev'],
+    ['Array.isArray(a.leverageRange) && a.leverageRange.length === 2 && (l.leverageRange = [...a.leverageRange]),',
+     'Array.isArray(a.leverageRange) && a.leverageRange.length === 2 && (l.leverageRange = [...a.leverageRange]), a.leverageX && (l.leverageX = a.leverageX), a.marginMode && (l.marginMode = a.marginMode),',
+     1, 'agent-import-lev'],
+    // stepped-margin brake floor only applies once the brake has actually
+    // stepped up; at step 0 the old 10% floor silently capped leverage at 10x
+    ['let R = Number(this.state.futures.quotes?.[r]?.dynamicMarginRate || this.multiAgentMarket.futuresState?.[r]?.dynamicMarginRate || 0), T = p === "open" && R > _ ? R : _',
+     'let R = (Number(this.state.futures.quotes?.[r]?.marginStepIndex || this.multiAgentMarket.futuresState?.[r]?.marginStepIndex || 0) > 0 ? Number(this.state.futures.quotes?.[r]?.dynamicMarginRate || this.multiAgentMarket.futuresState?.[r]?.dynamicMarginRate || 0) : 0), T = p === "open" && R > _ ? R : _',
+     1, 'player-brake-floor'],
+    ['let b = this.futuresState[e]?.dynamicMarginRate || 0.1, P = l.leverageRange[0]',
+     'let b = (this.futuresState[e]?.marginStepIndex || 0) > 0 ? (this.futuresState[e]?.dynamicMarginRate || 0.1) : 0.01, P = l.leverageRange[0]',
+     1, 'agent-brake-floor'],
+
   ];
   let out = src;
   for (const [from, to, count, label] of patches) {
@@ -449,7 +717,16 @@ function applyBundlePatches(src) {
     }
     out = out.split(from).join(to);
   }
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arbitrage sweep enabled');
+  // Remove the original synchronous all-agent liquidation pass; the
+  // batched queue version is injected via V720_METHODS above.
+  const liqRe = /      _checkAgentLiquidationsAndBankruptcy\(\) \{\n        let e = false;[\s\S]*?\n      \}\n      _multiMarketSpotAnchor/;
+  const liqMatches = out.match(new RegExp(liqRe, 'g')) || [];
+  if (liqMatches.length !== 1) {
+    console.error(`turbo patch liq-batch: expected 1 match, found ${liqMatches.length}; refusing to start`);
+    process.exit(1);
+  }
+  out = out.replace(liqRe, '      _multiMarketSpotAnchor');
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation (v7.2.0)');
   return out;
 }
 
@@ -676,7 +953,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats, ws: wsTraffic }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });
