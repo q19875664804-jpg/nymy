@@ -16,6 +16,19 @@ import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DIST = path.join(ROOT, 'dist');
+const SERVER_VERSION = '7.3.1';
+const SERVER_STARTED_AT = Date.now();
+// CPU% of this process since last sample (status panel polls ~1s)
+let _lastCpu = process.cpuUsage(), _lastCpuAt = Date.now(), _cpuPercent = 0;
+function cpuPercent() {
+  const now = Date.now(), cur = process.cpuUsage();
+  const dtMs = now - _lastCpuAt;
+  if (dtMs >= 200) {
+    _cpuPercent = Math.round(((cur.user + cur.system) - (_lastCpu.user + _lastCpu.system)) / 1000 / dtMs * 100);
+    _lastCpu = cur; _lastCpuAt = now;
+  }
+  return _cpuPercent;
+}
 const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.NYMY_DATA_DIR || path.join(os.tmpdir(), 'nymy-data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -427,7 +440,7 @@ const ARB_SWEEP_METHOD = `
 
 const V720_METHODS = `
       _v720Stats() {
-        if (!globalThis.__nymy720Stats) globalThis.__nymy720Stats = { liqQueued: 0, liqExecuted: 0, liqSkippedRecovered: 0, liqBatches: 0, liqMaxBatchMs: 0, liqQueuePeak: 0, mmQuotes: 0, mmAgents: 0, levDist: {}, crossCount: 0, isolatedCount: 0 };
+        if (!globalThis.__nymy720Stats) globalThis.__nymy720Stats = { liqQueued: 0, liqExecuted: 0, liqSkippedRecovered: 0, liqBatches: 0, liqMaxBatchMs: 0, liqQueuePeak: 0, liqQueueLen: 0, mmQuotes: 0, mmAgents: 0, levDist: {}, crossCount: 0, isolatedCount: 0 };
         return globalThis.__nymy720Stats;
       }
       _assignLeverageProfiles() {
@@ -630,6 +643,7 @@ const V720_METHODS = `
           }
         }
         const batchMs = Date.now() - t0;
+        stats.liqQueueLen = queue.length;
         stats.liqBatches += 1;
         if (batchMs > stats.liqMaxBatchMs) stats.liqMaxBatchMs = batchMs;
         // Bankruptcy: rotate a slice per call instead of computing equity
@@ -739,7 +753,7 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.3.0"', 1, 'version-7.3.0'],
+    ['version: "7.0.0"', 'version: "7.3.1"', 1, 'version-7.3.1'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
@@ -851,7 +865,7 @@ function applyBundlePatches(src) {
     process.exit(1);
   }
   out = out.replace(liqRe, '      _multiMarketSpotAnchor');
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.3.0)');
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.3.1)');
   return out;
 }
 
@@ -889,7 +903,7 @@ try {
 //  - ecoSummary / unchanged patch slices / unchanged futures quotes are
 //    not re-sent (frontend keeps prior state for absent fields).
 //  - Long floats rounded to 6dp (display needs 2dp); telemetry trimmed.
-const wsTraffic = { connections: 0, messages: 0, rawBytes: 0, wireBytes: 0, compressed: 0 };
+const wsTraffic = { connections: 0, activeConnections: 0, messages: 0, rawBytes: 0, wireBytes: 0, compressed: 0 };
 globalThis.__nymyWsTraffic = wsTraffic;
 
 function roundFloats(v) {
@@ -1092,7 +1106,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic, perf: perfSummary() }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic, perf: perfSummary() }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });
@@ -1133,6 +1147,10 @@ server.on('upgrade', async (req, socket) => {
     const useDeflate = /permessage-deflate/.test(req.headers['sec-websocket-extensions'] || '');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${useDeflate ? 'Sec-WebSocket-Extensions: permessage-deflate\r\n' : ''}\r\n`);
     wsTraffic.connections += 1;
+    wsTraffic.activeConnections += 1;
+    let wsCounted = true;
+    const wsDec = () => { if (wsCounted) { wsCounted = false; wsTraffic.activeConnections = Math.max(0, wsTraffic.activeConnections - 1); } };
+    socket.on('close', wsDec); socket.on('error', wsDec);
     const saver = new TrafficSaver();
     const compressor = useDeflate ? new WsCompressor() : null;
     const inflator = useDeflate ? new WsInflator() : null;

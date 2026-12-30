@@ -398,6 +398,17 @@ bash "$APP_DIR/deploy/termux/install-nymy-tunnel.sh"
 EOS
 chmod +x "$APP_DIR/start-nymy.sh" "$APP_DIR/stop-nymy.sh" "$APP_DIR/status-nymy.sh" "$APP_DIR/update-nymy.sh"
 
+# 终端实时状态面板启动器（家目录一条命令打开，Ctrl+C 退出）
+cat > "$HOME/status-live-nymy.sh" <<EOS
+#!/data/data/com.termux/files/usr/bin/bash
+# nymy 实时状态面板：每秒刷新 tick/CPU/内存/WS流量/强平队列/隧道状态
+[ -f "\$HOME/nymy-data/nymy.env" ] && . "\$HOME/nymy-data/nymy.env"
+export NYMY_DATA_DIR="\${NYMY_DATA_DIR:-\$HOME/nymy-data}"
+exec node "$APP_DIR/scripts/status-live.mjs" "\$@"
+EOS
+cp "$HOME/status-live-nymy.sh" "$APP_DIR/status-live-nymy.sh"
+chmod +x "$HOME/status-live-nymy.sh" "$APP_DIR/status-live-nymy.sh"
+
 mkdir -p "$HOME/.termux/boot"
 cat > "$HOME/.termux/boot/nymy.sh" <<EOS
 #!/data/data/com.termux/files/usr/bin/bash
@@ -414,7 +425,8 @@ if bash "$APP_DIR/start-nymy.sh"; then
 部署完成 ✅（本地 + 公网健康检查均已验证通过）
 公网地址: https://$HOSTNAME_FQDN
 常用命令:
-  bash ~/nymy-server/status-nymy.sh   # 看状态
+  bash ~/status-live-nymy.sh          # 实时状态面板（每秒刷新，Ctrl+C 退出）
+  bash ~/nymy-server/status-nymy.sh   # 看状态（一次性）
   bash ~/nymy-server/stop-nymy.sh     # 停止
   bash ~/nymy-server/start-nymy.sh    # 启动/重启（自动自检重试）
   bash ~/nymy-server/update-nymy.sh   # 更新代码（自动备份存档+自检）
