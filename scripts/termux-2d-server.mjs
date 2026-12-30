@@ -16,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DIST = path.join(ROOT, 'dist');
-const SERVER_VERSION = '7.3.1';
+const SERVER_VERSION = '7.4.0';
 const SERVER_STARTED_AT = Date.now();
 // CPU% of this process since last sample (status panel polls ~1s)
 let _lastCpu = process.cpuUsage(), _lastCpuAt = Date.now(), _cpuPercent = 0;
@@ -272,6 +272,26 @@ const env = {
 // Every patch asserts its exact match count; if the bundle changes shape
 // the server refuses to start rather than silently running unpatched.
 const TURBO = process.env.NYMY_TURBO !== '0';
+// Deep-book (500-level) seeding budget (v7.4.0): seeding real NPC orders
+// at every tick price is the spike source when levels are consumed or the
+// price moves (hundreds of levels x up to 24 agent attempts x full-book
+// scans in one synchronous pass = multi-second tick on a phone). Deep
+// seeding (>50 levels) now shares a hard time budget: at most 16ms per
+// 200ms window across all books, at most 10ms per call; unfinished levels
+// simply continue on the next maintain/ensure pass until the book is full.
+// The 500 levels themselves are unchanged and fully tradable.
+globalThis.__nymySeedStats = { calls: 0, grantedMs: 0, skipped: 0 };
+let _seedWindowStart = 0, _seedWindowUsed = 0;
+globalThis.__nymySeedDeadline = () => {
+  const now = Date.now();
+  if (now - _seedWindowStart >= 200) { _seedWindowStart = now; _seedWindowUsed = 0; }
+  const grant = Math.min(10, 16 - _seedWindowUsed);
+  globalThis.__nymySeedStats.calls += 1;
+  if (grant <= 0) { globalThis.__nymySeedStats.skipped += 1; return now - 1; }
+  _seedWindowUsed += grant;
+  globalThis.__nymySeedStats.grantedMs += grant;
+  return now + grant;
+};
 globalThis.__nymyArbStats = {
   sweeps: 0, orders: 0, spotFilledQty: 0, futFilledQty: 0,
   premiumTrades: 0, discountTrades: 0, crossSpotTrades: 0,
@@ -339,9 +359,12 @@ const ARB_SWEEP_METHOD = `
         let orderBudget = 48;
         // v7.3.0: build+sort participant pool once per sweep (was filter+
         // random-comparator sort of ~240 agents per opportunity, 8x/sweep)
-        const poolAll = this.agents
-          .filter(a => a && a.status === 'ACTIVE' && a.cash >= 30)
-          .sort((a, b) => (typeRank[a.type] ?? 9) - (typeRank[b.type] ?? 9));
+        if (!this._arbPoolCache || nowMs - this._arbPoolCache.at > 1000) {
+          this._arbPoolCache = { at: nowMs, pool: this.agents
+            .filter(a => a && a.status === 'ACTIVE' && a.cash >= 30)
+            .sort((a, b) => (typeRank[a.type] ?? 9) - (typeRank[b.type] ?? 9)) };
+        }
+        const poolAll = this._arbPoolCache.pool;
         const poolRot = poolAll.length ? Math.floor(Math.random() * Math.min(24, poolAll.length)) : 0;
         const pool = poolRot ? poolAll.slice(poolRot).concat(poolAll.slice(0, poolRot)) : poolAll;
         for (const opp of opps.slice(0, 6)) {
@@ -510,7 +533,11 @@ const V720_METHODS = `
         if (!mms.length || !allFutProds || !allFutProds.length) return;
         const stats = this._v720Stats();
         this._mmCursor = (this._mmCursor || 0) + 1;
-        for (let i = 0; i < mms.length; i++) {
+        const __mmDeadline = Date.now() + 6;
+        const __mmStart = this._mmCursor % mms.length;
+        for (let ii = 0; ii < mms.length; ii++) {
+          if (ii > 0 && Date.now() > __mmDeadline) break;
+          const i = (__mmStart + ii) % mms.length;
           const ag = mms[i];
           const pid = allFutProds[(this._mmCursor + i * 3) % allFutProds.length];
           if (this.isProductMarketClosed(pid) || this.isFuturesOpenFrozen(pid)) continue;
@@ -753,7 +780,7 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.3.1"', 1, 'version-7.3.1'],
+    ['version: "7.0.0"', 'version: "7.4.0"', 1, 'version-7.4.0'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
@@ -845,6 +872,89 @@ function applyBundlePatches(src) {
     ['(n - this.lastPersistAt >= Rt) && this._persistState(false);',
      '((n - this.lastPersistAt >= Rt) && (() => { const __p3 = performance.now(); this._persistState(false); globalThis.__nymyPerfMark?.("persist", __p3); })());',
      1, 'perf-persist'],
+    // ---- v7.4.0 deep-book (500 levels) budget + indexes ----
+    // Seed deadline: deep seeding only (>50 levels); shallow init seeding
+    // keeps its old synchronous behaviour so a fresh world still boots
+    // with liquidity.
+    ['let u = o ? x(Number(a) || this.activeSpotLevels || 50, 1, r) : 4,',
+     'let u = o ? x(Number(a) || this.activeSpotLevels || 50, 1, r) : 4, __seedDeadline = u > 50 && globalThis.__nymySeedDeadline ? globalThis.__nymySeedDeadline() : Infinity,',
+     1, 'seed-spot-deadline'],
+    ['let l = s ? x(Number(o) || this.activeFutLevels || 50, 1, r) : 5,',
+     'let l = s ? x(Number(o) || this.activeFutLevels || 50, 1, r) : 5, __seedDeadline = l > 50 && globalThis.__nymySeedDeadline ? globalThis.__nymySeedDeadline() : Infinity,',
+     1, 'seed-fut-deadline'],
+    ['for (let F = y - W; F >= f && v.size < L; F -= W) {',
+     'for (let F = y - W; F >= f && v.size < L && Date.now() <= __seedDeadline; F -= W) {', 1, 'seed-spot-bid-budget'],
+    ['for (let F = y + O; F <= g && m.size < B; F += O) {',
+     'for (let F = y + O; F <= g && m.size < B && Date.now() <= __seedDeadline; F += O) {', 1, 'seed-spot-ask-budget'],
+    ['for (let H = C - O; H >= m && z.size < B; H -= O) {',
+     'for (let H = C - O; H >= m && z.size < B && Date.now() <= __seedDeadline; H -= O) {', 1, 'seed-fut-bid-budget'],
+    ['for (let H = v + k; H <= S && L.size < W; H += k) {',
+     'for (let H = v + k; H <= S && L.size < W && Date.now() <= __seedDeadline; H += k) {', 1, 'seed-fut-ask-budget'],
+    // agent attempt loops also respect the deadline (a failing level used
+    // to try 24 agents, each with full-book scans)
+    ['for (let X = 0; X < Math.min(E.length, 24); X++) {',
+     'for (let X = 0; X < Math.min(E.length, 24) && Date.now() <= __seedDeadline; X++) {', 1, 'seed-spot-bid-attempts'],
+    ['for (let J = 0; J < Math.min(D.length, 24); J++) {',
+     'for (let J = 0; J < Math.min(D.length, 24) && Date.now() <= __seedDeadline; J++) {', 1, 'seed-spot-ask-attempts'],
+    ['for (let le = 0; le < Math.min(N.length, 24); le++) {',
+     'for (let le = 0; le < Math.min(N.length, 24) && Date.now() <= __seedDeadline; le++) {', 1, 'seed-fut-bid-attempts'],
+    ['for (let le = 0; le < Math.min(Y.length, 24); le++) {',
+     'for (let le = 0; le < Math.min(Y.length, 24) && Date.now() <= __seedDeadline; le++) {', 1, 'seed-fut-ask-attempts'],
+    // ensure-depth is called on every 5Hz delta build; throttle deep checks
+    ['ensureBookDepth(e, s, o = null) {\n        if (this.isProductMarketClosed(s)) return;\n        let a = this.spotBooks[this._bookKey(e, s)];\n        if (!a) return;',
+     'ensureBookDepth(e, s, o = null) {\n        if (this.isProductMarketClosed(s)) return;\n        let a = this.spotBooks[this._bookKey(e, s)];\n        if (!a) return;\n        if ((Number(o) || this.activeSpotLevels || 50) > 50) { const __now = Date.now(); if (__now - (a._ensureAt || 0) < 900) return; a._ensureAt = __now; }',
+     1, 'ensure-spot-throttle'],
+    ['ensureFutBookDepth(e, s = null) {\n        if (this.isProductMarketClosed(e) || this.isFuturesOpenFrozen(e)) return;\n        let o = this.futBooks[e];\n        if (!o) return;',
+     'ensureFutBookDepth(e, s = null) {\n        if (this.isProductMarketClosed(e) || this.isFuturesOpenFrozen(e)) return;\n        let o = this.futBooks[e];\n        if (!o) return;\n        if ((Number(s) || this.activeFutLevels || 50) > 50) { const __now = Date.now(); if (__now - (o._ensureAt || 0) < 900) return; o._ensureAt = __now; }',
+     1, 'ensure-fut-throttle'],
+    // owner index maintenance on insert
+    ['s.splice(u, 0, e);', 's.splice(u, 0, e); this._indexOrder(e);', 1, 'owner-index-resting'],
+    ['this.pendingMarketOrders.splice(a, 0, e);',
+     'this.pendingMarketOrders.splice(a, 0, e); this._indexOrder(e);', 1, 'owner-index-pending'],
+    // depth(): cumQty/orderCount are never read by the frontend; skip them
+    ['d.qty += g.remaining, d.orderCount += 1, y += g.remaining, d.cumQty = y,',
+     'd.qty += g.remaining,', 1, 'depth-skip-cumqty'],
+    // book snapshot cache 150ms (broadcast builds it every delta per session)
+    ['      getOrderBookSnapshot(e, s, o = 50, a = "PLAYER") {',
+     '      getOrderBookSnapshot(e, s, o = 50, a = "PLAYER") { const __k = "S|" + e + "|" + s + "|" + o + "|" + a, __now = Date.now(), __c = this._snapCache?.get(__k); if (__c && __now - __c.at < 150) return __c.val; const __v = this._getOrderBookSnapshotInner(e, s, o, a); if (!this._snapCache) this._snapCache = new Map(); if (this._snapCache.size > 64) this._snapCache.clear(); this._snapCache.set(__k, { at: __now, val: __v }); return __v; }\n      _getOrderBookSnapshotInner(e, s, o = 50, a = "PLAYER") {',
+     1, 'spot-snapshot-cache'],
+    ['      getFuturesBookSnapshot(e, s = 50, o = "PLAYER") {',
+     '      getFuturesBookSnapshot(e, s = 50, o = "PLAYER") { const __k = "F|" + e + "|" + s + "|" + o, __now = Date.now(), __c = this._snapCache?.get(__k); if (__c && __now - __c.at < 150) return __c.val; const __v = this._getFuturesBookSnapshotInner(e, s, o); if (!this._snapCache) this._snapCache = new Map(); if (this._snapCache.size > 64) this._snapCache.clear(); this._snapCache.set(__k, { at: __now, val: __v }); return __v; }\n      _getFuturesBookSnapshotInner(e, s = 50, o = "PLAYER") {',
+     1, 'fut-snapshot-cache'],
+    // market sub-phase timing (v7.4.0, visible in /api/turbo/status)
+    ['_maintainRealSpotQuotes(e, s) {',
+     '_maintainRealSpotQuotes(e, s) { const __pt = performance.now(); try { return this._maintainRealSpotQuotesInner(e, s); } finally { globalThis.__nymyPerfMark?.("maintainSpot", __pt); } }\n      _maintainRealSpotQuotesInner(e, s) {',
+     1, 'perf-maintainSpot'],
+    ['_maintainRealFutQuotes(e) {',
+     '_maintainRealFutQuotes(e) { const __pt = performance.now(); try { return this._maintainRealFutQuotesInner(e); } finally { globalThis.__nymyPerfMark?.("maintainFut", __pt); } }\n      _maintainRealFutQuotesInner(e) {',
+     1, 'perf-maintainFut'],
+    ['_runAgentSpotRound(e, s, o = false) {',
+     '_runAgentSpotRound(e, s, o = false) { const __pt = performance.now(); try { return this._runAgentSpotRoundInner(e, s, o); } finally { globalThis.__nymyPerfMark?.("agentSpot", __pt); } }\n      _runAgentSpotRoundInner(e, s, o = false) {',
+     1, 'perf-agentSpot'],
+    ['_runAgentFutRound(e, s = false) {',
+     '_runAgentFutRound(e, s = false) { const __pt = performance.now(); try { return this._runAgentFutRoundInner(e, s); } finally { globalThis.__nymyPerfMark?.("agentFut", __pt); } }\n      _runAgentFutRoundInner(e, s = false) {',
+     1, 'perf-agentFut'],
+    ['_syncAllPricesToGame() {',
+     '_syncAllPricesToGame() { const __now = Date.now(); if (__now - (this._syncPricesAt || 0) < 400) return; this._syncPricesAt = __now; const __pt = performance.now(); try { return this._syncAllPricesToGameInner(); } finally { globalThis.__nymyPerfMark?.("syncPrices", __pt); } }\n      _syncAllPricesToGameInner() {',
+     1, 'perf-syncPrices'],
+    ['_updateAllMarkPrices() {',
+     '_updateAllMarkPrices() { const __pt = performance.now(); try { return this._updateAllMarkPricesInner(); } finally { globalThis.__nymyPerfMark?.("markPrices", __pt); } }\n      _updateAllMarkPricesInner() {',
+     1, 'perf-markPrices'],
+    ['_seedRealBookLiquidity(e, s, o = false, a = null) {',
+     '_seedRealBookLiquidity(e, s, o = false, a = null) { const __pt = performance.now(); try { return this._seedRealBookLiquidityInner(e, s, o, a); } finally { globalThis.__nymyPerfMark?.("seedSpot", __pt); } }\n      _seedRealBookLiquidityInner(e, s, o = false, a = null) {',
+     1, 'perf-seedSpot'],
+    ['_seedRealFutLiquidity(e, s = false, o = null) {',
+     '_seedRealFutLiquidity(e, s = false, o = null) { const __pt = performance.now(); try { return this._seedRealFutLiquidityInner(e, s, o); } finally { globalThis.__nymyPerfMark?.("seedFut", __pt); } }\n      _seedRealFutLiquidityInner(e, s = false, o = null) {',
+     1, 'perf-seedFut'],
+    ['runEveryTickDeliveryGuard(e = null) {',
+     'runEveryTickDeliveryGuard(e = null) { if (!e && this.simTimeMs - (this._deliveryGuardAt || 0) < 400) return; this._deliveryGuardAt = this.simTimeMs; const __pt = performance.now(); try { return this.runEveryTickDeliveryGuardInner(e); } finally { globalThis.__nymyPerfMark?.("deliveryGuard", __pt); } }\n      runEveryTickDeliveryGuardInner(e = null) {',
+     1, 'perf-deliveryGuard'],
+    ['_runArbitrageur(e, s) {',
+     '_runArbitrageur(e, s) { const __pt = performance.now(); try { return this._runArbitrageurInner(e, s); } finally { globalThis.__nymyPerfMark?.("arbitrageur", __pt); } }\n      _runArbitrageurInner(e, s) {',
+     1, 'perf-arbitrageur'],
+    ['buildSubscribedMarketData(t, n = false) {',
+     'buildSubscribedMarketData(t, n = false) { const __pt = performance.now(); try { return this.buildSubscribedMarketDataInner(t, n); } finally { globalThis.__nymyPerfMark?.("subscribedData", __pt); } }\n      buildSubscribedMarketDataInner(t, n = false) {',
+     1, 'perf-subscribedData'],
 
   ];
   let out = src;
@@ -865,7 +975,91 @@ function applyBundlePatches(src) {
     process.exit(1);
   }
   out = out.replace(liqRe, '      _multiMarketSpotAnchor');
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.3.1)');
+  // v7.4.0 book hot-path replacements: owner-indexed cancelByOwner (was a
+  // full 2x500-level scan per owner, 24 owners per quote-maintain pass),
+  // TTL-cached hasOpp1Orders (was a full scan per seed attempt) and
+  // totalQty (was a full scan per book per tick in _syncAllPricesToGame).
+  const bookReplacements = [
+    [/      totalQty\(e\) \{[\s\S]*?\n      \}\n      countDistinctLevels/,
+     `      totalQty(e) {
+        const __now = Date.now();
+        if (this._tqCache && __now - this._tqCache.at < 800 && this._tqCache[e] != null) return this._tqCache[e];
+        let s = e === "buy" ? this.bids : this.asks, o = 0;
+        for (let a = 0; a < s.length; a++) s[a].remaining > 0 && (o += s[a].remaining);
+        if (!this._tqCache || __now - this._tqCache.at >= 800) this._tqCache = { at: __now };
+        this._tqCache[e] = o;
+        return o;
+      }
+      countDistinctLevels`, 'totalqty-cache'],
+    [/      hasOpp1Orders\(e = null\) \{[\s\S]*?\n      \}\n      _hasMatchingPendingMarket/,
+     `      hasOpp1Orders(e = null) {
+        const __now = Date.now();
+        if (this._pegCache && __now - this._pegCache.at < 150 && this._pegCache.key === e) return this._pegCache.val;
+        let val = false;
+        if (e !== "sell") for (let s = 0; s < this.bids.length; s++) if (this._isPeggedOrder(this.bids[s])) { val = true; break; }
+        if (!val && e !== "buy") for (let s = 0; s < this.asks.length; s++) if (this._isPeggedOrder(this.asks[s])) { val = true; break; }
+        this._pegCache = { at: __now, key: e, val };
+        return val;
+      }
+      _hasMatchingPendingMarket`, 'peg-cache'],
+    [/      cancelByOwner\(e, s = null, o = null, a = "CANCEL"\) \{[\s\S]*?\n      \}\n      restoreOrder/,
+     `      _indexOrder(e) {
+        if (!e || !e.ownerId) return;
+        if (!this._ownerIdx) this._ownerIdx = new Map();
+        let set = this._ownerIdx.get(e.ownerId);
+        if (!set) { set = new Set(); this._ownerIdx.set(e.ownerId, set); }
+        set.add(e);
+        if (set.size > 160) for (const o of set) if (!o || o.remaining <= 0) set.delete(o);
+        if (e.pegMode) this._pegCache = null;
+      }
+      cancelByOwner(e, s = null, o = null, a = "CANCEL") {
+        const idx = this._ownerIdx?.get(e);
+        if (!idx || !idx.size) {
+          // Fallback: owner never indexed (should not happen; all inserts
+          // go through _insertResting/_insertPendingMarket).
+          let l = [];
+          return (s === "buy" ? [this.bids, this.pendingMarketOrders] : s === "sell" ? [this.asks, this.pendingMarketOrders] : [this.bids, this.asks, this.pendingMarketOrders]).forEach((d) => {
+            for (let y = d.length - 1; y >= 0; y--) {
+              let f = d[y];
+              if (!(s && d === this.pendingMarketOrders && f.side !== s) && f.ownerId === e && (!o || o(f))) {
+                if (f.isLiquidation && (a === "USER" || a === "LIQ_CANCEL" || a === "QUOTE_REFRESH")) continue;
+                d.splice(y, 1);
+                let g = f.remaining;
+                f.remaining = 0, f.status = "CANCELED", g > 0 && (typeof this.onOrderCanceled == "function" && this.onOrderCanceled(f, a, g), l.push(f));
+              }
+            }
+          }), l;
+        }
+        const out = [];
+        for (const f of [...idx]) {
+          if (!f || f.remaining <= 0) { idx.delete(f); continue; }
+          if (s && f.side !== s) continue;
+          if (o && !o(f)) continue;
+          if (f.isLiquidation && (a === "USER" || a === "LIQ_CANCEL" || a === "QUOTE_REFRESH")) continue;
+          let removed = false;
+          for (const arr of [this.bids, this.asks, this.pendingMarketOrders]) {
+            const i = arr.indexOf(f);
+            if (i >= 0) { arr.splice(i, 1); removed = true; break; }
+          }
+          idx.delete(f);
+          if (!removed) continue;
+          const g = f.remaining;
+          f.remaining = 0; f.status = "CANCELED";
+          if (g > 0) { if (typeof this.onOrderCanceled == "function") this.onOrderCanceled(f, a, g); out.push(f); }
+        }
+        return out;
+      }
+      restoreOrder`, 'cancel-by-owner-index']
+  ];
+  for (const [re, replacement, label] of bookReplacements) {
+    const matches = out.match(new RegExp(re, 'g')) || [];
+    if (matches.length !== 1) {
+      console.error(`turbo patch ${label}: expected 1 match, found ${matches.length}; refusing to start`);
+      process.exit(1);
+    }
+    out = out.replace(re, replacement);
+  }
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.4.0)');
   return out;
 }
 
@@ -912,7 +1106,50 @@ function roundFloats(v) {
   if (v && typeof v === 'object') { const o = {}; for (const [k, x] of Object.entries(v)) o[k] = roundFloats(x); return o; }
   return v;
 }
-function slimBook(book) {
+// Deep-book delta (v7.4.0): a 500-level book re-sent whole at 5Hz is
+// ~11KB raw per delta plus a 1000-row frontend rebuild. After the first
+// full send per subscription we ship only changed levels ([price,qty,
+// ownerQty?]) and removed prices (rb/ra); the frontend merges them into
+// its stored 500-level book (bookFull=false). Shallow books (<=60 levels
+// a side) keep the old full send.
+function diffBookLevels(prev, levels) {
+  const changed = [], seen = new Set();
+  for (const l of levels) {
+    seen.add(l[0]);
+    const p = prev.get(l[0]);
+    if (!p || p[0] !== l[1] || (p[1] || 0) !== (l[2] || 0)) changed.push(l);
+    prev.set(l[0], [l[1], l[2] || 0]);
+  }
+  const removed = [];
+  for (const price of prev.keys()) if (!seen.has(price)) { removed.push(price); prev.delete(price); }
+  return { changed, removed };
+}
+function slimBook(book, state) {
+  if (book && state && Array.isArray(book.bids) && Array.isArray(book.asks)
+      && (book.bids.length > 60 || book.asks.length > 60)) {
+    const lvl = (l) => l.ownerQty ? [l.price, l.qty, l.ownerQty] : [l.price, l.qty];
+    const bids = book.bids.map(lvl), asks = book.asks.map(lvl);
+    if (!state.prev || Date.now() - (state.lastFullAt || 0) > 60000) {
+      state.lastFullAt = Date.now();
+      state.prev = { bids: new Map(bids.map(l => [l[0], [l[1], l[2] || 0]])), asks: new Map(asks.map(l => [l[0], [l[1], l[2] || 0]])) };
+      book.b = bids; book.a = asks; book.bookFull = true;
+    } else {
+      const db = diffBookLevels(state.prev.bids, bids);
+      const da = diffBookLevels(state.prev.asks, asks);
+      book.b = db.changed; book.a = da.changed;
+      if (db.removed.length) book.rb = db.removed;
+      if (da.removed.length) book.ra = da.removed;
+      book.bookFull = false;
+    }
+    delete book.bids; delete book.asks;
+    if (Array.isArray(book.trades)) {
+      book.t = book.trades.map(t => [t.side === 'sell' ? 1 : 0, t.price, t.qty, t.makerName, t.takerName, t.makerRole, t.takerRole]);
+      delete book.trades;
+    }
+    delete book.bidQty; delete book.askQty;
+    return book;
+  }
+  if (state) state.prev = null; // shallow again: next deep send is full
   if (!book || typeof book !== 'object') return book;
   // Array-encoded levels/trades; the frontend expands b/a/t back to
   // bids/asks/trades in _handleMessage (dist bundle patched in v7.1.1).
@@ -933,11 +1170,12 @@ class TrafficSaver {
     this.lastQuotes = new Map();
     this.lastMarketPrices = new Map();
     this.klines = { spot: null, fut: null }; // Map key->json, null = need full
+    this.books = { spot: { prev: null }, fut: { prev: null } };
     this.subKey = null;
   }
   onSubscribe(sub) {
-    const key = JSON.stringify([sub?.activeTab, sub?.spotMarketId, sub?.spotProductId, sub?.spotKlineInterval, sub?.futProductId, sub?.futKlineInterval]);
-    if (key !== this.subKey) { this.subKey = key; this.klines = { spot: null, fut: null }; }
+    const key = JSON.stringify([sub?.activeTab, sub?.spotMarketId, sub?.spotProductId, sub?.spotKlineInterval, sub?.futProductId, sub?.futKlineInterval, sub?.spotLevels, sub?.futLevels]);
+    if (key !== this.subKey) { this.subKey = key; this.klines = { spot: null, fut: null }; this.books = { spot: { prev: null }, fut: { prev: null } }; }
   }
   diffKlines(kind, bars) {
     if (!Array.isArray(bars)) return bars;
@@ -964,8 +1202,8 @@ class TrafficSaver {
     if (msg.type !== 'delta' && msg.type !== 'snapshot') return str;
     const sub = msg.subscribed;
     if (sub) {
-      if (sub.spotBook) slimBook(sub.spotBook);
-      if (sub.futBook) slimBook(sub.futBook);
+      if (sub.spotBook) slimBook(sub.spotBook, this.books.spot);
+      if (sub.futBook) slimBook(sub.futBook, this.books.fut);
       if (sub.spotKlines) { sub.spotKlines = this.diffKlines('spot', sub.spotKlines); sub.spotKlinesFull = false; }
       if (sub.futKlines) { sub.futKlines = this.diffKlines('fut', sub.futKlines); sub.futKlinesFull = false; }
     }
@@ -1106,7 +1344,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic, perf: perfSummary() }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, seed: globalThis.__nymySeedStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic, perf: perfSummary() }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });

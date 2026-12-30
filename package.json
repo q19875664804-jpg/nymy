@@ -1,6 +1,6 @@
 {
   "name": "nymy-3d-cloud",
-  "version": "7.3.1",
+  "version": "7.4.0",
   "private": true,
   "type": "module",
   "description": "农业模拟 PRO 2D 云端版（Termux 本地服务器运行 Cloudflare 部署的 2D Worker 构建产物）",
