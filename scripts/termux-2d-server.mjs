@@ -16,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DIST = path.join(ROOT, 'dist');
-const SERVER_VERSION = '7.4.0';
+const SERVER_VERSION = '7.5.0';
 const SERVER_STARTED_AT = Date.now();
 // CPU% of this process since last sample (status panel polls ~1s)
 let _lastCpu = process.cpuUsage(), _lastCpuAt = Date.now(), _cpuPercent = 0;
@@ -292,6 +292,10 @@ globalThis.__nymySeedDeadline = () => {
   globalThis.__nymySeedStats.grantedMs += grant;
   return now + grant;
 };
+// v7.5.0 liquidation-impact stats (visible in /api/turbo/status)
+globalThis.__nymy750Stats = { partialLiqs: 0, fullLiqs: 0, limitProtected: 0, restingLiqOrders: 0,
+  insurancePaid: 0, insuranceEvents: 0, adlDeferred: 0, circuitBreaks: 0, flowDeferred: 0,
+  markClamps: 0, maxLiqSlippagePct: 0, liqFilledQty: 0 };
 globalThis.__nymyArbStats = {
   sweeps: 0, orders: 0, spotFilledQty: 0, futFilledQty: 0,
   premiumTrades: 0, discountTrades: 0, crossSpotTrades: 0,
@@ -600,12 +604,19 @@ const V720_METHODS = `
           stats.liqQueued += 1;
           if (queue.length > stats.liqQueuePeak) stats.liqQueuePeak = queue.length;
         };
-        const markOf = (pid, pos) => this.futBooks[pid]?.lastTradePrice || this.futuresState[pid]?.price || pos.entryPrice;
+        const markOf = (pid, pos) => this._getMarkPrice(pid) || pos.entryPrice; // v7.5.0 mark, not last
         const posEquity = (pos, mark) => pos.margin + (mark - pos.entryPrice) * pos.qty * (pos.side === 'long' ? 1 : -1);
         for (const ag of this.agents) {
           if (!ag || ag.status === 'BANKRUPT') continue;
           const pids = Object.keys(ag.futPositions || {});
           if (!pids.length) continue;
+          for (const pid0 of pids) { // v7.5.0 stale resting liq order: cancel & reprice at fresh band
+            const p0 = ag.futPositions[pid0];
+            if (p0 && p0.liquidating && p0._liqAt && Date.now() - p0._liqAt > 5000) {
+              this.futBooks[pid0]?.cancelByOwner(ag.agentId, null, (o) => o.isLiquidation, 'LIQ_REPRICE');
+              p0.liquidating = false; p0.lockedQty = 0; p0._liqAt = 0;
+            }
+          }
           if (ag.marginMode === 'cross') {
             let maintTotal = 0; const rows = [];
             for (const pid of pids) {
@@ -633,8 +644,10 @@ const V720_METHODS = `
         }
         queue.sort((a, b) => b.sev - a.sev);
         const t0 = Date.now();
+        this._liqFlow = {}; // v7.5.0 per-symbol liq flow cap per batch
         let executed = 0, anyBankrupt = false;
-        while (queue.length && executed < 12 && Date.now() - t0 < 30) {
+        let attempts750 = 0;
+        while (queue.length && executed < 12 && attempts750++ < 64 && Date.now() - t0 < 30) {
           const item = queue.shift();
           keys.delete(item.agentId + '|' + item.pid);
           const ag = this.agentMap.get(item.agentId);
@@ -656,11 +669,75 @@ const V720_METHODS = `
           } else if (posEquity(pos, mark) > mark * pos.qty * pos.maintRate) {
             stats.liqSkippedRecovered += 1; continue;
           }
+          // v7.5.0 real-market liquidation: partial first (only enough
+          // to restore margin ratio to 1.8x maintenance), TWAP slice cap,
+          // per-symbol flow cap, limit price bounded by bankruptcy price
+          // and a 3% slippage band around mark. Impact stays real (fills
+          // walk the book inside the band) but cannot sweep 500 deep
+          // levels to an extreme print in one tick.
+          const st750 = globalThis.__nymy750Stats || (globalThis.__nymy750Stats = {});
+          const fs750 = this.futuresState[item.pid] || {};
+          if (fs750.circuitUntil && Date.now() < fs750.circuitUntil) {
+            queue.push(item); keys.add(item.agentId + '|' + item.pid);
+            st750.flowDeferred = (st750.flowDeferred || 0) + 1;
+            break; // volatility circuit breaker: pause liq matching briefly
+          }
+          if (!this._liqFlow) this._liqFlow = {};
+          const flowKey = item.pid;
+          if ((this._liqFlow[flowKey] || 0) >= 3) {
+            queue.push(item); keys.add(item.agentId + '|' + item.pid);
+            st750.flowDeferred = (st750.flowDeferred || 0) + 1;
+            continue;
+          }
+          const eqNow = posEquity(pos, mark);
+          const maintPerUnit = Math.max(0.0001, mark * pos.maintRate);
+          let closeQty = pos.qty;
+          if (eqNow > 0) {
+            // equity is ~unchanged by closing at mark; maint falls with qty
+            const keepQty = Math.floor(eqNow / (1.8 * maintPerUnit));
+            closeQty = Math.max(1, Math.min(pos.qty, pos.qty - keepQty));
+          }
+          const sliceCap = Math.max(50, Math.ceil(pos.qty * (eqNow <= 0 ? 0.5 : 0.25)));
+          closeQty = Math.min(closeQty, sliceCap, pos.qty);
+          const isPartial = closeQty < pos.qty;
+          const bankr = pos.side === 'long'
+            ? pos.entryPrice - pos.margin / Math.max(1, pos.qty)
+            : pos.entryPrice + pos.margin / Math.max(1, pos.qty);
+          const limitPx = pos.side === 'long'
+            ? Math.max(0.05, Math.round(Math.max(bankr, mark * 0.97) * 100) / 100)
+            : Math.max(0.05, Math.round(Math.min(bankr, mark * 1.03) * 100) / 100);
           book.cancelByOwner(ag.agentId, null, null, 'LIQ_CANCEL');
-          pos.lockedQty = 0; pos.liquidating = true;
+          pos.lockedQty = 0; pos.liquidating = true; pos._liqAt = Date.now();
           const side = pos.side === 'long' ? 'sell' : 'buy';
-          const res = this._submitAgentFutOrder(ag, item.pid, { side, type: 'MARKET', tif: 'GTC', qty: pos.qty, positionAction: 'close', isLiquidation: true });
+          const res = this._submitAgentFutOrder(ag, item.pid, { side, type: 'LIMIT', tif: 'GTC', price: limitPx, qty: closeQty, positionAction: 'close', isLiquidation: true });
           executed += 1; stats.liqExecuted += 1;
+          this._liqFlow[flowKey] = (this._liqFlow[flowKey] || 0) + 1;
+          if (isPartial) st750.partialLiqs = (st750.partialLiqs || 0) + 1; else st750.fullLiqs = (st750.fullLiqs || 0) + 1;
+          st750.limitProtected = (st750.limitProtected || 0) + 1;
+          if (res) {
+            st750.liqFilledQty = (st750.liqFilledQty || 0) + (res.filled || 0);
+            if (res.filled > 0 && res.avgPrice) {
+              const slip = pos.side === 'long' ? Math.max(0, 1 - res.avgPrice / mark) : Math.max(0, res.avgPrice / mark - 1); // adverse only
+              if (slip > (st750.maxLiqSlippagePct || 0)) st750.maxLiqSlippagePct = slip;
+              // fills worse than bankruptcy price: shortfall to insurance fund
+              const shortfall = pos.side === 'long'
+                ? Math.max(0, (bankr - res.avgPrice) * res.filled)
+                : Math.max(0, (res.avgPrice - bankr) * res.filled);
+              if (shortfall > 0 && this.game?.state?.futures) {
+                const fund = this.game.state.futures.insuranceFund || 0;
+                const paid = Math.min(fund, Math.round(shortfall));
+                this.game.state.futures.insuranceFund = fund - paid;
+                st750.insurancePaid = (st750.insurancePaid || 0) + paid;
+                st750.insuranceEvents = (st750.insuranceEvents || 0) + 1;
+                if (paid < shortfall) st750.adlDeferred = (st750.adlDeferred || 0) + 1; // remainder rests in book (ADL queue), not socialised silently
+              }
+            }
+            if ((res.remaining || 0) > 0) st750.restingLiqOrders = (st750.restingLiqOrders || 0) + 1;
+            // partial / unfilled remainder: position stays alive and is
+            // re-evaluated next risk scan (resting liq order keeps its lock)
+            const posAfter = ag.futPositions[item.pid];
+            if (posAfter && posAfter.qty > 0 && (res.remaining || 0) <= 0) posAfter.liquidating = false;
+          }
           if (res) {
             ag.liquidationCount += 1;
             const v = { ts: Date.now(), agentId: ag.agentId, name: ag.name, agentName: ag.name, type: te[ag.type] || ag.type, prodId: item.pid, productId: item.pid, side: pos.side, qty: res.filled || pos.qty, remaining: res.remaining || 0, price: res.avgPrice || mark, markPrice: mark, remainingCash: Math.round(ag.cash), kind: 'LIQUIDATION', marginMode: ag.marginMode || 'isolated', leverageX: ag.leverageX || null };
@@ -780,7 +857,7 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.4.0"', 1, 'version-7.4.0'],
+    ['version: "7.0.0"', 'version: "7.5.0"', 1, 'version-7.5.0'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
@@ -848,6 +925,25 @@ function applyBundlePatches(src) {
      1, 'persist-rotate-agents'],
     ['let orderBudget = 48;', 'let orderBudget = 28;', 1, 'arb-budget-28'],
     ['_lastMerchantMs >= 200', '_lastMerchantMs >= 600', 1, 'quote-maintain-400ms'],
+    // v7.5.0 trade price band: no futures print outside mark +/-5%
+    // (matching vs a far-pegged pending market order used to print at
+    // that extreme price even for a limit-protected liquidation)
+    ['let l = e.price, u = e.priceTicks, d = s.side;',
+     'let l = e.price, u = e.priceTicks, d = s.side; if (this.isFutures && this.markPrice > 0) { const __lo = this.markPrice * 0.95, __hi = this.markPrice * 1.05; if (l < __lo || l > __hi) { l = Math.round(Math.max(__lo, Math.min(__hi, l)) * 100) / 100; u = T(l); } }',
+     1, 'trade-price-band-5pct'],
+    // v7.5.0 mark price != last trade (see _updateAllMarkPricesInner)
+    ['return this.futBooks[e]?.lastTradePrice || this.futuresState[e]?.price || 15;',
+     'return this.futuresState[e]?.markPrice || this.futBooks[e]?.markPrice || this.futBooks[e]?.lastTradePrice || this.futuresState[e]?.price || 15;',
+     1, 'mark-price-getter'],
+    // player liquidation trigger on mark, not last print
+    ['let c = t.quotes[i.productId], h = Number(this.multiAgentMarket?.futBooks?.[i.productId]?.lastTradePrice ?? c?.price)',
+     'let c = t.quotes[i.productId], h = Number(this.multiAgentMarket?.futuresState?.[i.productId]?.markPrice ?? this.multiAgentMarket?.futBooks?.[i.productId]?.lastTradePrice ?? c?.price)',
+     1, 'player-liq-mark-trigger'],
+    // market/liquidation peg: was farthest opposite price (500 levels deep
+    // = extreme sweep); clamp to +/-5% band around mark (price band)
+    ['let l = T(Math.max(0.01, Number(a) || 10));\n        return this.limitDownTicks',
+     'let l = T(Math.max(0.01, Number(a) || 10));\n        const __ref = this.markPrice || this.lastTradePrice; if (__ref > 0) { const __lo = T(__ref * 0.95), __hi = T(__ref * 1.05); if (l < __lo) l = __lo; if (l > __hi) l = __hi; }\n        return this.limitDownTicks',
+     1, 'market-peg-band-5pct'],
     ['Object.values(this.spotBooks).forEach((f) => {',
      '(this._sweepFlip = !this._sweepFlip, Object.values(this.spotBooks).filter((f, i) => (i % 2 === 0) === this._sweepFlip).forEach((f) => {',
      1, 'spot-sweep-half'],
@@ -1051,6 +1147,45 @@ function applyBundlePatches(src) {
       }
       restoreOrder`, 'cancel-by-owner-index']
   ];
+  // v7.5.0 mark price: index (multi-market spot anchor) + basis EMA,
+  // median with last, EMA-smoothed, per-update move capped at 1.5%.
+  // A single extreme liquidation print no longer becomes the mark and
+  // cascade-triggers the next liquidation (real perp-market practice).
+  bookReplacements.push([
+    /      _updateAllMarkPricesInner\(\) \{[\s\S]*?\n      \}\n      simulateSpotOrder/,
+    `      _updateAllMarkPricesInner() {
+        Object.keys(this.futBooks).forEach((e) => {
+          let s = this.futBooks[e], o = this.futuresState[e];
+          if (!s || !o) return;
+          const last = s.lastTradePrice || o.price || 15;
+          const index = this._multiMarketSpotAnchor(e);
+          let target = last;
+          if (index > 0) {
+            const basis = Math.max(-0.08, Math.min(0.08, last / index - 1));
+            o.basisEMA = (o.basisEMA || 0) * 0.9 + basis * 0.1;
+            const fair = index * (1 + o.basisEMA);
+            target = [last, fair, index].sort((a, b) => a - b)[1]; // median
+            o.indexPrice = index; o.basis = last / index - 1;
+          }
+          const prev = o.markPrice || target;
+          let move = (target - prev) * 0.35;
+          const cap = prev * 0.015;
+          if (Math.abs(move) > cap) {
+            move = Math.sign(move) * cap;
+            const st = globalThis.__nymy750Stats; if (st) st.markClamps = (st.markClamps || 0) + 1;
+          }
+          const mark = Math.max(0.05, prev + move);
+          // volatility circuit breaker: last print >10% from mark pauses
+          // liquidation matching for this symbol for 3s (trading continues)
+          if (index > 0 && Math.abs(last / mark - 1) > 0.18 && Math.abs(last / index - 1) > 0.18 && !(o.circuitUntil && Date.now() < o.circuitUntil)) {
+            o.circuitUntil = Date.now() + 3000;
+            const st = globalThis.__nymy750Stats; if (st) st.circuitBreaks = (st.circuitBreaks || 0) + 1;
+          }
+          o.price = last; o.markPrice = mark;
+          s.updateMarkPrice(mark, index || null);
+        });
+      }
+      simulateSpotOrder`, 'mark-price-index-ema']);
   for (const [re, replacement, label] of bookReplacements) {
     const matches = out.match(new RegExp(re, 'g')) || [];
     if (matches.length !== 1) {
@@ -1059,7 +1194,7 @@ function applyBundlePatches(src) {
     }
     out = out.replace(re, replacement);
   }
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.4.0)');
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.5.0)');
   return out;
 }
 
@@ -1344,7 +1479,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, seed: globalThis.__nymySeedStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic, perf: perfSummary() }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, seed: globalThis.__nymySeedStats, v720: globalThis.__nymy720Stats || null, liq750: globalThis.__nymy750Stats || null, ws: wsTraffic, perf: perfSummary() }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });
