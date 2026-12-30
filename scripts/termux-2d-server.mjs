@@ -110,7 +110,9 @@ let workerModule = null;
 function makeCtx(name, getInstance) {
   const dbFile = path.join(DATA_DIR, `do-${name.replace(/[^a-zA-Z0-9_-]/g, '_')}.sqlite`);
   const db = new DatabaseSync(dbFile);
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=200; CREATE TABLE IF NOT EXISTS __shim_kv (k TEXT PRIMARY KEY, v TEXT)');
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; PRAGMA cache_size=-8000; PRAGMA temp_store=MEMORY; CREATE TABLE IF NOT EXISTS __shim_kv (k TEXT PRIMARY KEY, v TEXT)');
+  const stmtCache = new Map();
+  const prepare = (sql) => { let st = stmtCache.get(sql); if (!st) { st = db.prepare(sql); if (stmtCache.size > 200) stmtCache.clear(); stmtCache.set(sql, st); } return st; };
   const sockets = new Set();
   let autoResponse = null;
   let alarmTimer = null;
@@ -120,14 +122,14 @@ function makeCtx(name, getInstance) {
     if (alarmTimer) clearTimeout(alarmTimer);
     const delay = Math.max(0, ts - Date.now());
     alarmTimer = setTimeout(async () => {
-      db.prepare('DELETE FROM __shim_kv WHERE k = ?').run('alarm');
+      prepare('DELETE FROM __shim_kv WHERE k = ?').run('alarm');
       try { await getInstance()?.alarm?.(); } catch (e) { console.error('alarm error', name, String(e)); }
     }, delay);
     if (alarmTimer.unref) alarmTimer.unref();
   };
   // Restore a persisted alarm after restart (offline tick continuity).
   try {
-    const row = db.prepare('SELECT v FROM __shim_kv WHERE k = ?').get('alarm');
+    const row = prepare('SELECT v FROM __shim_kv WHERE k = ?').get('alarm');
     if (row) scheduleAlarm(Math.max(Number(row.v) || 0, Date.now() + 1000));
   } catch {}
 
@@ -141,7 +143,7 @@ function makeCtx(name, getInstance) {
             db.exec(sql);
             return { toArray: () => [] };
           }
-          const stmt = db.prepare(sql);
+          const stmt = prepare(sql);
           if (/^(SELECT|WITH|PRAGMA)/i.test(trimmed)) {
             const rows = stmt.all(...params);
             return { toArray: () => rows };
@@ -151,15 +153,15 @@ function makeCtx(name, getInstance) {
         }
       },
       async setAlarm(ts) {
-        db.prepare('INSERT OR REPLACE INTO __shim_kv (k, v) VALUES (?, ?)').run('alarm', String(ts));
+        prepare('INSERT OR REPLACE INTO __shim_kv (k, v) VALUES (?, ?)').run('alarm', String(ts));
         scheduleAlarm(ts);
       },
       async getAlarm() {
-        const row = db.prepare('SELECT v FROM __shim_kv WHERE k = ?').get('alarm');
+        const row = prepare('SELECT v FROM __shim_kv WHERE k = ?').get('alarm');
         return row ? Number(row.v) : null;
       },
       async deleteAlarm() {
-        db.prepare('DELETE FROM __shim_kv WHERE k = ?').run('alarm');
+        prepare('DELETE FROM __shim_kv WHERE k = ?').run('alarm');
         if (alarmTimer) clearTimeout(alarmTimer);
       }
     },
@@ -322,7 +324,14 @@ const ARB_SWEEP_METHOD = `
         const nowMs = this.simTimeMs || Date.now();
         const typeRank = { arbitrageur: 0, fund: 1, market_maker: 2, bank_desk: 3, hedge_fund: 4, merchant: 5, hft: 6, cta: 7 };
         let orderBudget = 48;
-        for (const opp of opps.slice(0, 8)) {
+        // v7.3.0: build+sort participant pool once per sweep (was filter+
+        // random-comparator sort of ~240 agents per opportunity, 8x/sweep)
+        const poolAll = this.agents
+          .filter(a => a && a.status === 'ACTIVE' && a.cash >= 30)
+          .sort((a, b) => (typeRank[a.type] ?? 9) - (typeRank[b.type] ?? 9));
+        const poolRot = poolAll.length ? Math.floor(Math.random() * Math.min(24, poolAll.length)) : 0;
+        const pool = poolRot ? poolAll.slice(poolRot).concat(poolAll.slice(0, poolRot)) : poolAll;
+        for (const opp of opps.slice(0, 6)) {
           if (orderBudget <= 0) break;
           const cooldown = Math.max(opp.edge, opp.crossEdge) > 0.06 ? 300 : 900;
           if (nowMs - (this._arbSweepLast[opp.pid] || 0) < cooldown) continue;
@@ -334,9 +343,6 @@ const ARB_SWEEP_METHOD = `
           const qtyCap = Math.round(40 + 210 * intensity);
           const bucket = strength < 0.01 ? '<1%' : strength < 0.03 ? '1-3%' : strength < 0.06 ? '3-6%' : strength < 0.12 ? '6-12%' : '>12%';
           stats.participantsByEdge[bucket] = Math.max(stats.participantsByEdge[bucket] || 0, participants);
-          const pool = this.agents
-            .filter(a => a && a.status === 'ACTIVE' && a.cash >= 30)
-            .sort((a, b) => ((typeRank[a.type] ?? 9) - (typeRank[b.type] ?? 9)) || (Math.random() - 0.5));
           let acted = 0;
           for (const ag of pool) {
             if (acted >= participants || orderBudget <= 0) break;
@@ -485,7 +491,7 @@ const V720_METHODS = `
       }
       _runNoLevMarketMakers(allFutProds) {
         const now = this.simTimeMs || 0;
-        if (now - (this._mmLastMs || 0) < 400) return;
+        if (now - (this._mmLastMs || 0) < 800) return; // v7.3.0 quote refresh 800ms (cancel scans are costly)
         this._mmLastMs = now;
         const mms = this._ensureNoLevMarketMakers().filter(a => a.status === 'ACTIVE');
         if (!mms.length || !allFutProds || !allFutProds.length) return;
@@ -655,6 +661,70 @@ const V720_METHODS = `
       }
 `;
 
+// Persist payload slimming (v7.3.0): day-kline history is duplicated in
+// the kline_bars table, and futures.available is rebuilt from quotes on
+// sync; persisting both added ~1.5MB to every checkpoint JSON.
+globalThis.__nymySlimMarkets = (markets) => {
+  if (!markets) return '{}';
+  const out = {};
+  for (const [mid, m] of Object.entries(markets)) {
+    if (!m || typeof m !== 'object') { out[mid] = m; continue; }
+    const kh = m.klineHistory;
+    if (!kh) { out[mid] = m; continue; }
+    const slimKh = {};
+    for (const [pid, bars] of Object.entries(kh)) slimKh[pid] = Array.isArray(bars) ? bars.slice(-30) : bars;
+    out[mid] = { ...m, klineHistory: slimKh };
+  }
+  return JSON.stringify(out);
+};
+globalThis.__nymyPersistForce = true;
+globalThis.__nymyPersistSlice = (name) => {
+  if (globalThis.__nymyPersistForce) return true;
+  const slice = Math.floor(Date.now() / 3000) % 3;
+  return (name === 'markets' && slice === 0) || (name === 'agents' && slice === 1) || (name === 'futures' && slice === 2);
+};
+globalThis.__nymySlimFutures = (h) => {
+  const quotes = {};
+  for (const [pid, q] of Object.entries(h?.quotes || {})) {
+    quotes[pid] = q && Array.isArray(q.history) ? { ...q, history: q.history.slice(-30) } : q;
+  }
+  return JSON.stringify({ quotes, available: [], insuranceFund: Number(h?.insuranceFund ?? 5e5) });
+};
+
+// ---------- Perf instrumentation (v7.3.0) ----------
+// Cheap phase timing so /api/turbo/status shows where tick time goes and
+// how bad the long tail is on the actual phone, not just on a dev box.
+const perfStats = {};
+function perfMark(name, t0) {
+  const ms = performance.now() - t0;
+  let s = perfStats[name];
+  if (!s) s = perfStats[name] = { n: 0, sum: 0, max: 0, over50: 0, over100: 0, ring: [] };
+  s.n += 1; s.sum += ms; if (ms > s.max) s.max = ms;
+  if (ms > 50) s.over50 += 1; if (ms > 100) s.over100 += 1;
+  s.ring.push(ms); if (s.ring.length > 600) s.ring.shift();
+}
+globalThis.__nymyPerfMark = perfMark;
+globalThis.__nymyPerf = perfStats;
+{ // event-loop lag: 100ms timer drift = main thread blocked that long
+  let expect = Date.now() + 100;
+  setInterval(() => {
+    const now = Date.now();
+    perfMark('eventLoopLag', performance.now() - Math.max(0, now - expect));
+    expect = now + 100;
+  }, 100).unref?.();
+}
+function perfSummary() {
+  const out = {};
+  for (const [k, s] of Object.entries(perfStats)) {
+    const r = [...s.ring].sort((a, b) => a - b);
+    const q = (p) => r.length ? +r[Math.min(r.length - 1, Math.floor(p * r.length))].toFixed(1) : 0;
+    out[k] = { n: s.n, avgMs: +(s.sum / Math.max(1, s.n)).toFixed(1), p50: q(0.5), p95: q(0.95), p99: q(0.99), maxMs: +s.max.toFixed(1), over50: s.over50, over100: s.over100 };
+  }
+  out.rssMB = Math.round(process.memoryUsage().rss / 1048576);
+  out.heapMB = Math.round(process.memoryUsage().heapUsed / 1048576);
+  return out;
+}
+
 function applyBundlePatches(src) {
   if (!TURBO) return src;
   const patches = [
@@ -663,20 +733,20 @@ function applyBundlePatches(src) {
     ['t.tick(1, n)', 't.tick(0.2, n)', 1, 'tick-dt-scale'],
     ['_lastMarketTickAt >= 450', '_lastMarketTickAt >= 120', 1, 'market-gate-120ms'],
     ['_lastMerchantMs >= 650', '_lastMerchantMs >= 200', 1, 'quote-maintain-200ms'],
-    ['_lastRiskMs >= 350', '_lastRiskMs >= 200', 1, 'risk-scan-200ms'],
+    ['_lastRiskMs >= 350', '_lastRiskMs >= 400', 1, 'risk-scan-200ms'],
     ['lastTickerAt >= 1100', 'lastTickerAt >= 200', 1, 'ticker-push-200ms'],
     ['lastTimePushAt >= 2e3', 'lastTimePushAt >= 500', 1, 'clock-push-500ms'],
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.2.0"', 1, 'version-7.2.0'],
+    ['version: "7.0.0"', 'version: "7.3.0"', 1, 'version-7.3.0'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
     ['      _runPreDeliveryConvergence(e) {',
      ARB_SWEEP_METHOD + '      _runPreDeliveryConvergence(e) {', 1, 'arb-sweep-method'],
     ['this._runBasisArbSweep(u), u.length)',
-     'this._runBasisArbSweep(u), this._runNoLevMarketMakers(u), u.length)',
+     '(() => { const __pa = performance.now(); this._runBasisArbSweep(u); globalThis.__nymyPerfMark?.("arbSweep", __pa); const __pm = performance.now(); this._runNoLevMarketMakers(u); globalThis.__nymyPerfMark?.("mmQuotes", __pm); })(), u.length)',
      1, 'nolev-mm-call'],
     ['      _runPreDeliveryConvergence(e) {',
      V720_METHODS + '      _runPreDeliveryConvergence(e) {', 1, 'v720-methods'],
@@ -706,6 +776,61 @@ function applyBundlePatches(src) {
     ['let b = this.futuresState[e]?.dynamicMarginRate || 0.1, P = l.leverageRange[0]',
      'let b = (this.futuresState[e]?.marginStepIndex || 0) > 0 ? (this.futuresState[e]?.dynamicMarginRate || 0.1) : 0.01, P = l.leverageRange[0]',
      1, 'agent-brake-floor'],
+    // v7.3.0 persist throttle: dirty flag is set almost every tick
+    // (markDirty time/markets/news), so the old condition persisted the
+    // full ~2.4MB world JSON every 200ms. Persist at most every Rt (3s);
+    // dirty state simply rides the next checkpoint.
+    ['(t.worldStorageDirty || n - this.lastPersistAt >= Rt) && this._persistState(false);',
+     '(n - this.lastPersistAt >= Rt) && this._persistState(false);',
+     1, 'persist-throttle-3s'],
+    ['(t.worldStorageDirty || n - this.lastPersistAt >= Xt) && this._persistState(false);',
+     '(n - this.lastPersistAt >= Xt) && this._persistState(false);', 1, 'bg-persist-throttle'],
+    // kline flush rides persist (was per-tick individual INSERTs)
+    ['t.tick(0.2, n), this.lastTickWallMs = n, this._flushDirtyKlines();',
+     't.tick(0.2, n), this.lastTickWallMs = n;', 1, 'kline-flush-with-persist'],
+    // slim persist payloads: kline history already in kline_bars table
+    ['JSON.stringify(c.markets || {})', 'globalThis.__nymySlimMarkets(c.markets)', 1, 'persist-slim-markets'],
+    ['JSON.stringify({ quotes: h.quotes || {}, available: h.available || [], insuranceFund: Number(h.insuranceFund ?? 5e5) })',
+     'globalThis.__nymySlimFutures(h)', 1, 'persist-slim-futures'],
+    // wrap persist body in one transaction (one fsync, not per-row)
+    ['  _persistState(t = false) {\n    if (!this.core) return;',
+     '  _persistState(t = false) {\n    if (!this.core) return;\n    globalThis.__nymyPersistForce = !!t;\n    try { this.ctx.storage.sql.exec("BEGIN"); } catch {}\n    try { this._persistStateInner(t); try { this.ctx.storage.sql.exec("COMMIT"); } catch {} } catch (e) { try { this.ctx.storage.sql.exec("ROLLBACK"); } catch {} throw e; }\n  }\n  _persistStateInner(t = false) {',
+     1, 'persist-transaction'],
+    ['this.ctx.storage.sql.exec(M, "world_markets", globalThis.__nymySlimMarkets(c.markets), n)',
+     '(globalThis.__nymyPersistSlice("markets") && this.ctx.storage.sql.exec(M, "world_markets", globalThis.__nymySlimMarkets(c.markets), n))',
+     1, 'persist-rotate-markets'],
+    ['this.ctx.storage.sql.exec(M, "world_futures", globalThis.__nymySlimFutures(h), n)',
+     '(globalThis.__nymyPersistSlice("futures") && this.ctx.storage.sql.exec(M, "world_futures", globalThis.__nymySlimFutures(h), n))',
+     1, 'persist-rotate-futures'],
+    ['let _ = this.core.multiAgentMarket?.exportAgentsState?.();',
+     'let _ = globalThis.__nymyPersistSlice("agents") ? this.core.multiAgentMarket?.exportAgentsState?.() : null;',
+     1, 'persist-rotate-agents'],
+    ['let orderBudget = 48;', 'let orderBudget = 28;', 1, 'arb-budget-28'],
+    ['_lastMerchantMs >= 200', '_lastMerchantMs >= 600', 1, 'quote-maintain-400ms'],
+    ['Object.values(this.spotBooks).forEach((f) => {',
+     '(this._sweepFlip = !this._sweepFlip, Object.values(this.spotBooks).filter((f, i) => (i % 2 === 0) === this._sweepFlip).forEach((f) => {',
+     1, 'spot-sweep-half'],
+    ['        }), Object.entries(this.futBooks).forEach(([f, g]) => {',
+     '        })), Object.entries(this.futBooks).forEach(([f, g]) => {', 1, 'spot-sweep-half-close'],
+    // harvestDelta: don't stringify whole delta just to measure it
+    ['x = JSON.stringify(A).length', 'x = 8192', 1, 'delta-no-measure-stringify'],
+    // eco summary cache 1s (was recomputed every 200ms delta)
+    ['  getEcoSummary() {\n    if (!this.multiAgentMarket)',
+     '  getEcoSummary() {\n    if (this._ecoCache && Date.now() - this._ecoCacheAt < 1000) return this._ecoCache;\n    const __eco = this._getEcoSummaryInner(); this._ecoCache = __eco; this._ecoCacheAt = Date.now(); return __eco;\n  }\n  _getEcoSummaryInner() {\n    if (!this.multiAgentMarket)',
+     1, 'eco-cache-1s'],
+    // perf phase timing (v7.3.0)
+    ['this._onCoalescedTick();',
+     '{ const __p0 = performance.now(); this._onCoalescedTick(); globalThis.__nymyPerfMark?.("tickTotal", __p0); }',
+     1, 'perf-tick'],
+    ['this.multiAgentMarket.tick(i, n);',
+     '(() => { const __p1 = performance.now(); this.multiAgentMarket.tick(i, n); globalThis.__nymyPerfMark?.("marketTick", __p1); })();',
+     1, 'perf-market'],
+    ['this._broadcastFilteredDeltas(n, c)',
+     '(() => { const __p2 = performance.now(); this._broadcastFilteredDeltas(n, c); globalThis.__nymyPerfMark?.("broadcast", __p2); })()',
+     1, 'perf-broadcast'],
+    ['(n - this.lastPersistAt >= Rt) && this._persistState(false);',
+     '((n - this.lastPersistAt >= Rt) && (() => { const __p3 = performance.now(); this._persistState(false); globalThis.__nymyPerfMark?.("persist", __p3); })());',
+     1, 'perf-persist'],
 
   ];
   let out = src;
@@ -726,7 +851,7 @@ function applyBundlePatches(src) {
     process.exit(1);
   }
   out = out.replace(liqRe, '      _multiMarketSpotAnchor');
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation (v7.2.0)');
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.3.0)');
   return out;
 }
 
@@ -792,6 +917,7 @@ class TrafficSaver {
     this.lastEco = null;
     this.lastPatch = new Map();
     this.lastQuotes = new Map();
+    this.lastMarketPrices = new Map();
     this.klines = { spot: null, fut: null }; // Map key->json, null = need full
     this.subKey = null;
   }
@@ -852,6 +978,19 @@ class TrafficSaver {
             }
             continue;
           }
+          if (k === 'marketPrices' && v && typeof v === 'object') {
+            const changed = {};
+            for (const [mid, prices] of Object.entries(v)) {
+              const c2 = {};
+              for (const [pid, px] of Object.entries(prices || {})) {
+                const key = mid + '|' + pid;
+                if (this.lastMarketPrices.get(key) !== px) { c2[pid] = px; this.lastMarketPrices.set(key, px); }
+              }
+              if (Object.keys(c2).length) changed[mid] = c2;
+            }
+            if (Object.keys(changed).length) msg.patches[k] = changed; else delete msg.patches[k];
+            continue;
+          }
           const j = JSON.stringify(v);
           if (this.lastPatch.get(k) === j) delete msg.patches[k];
           else this.lastPatch.set(k, j);
@@ -860,7 +999,7 @@ class TrafficSaver {
       }
       if (msg.telemetry) msg.telemetry = { onlinePlayers: msg.telemetry.onlinePlayers, totalPlayers: msg.telemetry.totalPlayers };
     }
-    return JSON.stringify(roundFloats(msg));
+    return JSON.stringify(msg); // v7.3.0: no recursive float-round rebuild per delta (GC churn); deflate handles digits
   }
 }
 
@@ -953,7 +1092,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, arb: globalThis.__nymyArbStats, v720: globalThis.__nymy720Stats || null, ws: wsTraffic, perf: perfSummary() }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });

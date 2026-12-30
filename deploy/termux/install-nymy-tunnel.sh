@@ -37,18 +37,30 @@ retry() { # retry <次数> <间隔秒> <说明> <命令...>
   return 1
 }
 
-echo "==> [1/6] 安装依赖 (nodejs git cloudflared curl)"
-retry 3 5 "pkg install" pkg install -y nodejs git cloudflared curl \
-  || die "依赖安装失败（pkg 源连不上？检查网络后重跑本脚本）"
+echo "==> [1/6] 检查依赖 (nodejs git cloudflared curl)"
+# 快速路径: 依赖齐全直接跳过 pkg（pkg 每次都要查源，慢且无意义）
+if command -v node >/dev/null && command -v git >/dev/null && command -v cloudflared >/dev/null && command -v curl >/dev/null; then
+  log "    依赖已齐全，跳过 pkg install"
+else
+  retry 3 5 "pkg install" pkg install -y nodejs git cloudflared curl \
+    || die "依赖安装失败（pkg 源连不上？检查网络后重跑本脚本）"
+fi
 
 echo "==> [2/6] 拉取代码 ($BRANCH，带重试)"
 mkdir -p "$DATA_DIR"
 if [ -d "$APP_DIR/.git" ]; then
   cd "$APP_DIR" || die "进不去 $APP_DIR"
-  retry 20 3 "git fetch" git fetch origin "$BRANCH" \
-    || die "git fetch 20 次都失败：github.com 连不上（大陆网络重置）。换个网络/WiFi 再重跑，存档和凭据不受影响"
-  git checkout -B "$BRANCH" "origin/$BRANCH" || die "git checkout $BRANCH 失败"
-  git reset --hard "origin/$BRANCH" >/dev/null || die "git reset 到 origin/$BRANCH 失败"
+  # 快速路径: 更新命令刚 fetch+reset 过（FETCH_HEAD 10 分钟内且 HEAD 已对齐）就不重复拉
+  FETCH_AGE=99999
+  [ -f .git/FETCH_HEAD ] && FETCH_AGE=$(( $(date +%s) - $(stat -c %Y .git/FETCH_HEAD 2>/dev/null || echo 0) ))
+  if [ "$FETCH_AGE" -lt 600 ] && [ "$(git rev-parse HEAD 2>/dev/null)" = "$(git rev-parse "origin/$BRANCH" 2>/dev/null)" ]; then
+    log "    代码刚拉取过且已是最新，跳过重复 git fetch"
+  else
+    retry 20 3 "git fetch" git fetch origin "$BRANCH" \
+      || die "git fetch 20 次都失败：github.com 连不上（大陆网络重置）。换个网络/WiFi 再重跑，存档和凭据不受影响"
+    git checkout -B "$BRANCH" "origin/$BRANCH" || die "git checkout $BRANCH 失败"
+    git reset --hard "origin/$BRANCH" >/dev/null || die "git reset 到 origin/$BRANCH 失败"
+  fi
 else
   rm -rf "$APP_DIR"
   clone_once() { rm -rf "$APP_DIR"; git clone -b "$BRANCH" "$REPO_URL" "$APP_DIR"; }
@@ -74,7 +86,7 @@ fi
 
 # DoH 回读 DNS 当前指向的隧道 ID（CNAME <id>.cfargotunnel.com）；查不到输出空
 dns_tunnel_id() {
-  curl -s --max-time 10 -H 'accept: application/dns-json' \
+  curl -s --max-time 3 -H 'accept: application/dns-json' \
     "https://cloudflare-dns.com/dns-query?name=$HOSTNAME_FQDN&type=CNAME" 2>/dev/null \
     | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.cfargotunnel\.com' \
     | head -1 | sed 's/\.cfargotunnel\.com//'
@@ -82,8 +94,13 @@ dns_tunnel_id() {
 config_tunnel_id() {
   [ -f "$CF_DIR/config.yml" ] && awk '/^tunnel:/{print $2; exit}' "$CF_DIR/config.yml" || true
 }
+TUNNEL_LIST_CACHE=""
+tunnel_list() {
+  [ -z "$TUNNEL_LIST_CACHE" ] && TUNNEL_LIST_CACHE="$(cloudflared tunnel list 2>/dev/null)"
+  printf '%s\n' "$TUNNEL_LIST_CACHE"
+}
 tunnel_name_of() { # id -> name（账号里查不到输出空）
-  cloudflared tunnel list 2>/dev/null | awk -v id="$1" '$1==id {print $2; exit}'
+  tunnel_list | awk -v id="$1" '$1==id {print $2; exit}'
 }
 
 DNS_ID="$(dns_tunnel_id)"
@@ -107,7 +124,7 @@ else
 fi
 
 if [ -z "$TUNNEL_ID" ]; then
-  EXISTING_ID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n {print $1; exit}')"
+  EXISTING_ID="$(tunnel_list | awk -v n="$TUNNEL_NAME" '$2==n {print $1; exit}')"
   if [ -n "$EXISTING_ID" ] && [ -f "$CF_DIR/$EXISTING_ID.json" ]; then
     TUNNEL_ID="$EXISTING_ID"; log "    复用同名隧道 $TUNNEL_NAME"
   else
@@ -116,7 +133,7 @@ if [ -z "$TUNNEL_ID" ]; then
     log "    本机无可复用凭据，新建隧道 $TUNNEL_NAME"
     retry 5 3 "cloudflared tunnel create" cloudflared tunnel create "$TUNNEL_NAME" \
       || die "新建隧道失败（Cloudflare API 连不上？）"
-    TUNNEL_ID="$(cloudflared tunnel list 2>/dev/null | awk -v n="$TUNNEL_NAME" '$2==n {print $1; exit}')"
+    TUNNEL_LIST_CACHE=""; TUNNEL_ID="$(tunnel_list | awk -v n="$TUNNEL_NAME" '$2==n {print $1; exit}')"
     [ -n "$TUNNEL_ID" ] || die "新建后查不到隧道 $TUNNEL_NAME 的 ID，运行 cloudflared tunnel list 检查"
   fi
 fi
@@ -127,19 +144,23 @@ FOUND_NAME="$(tunnel_name_of "$TUNNEL_ID")"
 # DNS 路由：强制覆盖 + DoH 回读校验；对不上就重试，再对不上且 DNS 那条有凭据就采用 DNS 那条
 route_and_verify() {
   local i now
-  for i in 1 2 3 4 5; do
+  # 快速路径: DNS 已指向当前隧道，不再 route + 回读干等
+  if [ -n "$DNS_ID" ] && [ "$DNS_ID" = "$TUNNEL_ID" ]; then
+    log "    DNS 已指向当前隧道，跳过路由覆盖与回读 ✅"; return 0
+  fi
+  for i in 1 2 3; do
     cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$HOSTNAME_FQDN" >/dev/null 2>&1 \
       || cloudflared tunnel route dns "$TUNNEL_ID" "$HOSTNAME_FQDN" >/dev/null 2>&1 || true
-    sleep 3
+    sleep 1
     now="$(dns_tunnel_id)"
     if [ -z "$now" ]; then
-      log "    DNS 回读查不到 CNAME（DoH 可能被拦），第 $i/5 次，继续重试路由…"
+      log "    DNS 回读查不到 CNAME（DoH 可能被拦），第 $i/3 次，继续重试路由…"
     elif [ "$now" = "$TUNNEL_ID" ]; then
       log "    DNS 已确认指向当前隧道 $TUNNEL_ID ✅"; return 0
     else
-      log "    DNS 仍指向旧隧道 $now（目标 $TUNNEL_ID），第 $i/5 次覆盖重试…"
+      log "    DNS 仍指向旧隧道 $now（目标 $TUNNEL_ID），第 $i/3 次覆盖重试…"
     fi
-    sleep 3
+    sleep 1
   done
   now="$(dns_tunnel_id)"
   if [ -n "$now" ] && [ "$now" != "$TUNNEL_ID" ] && [ -f "$CF_DIR/$now.json" ]; then
@@ -202,7 +223,7 @@ public_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$H
 public_ok() { curl -s --max-time 10 "https://$HOSTNAME_FQDN/api/health" 2>/dev/null | grep -q '"ok":true'; }
 kill_pidfile() { [ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null; sleep 1; kill -9 "$(cat "$1" 2>/dev/null)" 2>/dev/null; true; }
 dns_tunnel_id() {
-  curl -s --max-time 10 -H 'accept: application/dns-json' \
+  curl -s --max-time 3 -H 'accept: application/dns-json' \
     "https://cloudflare-dns.com/dns-query?name=$HOSTNAME_FQDN&type=CNAME" 2>/dev/null \
     | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.cfargotunnel\.com' \
     | head -1 | sed 's/\.cfargotunnel\.com//'
@@ -238,7 +259,7 @@ start_server() {
     nohup node scripts/termux-2d-server.mjs > "$DATA_DIR/server.log" 2>&1 &
   echo $! > "$DATA_DIR/server.pid"
   local i
-  for i in $(seq 1 30); do local_ok && return 0; sleep 1; done
+  for i in $(seq 1 60); do local_ok && return 0; sleep 0.5; done
   return 1
 }
 
@@ -279,7 +300,7 @@ try_combo() { # $1=轮次 $2=组合序号 $3=组合
     > "$DATA_DIR/tunnel.log" 2>&1 &
   echo $! > "$DATA_DIR/tunnel.pid"
   while [ "$waited" -lt "$ATTEMPT_WAIT" ]; do
-    sleep 5; waited=$((waited+5))
+    sleep 2; waited=$((waited+2))
     if public_ok; then
       echo "$combo" > "$DATA_DIR/tunnel-combo.txt"
       log "  ✅ 公网通了（protocol=$proto edge=$edges，等了 ${waited}s）"
@@ -356,7 +377,7 @@ HOSTNAME_FQDN="${NYMY_HOSTNAME:-nymy.fuyongjian.ccwu.cc}"; PORT="${NYMY_PORT:-87
 echo "本地健康: $(curl -s --max-time 5 http://127.0.0.1:$PORT/api/health || echo 没响应)"
 echo "公网健康: $(curl -s --max-time 10 https://$HOSTNAME_FQDN/api/health || echo 没响应)  状态码 $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://$HOSTNAME_FQDN/api/health)"
 echo "config 隧道: $(awk '/^tunnel:/{print $2; exit}' $CF_DIR/config.yml 2>/dev/null)"
-echo "DNS 指向隧道: $(curl -s --max-time 10 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$HOSTNAME_FQDN&type=CNAME" | grep -oE '[0-9a-f-]{36}\.cfargotunnel\.com' | head -1)"
+echo "DNS 指向隧道: $(curl -s --max-time 3 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$HOSTNAME_FQDN&type=CNAME" | grep -oE '[0-9a-f-]{36}\.cfargotunnel\.com' | head -1)"
 echo "上次成功组合: $(cat $DATA_DIR/tunnel-combo.txt 2>/dev/null || echo 无)"
 echo "存档文件:"; ls -lh "$DATA_DIR"/*.sqlite 2>/dev/null || echo "  还没有存档"
 EOS
