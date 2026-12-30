@@ -16,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DIST = path.join(ROOT, 'dist');
-const SERVER_VERSION = '7.5.0';
+const SERVER_VERSION = '7.5.1';
 const SERVER_STARTED_AT = Date.now();
 // CPU% of this process since last sample (status panel polls ~1s)
 let _lastCpu = process.cpuUsage(), _lastCpuAt = Date.now(), _cpuPercent = 0;
@@ -33,20 +33,16 @@ const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.NYMY_DATA_DIR || path.join(os.tmpdir(), 'nymy-data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-// Admin password comes from the environment, never hardcoded in the repo.
-// If unset, generate one once and persist it in the data dir (mode 600)
-// so admin login keeps working across restarts; print where it lives.
+// Admin password: ADMIN_PASSWORD env wins; otherwise the owner-chosen
+// test default below (owner explicitly said test-only, security not a
+// concern). It overwrites any previously auto-generated password file so
+// the old generated password stops working after updating.
+const DEFAULT_ADMIN_PASSWORD = '715202';
 function resolveAdminPassword() {
   if (process.env.ADMIN_PASSWORD) return process.env.ADMIN_PASSWORD;
   const file = path.join(DATA_DIR, 'admin-password.txt');
-  try {
-    const existing = fs.readFileSync(file, 'utf8').trim();
-    if (existing) return existing;
-  } catch {}
-  const generated = crypto.randomBytes(12).toString('hex');
-  fs.writeFileSync(file, generated + '\n', { mode: 0o600 });
-  console.log(`ADMIN_PASSWORD not set; generated one and saved to ${file}`);
-  return generated;
+  try { fs.writeFileSync(file, DEFAULT_ADMIN_PASSWORD + '\n', { mode: 0o600 }); } catch {}
+  return DEFAULT_ADMIN_PASSWORD;
 }
 const ADMIN_PASSWORD = resolveAdminPassword();
 
@@ -296,6 +292,44 @@ globalThis.__nymySeedDeadline = () => {
 globalThis.__nymy750Stats = { partialLiqs: 0, fullLiqs: 0, limitProtected: 0, restingLiqOrders: 0,
   insurancePaid: 0, insuranceEvents: 0, adlDeferred: 0, circuitBreaks: 0, flowDeferred: 0,
   markClamps: 0, maxLiqSlippagePct: 0, liqFilledQty: 0 };
+// v7.5.1 pre-delivery (D-3..D-1) forced-close stagger: positions that
+// cannot deliver are closed ONE BY ONE, not all in the same tick.
+// Gate: per 200ms window a small global budget and (normally) at most
+// 1 forced close per symbol; if the deferred backlog grows large the
+// caps rise so the queue still drains before delivery day. Denied
+// positions simply retry on the next delivery-guard pass (excess is
+// recomputed, locked qty prevents duplicates). Each close is also
+// qty-sliced (<=25% of the excess) so one huge position cannot smash
+// the book in a single order; market peg stays inside the v7.5.0
+// mark +/-5% price band.
+globalThis.__nymy751Stats = { executed: 0, deferred: 0, sliced: 0, maxPerWindow: 0, maxPerSymbolWindow: 0, windows: 0 };
+let _dlvWindowStart = 0, _dlvWindowCount = 0, _dlvPerSymbol = {}, _dlvBacklog = 0, _dlvDeferredWindow = 0;
+globalThis.__nymyDeliveryGate = (pid) => {
+  const now = Date.now(), st = globalThis.__nymy751Stats;
+  if (now - _dlvWindowStart >= 200) {
+    // backlog = last window's deferred attempts (decays when queue drains,
+    // instead of growing forever and pinning the budget at max)
+    _dlvBacklog = _dlvDeferredWindow; _dlvDeferredWindow = 0;
+    _dlvWindowStart = now; _dlvWindowCount = 0; _dlvPerSymbol = {}; st.windows += 1;
+  }
+  const budget = Math.max(2, Math.min(12, 2 + Math.floor(_dlvBacklog / 20)));
+  const perSymbolCap = _dlvBacklog > 60 ? 4 : _dlvBacklog > 24 ? 2 : 1;
+  if (_dlvWindowCount >= budget || (_dlvPerSymbol[pid] || 0) >= perSymbolCap) {
+    _dlvDeferredWindow += 1; st.deferred += 1; return false;
+  }
+  _dlvWindowCount += 1; _dlvPerSymbol[pid] = (_dlvPerSymbol[pid] || 0) + 1;
+  st.executed += 1;
+  st.maxPerWindow = Math.max(st.maxPerWindow, _dlvWindowCount);
+  st.maxPerSymbolWindow = Math.max(st.maxPerSymbolWindow, _dlvPerSymbol[pid]);
+  return true;
+};
+globalThis.__nymyDeliverySlice = (qty) => {
+  const q = Math.floor(qty);
+  if (q <= 40) return q;
+  const sliced = Math.max(10, Math.ceil(q * 0.25));
+  if (sliced < q) globalThis.__nymy751Stats.sliced += 1;
+  return sliced;
+};
 globalThis.__nymyArbStats = {
   sweeps: 0, orders: 0, spotFilledQty: 0, futFilledQty: 0,
   premiumTrades: 0, discountTrades: 0, crossSpotTrades: 0,
@@ -857,7 +891,7 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.5.0"', 1, 'version-7.5.0'],
+    ['version: "7.0.0"', 'version: "7.5.1"', 1, 'version-7.5.1'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
@@ -968,6 +1002,16 @@ function applyBundlePatches(src) {
     ['(n - this.lastPersistAt >= Rt) && this._persistState(false);',
      '((n - this.lastPersistAt >= Rt) && (() => { const __p3 = performance.now(); this._persistState(false); globalThis.__nymyPerfMark?.("persist", __p3); })());',
      1, 'perf-persist'],
+    // ---- v7.5.1 pre-delivery forced close: one by one, qty-sliced ----
+    ['let u = t.futures.deliveryLiquidation || 0.05, d = o.side === "long" ? "sell" : "buy", y = Math.max(0, Math.min(o.qty - (o.lockedQty || 0), Math.floor(a)));\n        if (y <= 0) return null;',
+     'let u = t.futures.deliveryLiquidation || 0.05, d = o.side === "long" ? "sell" : "buy", y = Math.max(0, Math.min(o.qty - (o.lockedQty || 0), Math.floor(a)));\n        if (y <= 0) return null;\n        if (globalThis.__nymyDeliveryGate && !globalThis.__nymyDeliveryGate(s)) return null;\n        y = globalThis.__nymyDeliverySlice ? globalThis.__nymyDeliverySlice(y) : y;',
+     1, 'delivery-agent-stagger'],
+    // player pre-delivery force close shares the same gate/slice
+    // (only the D-3..D-1 path passes i=true; delivery-day default close
+    // keeps its old immediate behaviour)
+    ['_ = Math.max(0, Math.min(t.contracts - (i && t.lockedContracts || 0), Math.floor(n)));\n    if (_ <= 0) return;',
+     '_ = Math.max(0, Math.min(t.contracts - (i && t.lockedContracts || 0), Math.floor(n)));\n    if (_ <= 0) return;\n    if (i && globalThis.__nymyDeliveryGate && !globalThis.__nymyDeliveryGate(t.productId)) return;\n    if (i && globalThis.__nymyDeliverySlice) _ = globalThis.__nymyDeliverySlice(_);',
+     1, 'delivery-player-stagger'],
     // ---- v7.4.0 deep-book (500 levels) budget + indexes ----
     // Seed deadline: deep seeding only (>50 levels); shallow init seeding
     // keeps its old synchronous behaviour so a fresh world still boots
@@ -1194,7 +1238,7 @@ function applyBundlePatches(src) {
     }
     out = out.replace(re, replacement);
   }
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.5.0)');
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.5.1)');
   return out;
 }
 
@@ -1479,7 +1523,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === '/api/turbo/status') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, seed: globalThis.__nymySeedStats, v720: globalThis.__nymy720Stats || null, liq750: globalThis.__nymy750Stats || null, ws: wsTraffic, perf: perfSummary() }));
+      res.end(JSON.stringify({ ok: true, turbo: TURBO, server: { version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000), cpuPercent: cpuPercent(), loadavg: os.loadavg().map(x => +x.toFixed(2)) }, arb: globalThis.__nymyArbStats, seed: globalThis.__nymySeedStats, v720: globalThis.__nymy720Stats || null, liq750: globalThis.__nymy750Stats || null, delivery751: globalThis.__nymy751Stats || null, ws: wsTraffic, perf: perfSummary() }));
       return;
     }
     const request = new Request(url, { method: req.method, headers, body });
