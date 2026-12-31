@@ -255,9 +255,11 @@ YAML
 
 start_server() {
   kill_pidfile "$DATA_DIR/server.pid"
+  rm -f "$DATA_DIR/.nymy-stopped"
+  # wrapper 记录退出码/时间（137=OOM或被系统杀、1=程序错误），setsid 脱离终端，堆上限提前GC防OOM
   PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 NYMY_TURBO="${NYMY_TURBO:-1}" \
-    nohup node scripts/termux-2d-server.mjs > "$DATA_DIR/server.log" 2>&1 &
-  echo $! > "$DATA_DIR/server.pid"
+  NODE_OPTIONS="--max-old-space-size=${NYMY_HEAP_MB:-448}" \
+    setsid bash -c 'node scripts/termux-2d-server.mjs >> "'"$DATA_DIR"'/server.log" 2>&1 & p=$!; echo $p > "'"$DATA_DIR"'/server.pid"; wait $p; rc=$?; echo "$(date "+%F %T") exit=$rc" >> "'"$DATA_DIR"'/server-exit.log"' >/dev/null 2>&1 < /dev/null &
   local i
   for i in $(seq 1 60); do local_ok && return 0; sleep 0.5; done
   return 1
@@ -296,9 +298,7 @@ try_combo() { # $1=轮次 $2=组合序号 $3=组合
   log "第 $round 轮 组合 $idx/${#COMBOS[@]}: protocol=$proto edge=$edges"
   kill_pidfile "$DATA_DIR/tunnel.pid"
   # shellcheck disable=SC2086
-  nohup cloudflared tunnel --config "$CF_DIR/config.yml" --protocol "$proto" $edge_args run \
-    > "$DATA_DIR/tunnel.log" 2>&1 &
-  echo $! > "$DATA_DIR/tunnel.pid"
+  setsid bash -c 'echo $$ > "'"$DATA_DIR"'/tunnel.pid"; exec cloudflared tunnel --config "'"$CF_DIR"'/config.yml" --protocol "'"$proto"'" '"$edge_args"' run >> "'"$DATA_DIR"'/tunnel.log" 2>&1' >/dev/null 2>&1 < /dev/null &
   while [ "$waited" -lt "$ATTEMPT_WAIT" ]; do
     sleep 2; waited=$((waited+2))
     if public_ok; then
@@ -325,8 +325,15 @@ if ! start_server; then
 fi
 log "本地健康 ✅ http://127.0.0.1:$PORT/api/health"
 
+ensure_watchdog() {
+  if [ -f "$DATA_DIR/watchdog.pid" ] && kill -0 "$(cat "$DATA_DIR/watchdog.pid")" 2>/dev/null; then return 0; fi
+  rm -f "$DATA_DIR/.nymy-stopped"
+  setsid bash "$APP_DIR/watchdog-nymy.sh" >/dev/null 2>&1 < /dev/null &
+  log "守护进程已启动（15s 自检，进程死了自动拉起）"
+}
 if public_ok; then
   log "公网已经通了 ✅ https://$HOSTNAME_FQDN（现有隧道保持不动）"
+  ensure_watchdog
   exit 0
 fi
 
@@ -344,6 +351,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
       echo ""
       echo "nymy 已启动并公网验证通过 ✅ https://$HOSTNAME_FQDN"
       echo "（第 $ROUND 轮组合 $IDX 成功: $combo，下次优先用这个组合）"
+      ensure_watchdog
       exit 0
     fi
   done
@@ -360,13 +368,126 @@ echo "  常见原因: 当前 WiFi/网络拦截 7844 端口(TCP+UDP)。换个 WiF
 exit 1
 EOS
 
+cat > "$APP_DIR/watchdog-nymy.sh" <<'EOS'
+#!/data/data/com.termux/files/usr/bin/bash
+# nymy 守护进程：常驻监督 server + cloudflared，死了自动拉起。
+# 502=隧道通源站死 -> 重启 server；530=隧道断 -> 重启/轮换组合重连。
+# stop-nymy.sh 置 .nymy-stopped 标记后守护退出，不再拉起。
+set -u
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+DATA_DIR="$HOME/nymy-data"; CF_DIR="$HOME/.cloudflared"
+mkdir -p "$DATA_DIR"
+[ -f "$DATA_DIR/nymy.env" ] && . "$DATA_DIR/nymy.env"
+HOSTNAME_FQDN="${NYMY_HOSTNAME:-nymy.fuyongjian.ccwu.cc}"
+PORT="${NYMY_PORT:-8787}"
+CHECK_SEC="${NYMY_WATCHDOG_SEC:-15}"
+cd "$APP_DIR" || exit 1
+echo $$ > "$DATA_DIR/watchdog.pid"
+date +%s > "$DATA_DIR/watchdog-started-at"
+termux-wake-lock 2>/dev/null || true
+log() { echo "[$(date '+%F %T')] $*" >> "$DATA_DIR/watchdog.log"; }
+count() { local f="$DATA_DIR/restarts-$1.count" n=0; [ -f "$f" ] && n="$(cat "$f")"; echo $((n+1)) > "$f"; }
+local_ok() { curl -s --max-time 5 "http://127.0.0.1:$PORT/api/health" 2>/dev/null | grep -q '"ok":true'; }
+public_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$HOSTNAME_FQDN/api/health" 2>/dev/null || echo 000; }
+alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+rotate_log() { local f="$1" sz; [ -f "$f" ] || return 0; sz=$(wc -c < "$f"); if [ "$sz" -gt 2097152 ]; then tail -n 500 "$f" > "$f.tmp" && mv "$f.tmp" "$f"; fi; }
+
+start_server() {
+  PORT=$PORT HOST=127.0.0.1 NYMY_DATA_DIR="$DATA_DIR" NYMY_OFFLINE_TICK=1 NYMY_TURBO="${NYMY_TURBO:-1}" \
+  NODE_OPTIONS="--max-old-space-size=${NYMY_HEAP_MB:-448}" \
+    setsid bash -c 'node scripts/termux-2d-server.mjs >> "'"$DATA_DIR"'/server.log" 2>&1 & p=$!; echo $p > "'"$DATA_DIR"'/server.pid"; wait $p; rc=$?; echo "$(date "+%F %T") exit=$rc" >> "'"$DATA_DIR"'/server-exit.log"' >/dev/null 2>&1 < /dev/null &
+}
+COMBOS=(
+  "http2|198.41.192.67,198.41.200.233" "quic|198.41.192.67,198.41.200.233"
+  "http2|198.41.192.7,198.41.200.13" "quic|198.41.192.7,198.41.200.13"
+  "http2|198.41.192.167,198.41.200.167" "quic|198.41.192.167,198.41.200.167"
+  "http2|198.41.192.107,198.41.200.107" "quic|198.41.192.107,198.41.200.107"
+  "http2|default" "quic|default" "auto|198.41.192.67,198.41.200.233" "auto|default"
+)
+COMBO_IDX=0
+start_tunnel() { # $1=组合
+  local combo="$1" proto edges edge_args="" ip
+  proto="${combo%%|*}"; edges="${combo#*|}"
+  if [ "$edges" != "default" ]; then
+    for ip in $(echo "$edges" | tr ',' ' '); do edge_args="$edge_args --edge $ip:7844"; done
+  fi
+  setsid bash -c 'echo $$ > "'"$DATA_DIR"'/tunnel.pid"; exec cloudflared tunnel --config "'"$CF_DIR"'/config.yml" --protocol "'"$proto"'" '"$edge_args"' run >> "'"$DATA_DIR"'/tunnel.log" 2>&1' >/dev/null 2>&1 < /dev/null &
+  echo "$combo" > "$DATA_DIR/tunnel-combo.txt"
+}
+# 上次成功组合排最前
+if [ -f "$DATA_DIR/tunnel-combo.txt" ]; then
+  LAST="$(cat "$DATA_DIR/tunnel-combo.txt")"; ORDERED=("$LAST")
+  for c in "${COMBOS[@]}"; do [ "$c" != "$LAST" ] && ORDERED+=("$c"); done
+  COMBOS=("${ORDERED[@]}")
+fi
+
+log "守护启动 pid=$$ 每 ${CHECK_SEC}s 自检（本地健康+进程），每 60s 查公网"
+BACKOFF=5; FAIL_STREAK=0; CYCLE=0; TUNNEL_FAILS=0
+while [ ! -f "$DATA_DIR/.nymy-stopped" ]; do
+  sleep "$CHECK_SEC"; CYCLE=$((CYCLE+1))
+  [ -f "$DATA_DIR/.nymy-stopped" ] && break
+  rotate_log "$DATA_DIR/server.log"; rotate_log "$DATA_DIR/tunnel.log"; rotate_log "$DATA_DIR/watchdog.log"
+  [ $((CYCLE % 240)) -eq 0 ] && termux-wake-lock 2>/dev/null || true
+
+  # --- server 监督 ---
+  if ! alive "$DATA_DIR/server.pid" || ! local_ok; then
+    FAIL_STREAK=$((FAIL_STREAK+1))
+    if [ "$FAIL_STREAK" -ge 2 ]; then
+      log "server 不健康（连续 $FAIL_STREAK 次，上次退出: $(tail -n 1 "$DATA_DIR/server-exit.log" 2>/dev/null || echo 未知)），${BACKOFF}s 后重启"
+      sleep "$BACKOFF"
+      [ -f "$DATA_DIR/.nymy-stopped" ] && break
+      alive "$DATA_DIR/server.pid" && kill "$(cat "$DATA_DIR/server.pid")" 2>/dev/null; sleep 1
+      start_server; count server
+      BACKOFF=$((BACKOFF*2)); [ "$BACKOFF" -gt 60 ] && BACKOFF=60
+      FAIL_STREAK=0
+      for i in $(seq 1 20); do local_ok && break; sleep 1; done
+      local_ok && log "server 已恢复 ✅" || log "⚠️ server 重启后仍不健康，下轮继续"
+    fi
+  else
+    FAIL_STREAK=0; BACKOFF=5
+  fi
+
+  # --- cloudflared 进程监督 ---
+  if ! alive "$DATA_DIR/tunnel.pid"; then
+    log "cloudflared 进程不在，用组合 ${COMBOS[$COMBO_IDX]} 重启"
+    start_tunnel "${COMBOS[$COMBO_IDX]}"; count tunnel; sleep 5
+  fi
+
+  # --- 公网自检（约每 60s）---
+  if [ $((CYCLE % 4)) -eq 0 ]; then
+    CODE="$(public_code)"
+    if [ "$CODE" = "200" ]; then
+      TUNNEL_FAILS=0
+    elif [ "$CODE" = "502" ]; then
+      log "公网 502（隧道通、源站没响应），重启 server"
+      alive "$DATA_DIR/server.pid" && kill "$(cat "$DATA_DIR/server.pid")" 2>/dev/null; sleep 1
+      start_server; count server
+    else
+      TUNNEL_FAILS=$((TUNNEL_FAILS+1))
+      log "公网 $CODE（隧道疑似断，第 $TUNNEL_FAILS 次），重启隧道"
+      alive "$DATA_DIR/tunnel.pid" && kill "$(cat "$DATA_DIR/tunnel.pid")" 2>/dev/null; sleep 1
+      if [ "$TUNNEL_FAILS" -ge 3 ]; then
+        COMBO_IDX=$(((COMBO_IDX+1) % ${#COMBOS[@]})); TUNNEL_FAILS=0
+        log "连续失败，轮换到组合 ${COMBOS[$COMBO_IDX]}"
+      fi
+      start_tunnel "${COMBOS[$COMBO_IDX]}"; count tunnel
+    fi
+  fi
+done
+log "收到停止标记，守护退出"
+rm -f "$DATA_DIR/watchdog.pid"
+EOS
+
 cat > "$APP_DIR/stop-nymy.sh" <<'EOS'
 #!/data/data/com.termux/files/usr/bin/bash
 DATA_DIR="$HOME/nymy-data"
+touch "$DATA_DIR/.nymy-stopped"
+[ -f "$DATA_DIR/watchdog.pid" ] && kill "$(cat "$DATA_DIR/watchdog.pid")" 2>/dev/null || true
+sleep 1
 [ -f "$DATA_DIR/server.pid" ] && kill "$(cat "$DATA_DIR/server.pid")" 2>/dev/null || true
 [ -f "$DATA_DIR/tunnel.pid" ] && kill "$(cat "$DATA_DIR/tunnel.pid")" 2>/dev/null || true
 termux-wake-unlock 2>/dev/null || true
-echo "nymy 已停止（存档保留在 $DATA_DIR）"
+echo "nymy 已停止（守护已停、不会自动拉起；存档保留在 $DATA_DIR）"
 EOS
 
 cat > "$APP_DIR/status-nymy.sh" <<'EOS'
@@ -379,6 +500,13 @@ echo "公网健康: $(curl -s --max-time 10 https://$HOSTNAME_FQDN/api/health ||
 echo "config 隧道: $(awk '/^tunnel:/{print $2; exit}' $CF_DIR/config.yml 2>/dev/null)"
 echo "DNS 指向隧道: $(curl -s --max-time 3 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$HOSTNAME_FQDN&type=CNAME" | grep -oE '[0-9a-f-]{36}\.cfargotunnel\.com' | head -1)"
 echo "上次成功组合: $(cat $DATA_DIR/tunnel-combo.txt 2>/dev/null || echo 无)"
+if [ -f "$DATA_DIR/watchdog.pid" ] && kill -0 "$(cat "$DATA_DIR/watchdog.pid")" 2>/dev/null; then
+  STARTED=$(cat "$DATA_DIR/watchdog-started-at" 2>/dev/null || echo 0)
+  echo "守护: 运行中 pid=$(cat "$DATA_DIR/watchdog.pid") 已守护 $(( ($(date +%s)-STARTED)/60 )) 分钟"
+else echo "守护: 没在跑（跑 start-nymy.sh 会自动拉起）"; fi
+echo "自动重启次数: server $(cat "$DATA_DIR/restarts-server.count" 2>/dev/null || echo 0) 次 / tunnel $(cat "$DATA_DIR/restarts-tunnel.count" 2>/dev/null || echo 0) 次"
+echo "server 上次退出: $(tail -n 1 "$DATA_DIR/server-exit.log" 2>/dev/null || echo 无记录)（137=OOM/被系统杀，1=程序错误）"
+echo "守护日志尾:"; tail -n 3 "$DATA_DIR/watchdog.log" 2>/dev/null || echo "  无"
 echo "存档文件:"; ls -lh "$DATA_DIR"/*.sqlite 2>/dev/null || echo "  还没有存档"
 EOS
 
@@ -396,7 +524,7 @@ for i in $(seq 1 20); do git fetch origin "$BRANCH" && break; echo "git fetch �
 git checkout -B "$BRANCH" "origin/$BRANCH" && git reset --hard "origin/$BRANCH" >/dev/null
 bash "$APP_DIR/deploy/termux/install-nymy-tunnel.sh"
 EOS
-chmod +x "$APP_DIR/start-nymy.sh" "$APP_DIR/stop-nymy.sh" "$APP_DIR/status-nymy.sh" "$APP_DIR/update-nymy.sh"
+chmod +x "$APP_DIR/start-nymy.sh" "$APP_DIR/stop-nymy.sh" "$APP_DIR/status-nymy.sh" "$APP_DIR/update-nymy.sh" "$APP_DIR/watchdog-nymy.sh"
 
 # 终端实时状态面板启动器（家目录一条命令打开，Ctrl+C 退出）
 cat > "$HOME/status-live-nymy.sh" <<EOS
@@ -431,7 +559,7 @@ if bash "$APP_DIR/start-nymy.sh"; then
   bash ~/nymy-server/start-nymy.sh    # 启动/重启（自动自检重试）
   bash ~/nymy-server/update-nymy.sh   # 更新代码（自动备份存档+自检）
 存档目录: $DATA_DIR（别删；换手机时整个拷走）
-保活提醒: 给 Termux 关电池优化、允许后台运行，手机插电常驻效果最好。
+保活: 守护进程已常驻（死了自动拉起）；再给 Termux 关电池优化、允许后台运行、插电，效果最好。
 EOF
 else
   die "服务启动后公网自检未通过（上面有卡点诊断）。存档与凭据完好，换个网络后跑 bash ~/nymy-server/start-nymy.sh 即可继续自动重试"

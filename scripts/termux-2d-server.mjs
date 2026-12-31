@@ -16,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const DIST = path.join(ROOT, 'dist');
-const SERVER_VERSION = '7.5.1';
+const SERVER_VERSION = '7.5.2';
 const SERVER_STARTED_AT = Date.now();
 // CPU% of this process since last sample (status panel polls ~1s)
 let _lastCpu = process.cpuUsage(), _lastCpuAt = Date.now(), _cpuPercent = 0;
@@ -237,7 +237,9 @@ const env = {
       // Turbo: serve static assets from an in-memory cache (no disk IO
       // per request); hashed assets are immutable, index stays no-cache.
       let buf = assetCache.get(file);
-      if (!buf) { buf = fs.readFileSync(file); assetCache.set(file, buf); }
+      if (!buf) { buf = fs.readFileSync(file);
+        // v7.5.2 防 OOM: 只缓存小文件且条目封顶，超限清缓存（不降频率）
+        if (buf.length < 1048576) { if (assetCache.size > 64) assetCache.clear(); assetCache.set(file, buf); } }
       return new Response(buf, {
         status: 200,
         headers: {
@@ -891,7 +893,7 @@ function applyBundlePatches(src) {
     ['var Rt = 12e3', 'var Rt = 3e3', 1, 'persist-3s'],
     ['Xt = 15e3', 'Xt = 3e3', 1, 'bg-persist-3s'],
     ['Qe = 5e3', 'Qe = 1e3', 1, 'offline-alarm-1s'],
-    ['version: "7.0.0"', 'version: "7.5.1"', 1, 'version-7.5.1'],
+    ['version: "7.0.0"', 'version: "7.5.2"', 1, 'version-7.5.2'],
     ['this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), u.length)',
      'this._runArbitrageur(o, a), o !== a && this._runArbitrageur(a, a), this._runBasisArbSweep(u), u.length)',
      1, 'arb-sweep-call'],
@@ -1238,7 +1240,7 @@ function applyBundlePatches(src) {
     }
     out = out.replace(re, replacement);
   }
-  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.5.1)');
+  console.log('NYMY_TURBO=1: 200ms loop / 5Hz ticker / basis-arb + nolev-MM + batched liquidation + perf (v7.5.2) + watchdog keepalive');
   return out;
 }
 
